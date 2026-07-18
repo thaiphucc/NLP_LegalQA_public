@@ -22,7 +22,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--input",
         type=Path,
-        default=repo_root / "data_sample" / "parsed" / "sample_traffic_law.json",
+        default=repo_root / "data" / "samples" / "sample_traffic_law.json",
         help="Parsed JSON file to import",
     )
     return parser.parse_args()

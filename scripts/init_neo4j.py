@@ -34,6 +34,7 @@ def main() -> None:
     embedder = Neo4jEmbedder(args.uri, args.user, args.password, args.database)
     try:
         embedder.create_fulltext_indexes()
+        print("Note: Vector indexes will be automatically created during the embedding generation phase.")
     finally:
         embedder.close()
 
