@@ -22,4 +22,4 @@ RUN uv pip install --system -e .
 EXPOSE 8000
 
 # Run API
-CMD ["uvicorn", "legal_scraper.api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "-m", "uvicorn", "legal_scraper.api:app", "--host", "0.0.0.0", "--port", "8000"]
