@@ -6,15 +6,22 @@ requires-python = ">=3.12"
 dependencies = [
     "beautifulsoup4>=4.14.3",
     "requests>=2.32.5",
+    "urllib3>=2.7.0",
     "neo4j>=5.28.0",
+    "langchain-core>=1.4.0",
     "langchain-huggingface>=1.2.1",
     "langchain-neo4j>=0.8.0",
     "langchain-community>=0.4.1",
     "langchain-openai>=0.3.0",
+    "openai>=2.40.0",
     "sentence-transformers>=5.3.0",
+    "torch>=2.12.0",
+    "transformers>=5.10.1",
     "pyvi>=0.1.1",
     "pandas>=2.2.0",
     "python-dotenv>=1.0.1",
+    "pydantic>=2.13.4",
+    "tenacity>=9.1.4",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
 ]
@@ -22,6 +29,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
+    "ruff>=0.12.0",
 ]
 ui = [
     "streamlit>=1.35.0",
