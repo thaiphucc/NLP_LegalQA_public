@@ -9,7 +9,7 @@ Ablation configurations:
   - full_pipeline : All features ON  (baseline)
   - no_hybrid     : Disable hybrid search (vector only, no BM25)
   - no_heuristic  : Disable heuristic re-ranking (no abolished penalty / recency)
-  - agg_borda     : Use Borda aggregation instead of RRF
+  - agg_mean_score     : Use mean_score aggregation instead of RRF
   - agg_max       : Use Max aggregation instead of RRF
 
 Note: Decompose is ALWAYS ON — the Decomposer prompt normalises colloquial
@@ -82,7 +82,7 @@ ABLATION_CONFIGS = {
     "full_pipeline": AblationConfig("full_pipeline"),
     "no_hybrid": AblationConfig("no_hybrid", hybrid=False),
     "no_heuristic": AblationConfig("no_heuristic", heuristic=False),
-    "agg_borda": AblationConfig("agg_borda", aggregate="borda"),
+    "agg_mean_score": AblationConfig("agg_mean_score", aggregate="mean_score"),
     "agg_max": AblationConfig("agg_max", aggregate="max"),
 }
 

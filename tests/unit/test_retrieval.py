@@ -51,13 +51,13 @@ def test_aggregate_search_results_max_uses_highest_score():
     assert agg[0].score == 0.9
 
 
-def test_aggregate_search_results_borda_averages_scores():
+def test_aggregate_search_results_mean_score_averages_scores():
     raw = {
         0: [SearchResult(uid="doc1", label="Article", score=0.5)],
         1: [SearchResult(uid="doc1", label="Article", score=0.9)],
     }
 
-    agg = retrieval.aggregate_search_results(raw, strategy="borda")
+    agg = retrieval.aggregate_search_results(raw, strategy="mean_score")
 
     assert len(agg) == 1
     assert agg[0].score == pytest.approx(0.7)

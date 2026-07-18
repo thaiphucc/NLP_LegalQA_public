@@ -57,7 +57,7 @@ class ChatRequest(BaseModel):
     # Pipeline flags — mirrors every CLI ``chat`` flag
     decompose: bool = True
     hybrid: bool = True
-    aggregate: str = Field(default="rrf", pattern="^(rrf|borda|max)$")
+    aggregate: str = Field(default="rrf", pattern="^(rrf|mean_score|max)$")
     fetch_k: int = Field(default=30, ge=1, le=200)
     rerank_top: int = Field(default=15, ge=1, le=100)
     top_k: int = Field(default=8, ge=1, le=50)

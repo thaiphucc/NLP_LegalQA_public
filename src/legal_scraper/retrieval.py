@@ -61,7 +61,7 @@ def aggregate_search_results(
 
     Args:
         results_dict: Dict mapping sub-query index to list of SearchResult.
-        strategy: "rrf", "borda", or "max".
+        strategy: "rrf", "mean_score", or "max".
         top_k: Optional limit on final results.
 
     Returns:
@@ -86,7 +86,7 @@ def aggregate_search_results(
         base = result_map[key]
         if strategy == "rrf":
             score = sum(1.0 / (rank + 60) for _, rank, _ in entries)
-        elif strategy == "borda":
+        elif strategy == "mean_score":
             score = sum(score for _, _, score in entries) / len(entries)
         elif strategy == "max":
             score = max(score for _, _, score in entries)
@@ -241,7 +241,7 @@ def retrieve_and_build_context(
 
     Steps:
         1. Decompose → multi-search  (or single search)
-        2. Aggregate results (RRF / Borda / Max)
+        2. Aggregate results (RRF / mean_score / Max)
         3. Fetch hierarchy context & cross-encoder rerank
         4. Post-retrieval heuristic re-ranking (abolished penalty + recency bonus)
         5. Context expansion (sibling points, children content)
@@ -258,7 +258,7 @@ def retrieve_and_build_context(
             separately to the generator.
         decompose: Whether to decompose the query into sub-queries.
         hybrid: Whether to use hybrid search (vector + BM25).
-        aggregate: Aggregation strategy ("rrf", "borda", "max").
+        aggregate: Aggregation strategy ("rrf", "mean_score", "max").
         fetch_k: Number of initial candidates per search.
         rerank_top: Number of candidates to rerank via cross-encoder.
         top_k: Final number of results for LLM context.
