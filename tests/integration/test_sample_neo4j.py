@@ -24,7 +24,7 @@ def test_sample_data_can_be_imported_into_configured_neo4j():
     from legal_scraper.neo4j_importer import Neo4jImporter
 
     repo_root = Path(__file__).resolve().parents[2]
-    sample_path = repo_root / "data_sample" / "parsed" / "sample_traffic_law.json"
+    sample_path = repo_root / "data" / "samples" / "sample_traffic_law.json"
 
     importer = Neo4jImporter(
         os.environ["NEO4J_URI"],
