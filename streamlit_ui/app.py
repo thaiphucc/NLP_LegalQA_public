@@ -10,6 +10,7 @@ Usage::
     streamlit run app.py
 """
 
+import os
 import requests
 import streamlit as st
 
@@ -23,7 +24,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-API_BASE = "http://localhost:8000"
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
 
 # ---------------------------------------------------------------------------
 # Custom CSS
