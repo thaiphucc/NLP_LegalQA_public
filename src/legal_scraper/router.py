@@ -1,4 +1,3 @@
-import os
 from typing import Literal
 from tenacity import retry, stop_after_attempt, wait_exponential
 from pydantic import BaseModel, Field

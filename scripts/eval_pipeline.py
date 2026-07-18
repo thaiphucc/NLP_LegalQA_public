@@ -51,8 +51,8 @@ load_dotenv()
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from legal_scraper.embedder import Neo4jEmbedder
-from legal_scraper.reranker import VietnameseReranker
+from legal_scraper.embedder import Neo4jEmbedder  # noqa: E402
+from legal_scraper.reranker import VietnameseReranker  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────

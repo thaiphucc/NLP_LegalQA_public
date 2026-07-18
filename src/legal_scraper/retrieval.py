@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from legal_scraper.embedder import Neo4jEmbedder, SearchResult
 from legal_scraper.reranker import VietnameseReranker

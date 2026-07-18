@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-import neo4j
 from neo4j import GraphDatabase
 
 

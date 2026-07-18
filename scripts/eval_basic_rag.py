@@ -29,8 +29,8 @@ load_dotenv()
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from langchain_neo4j import Neo4jVector
-from legal_scraper.embedder import VietnameseEmbeddings
+from langchain_neo4j import Neo4jVector  # noqa: E402
+from legal_scraper.embedder import VietnameseEmbeddings  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -1,8 +1,5 @@
 from collections import namedtuple
-import os
-from dataclasses import dataclass
-from typing import List, Optional
-import json
+from typing import List
 
 from neo4j import GraphDatabase
 

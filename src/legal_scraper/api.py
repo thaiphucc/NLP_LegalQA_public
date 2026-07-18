@@ -19,7 +19,6 @@ import os
 import sys
 import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -322,7 +321,7 @@ def chat(req: ChatRequest):
         )
 
     # --- intent == "retrieve" ---
-    from legal_scraper.retrieval import retrieve_and_build_context, RetrievalResult
+    from legal_scraper.retrieval import retrieve_and_build_context
 
     retrieval_result = retrieve_and_build_context(
         embedder=embedder,

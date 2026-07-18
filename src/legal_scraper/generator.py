@@ -1,10 +1,9 @@
-import os
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
-from legal_scraper.prompts import _QA_SYSTEM_PROMPT, _QA_FEW_SHOT_SYSTEM_PROMPT, _QA_USER_PROMPT
+from legal_scraper.prompts import _QA_FEW_SHOT_SYSTEM_PROMPT, _QA_USER_PROMPT
 from legal_scraper.query_rewriter import create_chat_llm
 
 class AnswerGenerator:

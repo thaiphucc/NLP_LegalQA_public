@@ -1,4 +1,3 @@
-import pytest
 from legal_scraper.embedder import Neo4jEmbedder
 
 

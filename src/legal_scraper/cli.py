@@ -18,7 +18,6 @@ from legal_scraper.parser import LegalDocumentParser
 from legal_scraper.scraper import LegalDocumentScraper
 from legal_scraper.neo4j_importer import Neo4jImporter
 from legal_scraper.embedder import Neo4jEmbedder
-from legal_scraper.text2cypher import Neo4jGeminiQuery
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -640,11 +639,11 @@ def main(argv: list[str] | None = None) -> None:
                         uid_short = Neo4jEmbedder.format_uid_vn(r.uid)
                         print(f"\n  {rank}. [{r.label}] score={score:.4f} {uid_short}{amend_tag}{abolished_tag}")
                         ctx = rr.context_map.get((r.uid, r.label), "[no context]")
-                        print(f"     [Hierarchy context]:")
+                        print("     [Hierarchy context]:")
                         for line in ctx.split("\n"):
                             print(f"       {line}")
                         if r.uid in rr.siblings_map:
-                            print(f"     [Siblings added by --expand]:")
+                            print("     [Siblings added by --expand]:")
                             for line in rr.siblings_map[r.uid].split("\n"):
                                 print(f"       {line}")
 
