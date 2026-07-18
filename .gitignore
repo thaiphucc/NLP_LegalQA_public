@@ -14,12 +14,23 @@ build/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+secrets*.json
 .claude/
 .agents/
 .vscode/
 
 # Generated data and experiment outputs
 data/
+!data/raw/
+!data/parsed/
+!data/amendments/
+!data/samples/
+!data/README.md
 data2/
 !data_sample/
 !data_sample/**
@@ -28,6 +39,9 @@ eval_results/
 offline_payloads/
 offline_packages/
 models/
+checkpoints/
+neo4j_data/
+.cache/
 *.parquet
 *.db
 *.dump
