@@ -52,7 +52,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     """Request body for ``POST /chat``."""
     query: str
-    chat_history: list[ChatMessage] = []
+    chat_history: list[ChatMessage] = Field(default_factory=list)
 
     # Pipeline flags — mirrors every CLI ``chat`` flag
     decompose: bool = True
@@ -62,7 +62,7 @@ class ChatRequest(BaseModel):
     rerank_top: int = Field(default=15, ge=1, le=100)
     top_k: int = Field(default=8, ge=1, le=50)
     max_history: int = Field(default=10, ge=1, le=50)
-    labels: list[str] = Field(default=["Article", "Clause", "Point"])
+    labels: list[str] = Field(default_factory=lambda: ["Article", "Clause", "Point"])
     expand: bool = False
     provider: str | None = None  # "local" | "openrouter" | None (use env)
 
@@ -78,10 +78,11 @@ class SourceItem(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     intent: str
-    sources: list[SourceItem] = []
-    timings: dict[str, float] = {}
+    mode: str = "real"
+    sources: list[SourceItem] = Field(default_factory=list)
+    timings: dict[str, float] = Field(default_factory=dict)
     rewritten_query: str | None = None
-    sub_queries: list[str] = []
+    sub_queries: list[str] = Field(default_factory=list)
     cypher_query: str | None = None
 
 
@@ -178,10 +179,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+allow_origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+if not allow_origins:
+    allow_origins = ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=allow_origins,
+    allow_credentials=True if allow_origins != ["*"] else False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -206,12 +211,14 @@ async def health():
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+def chat(req: ChatRequest):
     """Full chat pipeline: rewrite → route → decompose → search → rerank → generate."""
     if _components.get("demo_mode"):
         from legal_scraper.demo import build_demo_response
 
-        return ChatResponse(**build_demo_response(req.query))
+        demo_resp = build_demo_response(req.query)
+        demo_resp["mode"] = "demo"
+        return ChatResponse(**demo_resp)
 
     from legal_scraper.embedder import Neo4jEmbedder
 
