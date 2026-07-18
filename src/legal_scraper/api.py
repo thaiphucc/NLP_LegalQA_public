@@ -210,6 +210,33 @@ async def health():
     }
 
 
+@app.get("/ready")
+def ready():
+    """Readiness probe: validates database connection and component status."""
+    from fastapi import HTTPException
+    
+    if _components.get("demo_mode"):
+        return {"status": "ready (demo)"}
+
+    if not _components:
+        raise HTTPException(status_code=503, detail="Components initializing")
+
+    embedder = _components.get("embedder")
+    if not embedder:
+        raise HTTPException(status_code=503, detail="Database not configured")
+
+    try:
+        # Check connection using a fast query
+        with embedder._get_driver().session(database=embedder.database) as session:
+            result = session.run("RETURN 1")
+            if result.single()[0] != 1:
+                raise Exception("DB test query failed")
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Database connection failed: {e}")
+
+    return {"status": "ready"}
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     """Full chat pipeline: rewrite → route → decompose → search → rerank → generate."""
