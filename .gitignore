@@ -34,7 +34,6 @@ data/
 data2/
 !data_sample/
 !data_sample/**
-qa_dataset/
 eval_results/
 offline_payloads/
 offline_packages/
