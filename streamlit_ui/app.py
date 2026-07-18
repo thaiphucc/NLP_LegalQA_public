@@ -181,13 +181,18 @@ with st.sidebar:
     st.caption("Hỏi đáp và tư vấn luật Giao thông")
 
     st.markdown('<div class="sidebar-section-title">API Status</div>', unsafe_allow_html=True)
+    status = "disconnected"
+    demo_mode = False
     try:
         health = requests.get(f"{API_BASE}/health", timeout=3).json()
         status = health.get("status", "unknown")
         provider = health.get("provider", "N/A")
         model = health.get("model", "N/A")
+        demo_mode = health.get("demo_mode", False)
+        mode_text = "Demo" if demo_mode else "Full RAG"
+        
         if status == "ok":
-            st.markdown(f'<span class="status-dot status-ok"></span> Connected', unsafe_allow_html=True)
+            st.markdown(f'<span class="status-dot status-ok"></span> Connected (Mode: {mode_text})', unsafe_allow_html=True)
             st.caption(f"Provider: `{provider}`  \nModel: `{model}`")
         else:
             st.markdown(f'<span class="status-dot status-err"></span> {status}', unsafe_allow_html=True)
@@ -235,6 +240,9 @@ st.markdown("""
     <p class="header-subtitle">Nhập môn ngôn ngữ học thống kê và ứng dụng</p>
 </div>
 """, unsafe_allow_html=True)
+
+if status != "ok":
+    st.warning("⚠️ Lỗi kết nối hoặc API chưa sẵn sàng. Bạn vẫn có thể nhập câu hỏi nhưng hệ thống có thể không phản hồi.", icon="⚠️")
 
 
 # ---------------------------------------------------------------------------
