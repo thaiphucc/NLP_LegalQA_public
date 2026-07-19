@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,8 @@ from legal_scraper.embedder import Neo4jEmbedder
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     sys.stdout.reconfigure(encoding="utf-8")
+    cli_args = list(argv) if argv is not None else sys.argv[1:]
+    generator_command = "uv run legal-scraper " + subprocess.list2cmdline(cli_args)
     parser = argparse.ArgumentParser(
         description="Scrape Vietnamese legal documents from phapluat.gov.vn"
     )
@@ -404,7 +407,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_cypher.add_argument("--question", required=True, help="Vietnamese text question")
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(cli_args)
 
     if args.command == "search":
         scraper = LegalDocumentScraper()
@@ -429,6 +432,7 @@ def main(argv: list[str] | None = None) -> None:
         saved = scraper.scrape(
             args.keywords,
             max_docs=args.limit,
+            generator_command=generator_command,
             date_from=args.date_from,
             date_to=args.date_to,
         )
@@ -436,7 +440,7 @@ def main(argv: list[str] | None = None) -> None:
 
     elif args.command == "get":
         scraper = LegalDocumentScraper(output_dir=args.output)
-        path = scraper.save_document(args.guid)
+        path = scraper.save_document(args.guid, generator_command=generator_command)
         print(f"Saved: {path}")
 
     elif args.command == "parse":

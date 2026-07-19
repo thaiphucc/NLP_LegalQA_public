@@ -32,3 +32,29 @@ def test_invalid_real_mode_is_degraded_instead_of_mocked(monkeypatch):
     assert health.json()["demo_mode"] is False
     assert ready.status_code == 503
     assert chat.status_code == 503
+
+
+def test_health_reports_initialized_real_mode_as_ready():
+    from legal_scraper import api
+
+    previous = dict(api._components)
+    api._components.clear()
+    api._components.update(
+        {
+            "demo_mode": False,
+            "provider": "openrouter",
+            "model_name": "example-model",
+            "reranker_device": "cuda",
+            "settings": object(),
+        }
+    )
+    try:
+        response = api.health()
+    finally:
+        api._components.clear()
+        api._components.update(previous)
+
+    assert response["status"] == "ok"
+    assert response["ready"] is True
+    assert response["demo_mode"] is False
+    assert response["reranker_device"] == "cuda"

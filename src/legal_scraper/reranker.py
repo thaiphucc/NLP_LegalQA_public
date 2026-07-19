@@ -23,7 +23,8 @@ class VietnameseReranker:
 
         # Load in half precision (FP16) to fit inside 4GB VRAM
         self.model = AutoModelForSequenceClassification.from_pretrained(
-            model_name, torch_dtype=torch.float16 if device == "cuda" else torch.float32
+            model_name,
+            dtype=torch.float16 if device.startswith("cuda") else torch.float32,
         ).to(self.device)
 
         self.model.eval()

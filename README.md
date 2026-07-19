@@ -33,10 +33,10 @@ NLP-LegalQA is a coursework team project for Vietnamese legal question answering
 ## Product Demo
 
 <p align="center">
-  <img src="assets/Demo.png" alt="NLP-LegalQA Streamlit interface showing a legal answer and retrieval controls" width="100%" />
+  <img src="assets/Demo.gif" alt="NLP-LegalQA real-mode Streamlit demo showing query decomposition, legal source cards, and pipeline timings" width="100%" />
 </p>
 
-The public runtime has been verified end to end with real Neo4j data and an OpenRouter-hosted model. The API returned `mode=real`, retrieved three legal sources, and generated an answer from retrieved context; demo mode was not used for that acceptance test.
+The recording uses the real Neo4j and OpenRouter path with the cross-encoder on CUDA. It shows query decomposition, amendment-aware source metadata, and per-stage timings; demo mode is not used in the recording.
 
 ## System Snapshot
 
@@ -57,6 +57,7 @@ The public runtime has been verified end to end with real Neo4j data and an Open
 - **Hybrid retrieval** runs dense semantic search and sparse Neo4j full-text search together.
 - **Result fusion and reranking** combines candidates with RRF and applies a Vietnamese cross-encoder.
 - **Amendment-aware context** expands graph relationships and penalizes stale legal provisions.
+- **Legal source cards** expose document number, title, source URL, effective date, snapshot status, and amendment relationships.
 - **Grounded generation** instructs the LLM to answer only from retrieved legal context.
 - **Operational readiness** verifies configuration, Neo4j data, vector/full-text indexes, and the LLM endpoint.
 - **Explicit demo isolation** prevents a broken full runtime from silently falling back to mock answers.
@@ -137,6 +138,14 @@ Model availability on free tiers can change. Replace the example with any curren
 docker compose up --build
 ```
 
+Optional NVIDIA GPU path for the cross-encoder reranker:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+```
+
+The GPU override requires Docker Desktop GPU support and an NVIDIA driver. The base command remains CPU-compatible.
+
 The first cold build may take **10-15 minutes** because the API image installs the PyTorch/transformer stack and downloads Vietnamese embedding/reranking models. Bootstrap then imports the graph and creates vector/full-text indexes. Docker and Hugging Face volumes make subsequent starts faster.
 
 ### 3. Verify full readiness
@@ -158,6 +167,7 @@ Useful commands:
 ```bash
 docker compose logs -f bootstrap
 docker compose logs -f api
+docker compose exec -T api python scripts/verify_db.py
 docker compose down
 ```
 
@@ -202,6 +212,12 @@ LEGALQA_DEMO=1 uv run legal-api
 ```
 
 Demo mode performs no real retrieval or generation and is always labelled as demo.
+
+## Data Provenance
+
+[`data/manifest.csv`](data/manifest.csv) records one row per committed source document with its document number, title, exact source URL, retrieval timestamp, effective date, snapshot status, SHA-256 hashes, artifact paths, and available generation commands. See [`data/README.md`](data/README.md) for legacy-snapshot limitations and redistribution notes.
+
+The repository stores extracted plain text and metadata JSON, not the source HTML body or referenced third-party PDF files. Public availability is not treated as blanket redistribution permission.
 
 ## Testing
 
@@ -252,4 +268,4 @@ The original development repository remains private. This portfolio release remo
 
 ## License
 
-Released under the [MIT License](LICENSE). The original project was developed collaboratively for coursework; contributor attribution is preserved at project level.
+The software code is released under the [MIT License](LICENSE). That license does not relicense the collected legal corpus or third-party metadata; consult the recorded sources and their current terms before redistributing data. The original project was developed collaboratively for coursework, with attribution recorded above.

@@ -48,12 +48,29 @@ class ChatRequest(BaseModel):
     expand: bool = False
 
 
+class AmendmentItem(BaseModel):
+    document_number: str | None = None
+    document_title: str | None = None
+    provision: str | None = None
+    relation_type: str | None = None
+    effective_date: str | None = None
+    status: str | None = None
+    source_url: str | None = None
+
+
 class SourceItem(BaseModel):
     uid: str
     label: str
     score: float
     uid_formatted: str
     context_snippet: str
+    document_number: str | None = None
+    document_title: str | None = None
+    source_url: str | None = None
+    effective_date: str | None = None
+    expire_date: str | None = None
+    status: str | None = None
+    amended_by: list[AmendmentItem] = Field(default_factory=list)
 
 
 class ChatResponse(BaseModel):
@@ -68,14 +85,6 @@ class ChatResponse(BaseModel):
 
 
 _components: dict[str, Any] = {}
-REQUIRED_INDEXES = {
-    "Article_fulltext_index",
-    "Clause_fulltext_index",
-    "Point_fulltext_index",
-    "Article_embedding_index",
-    "Clause_embedding_index",
-    "Point_embedding_index",
-}
 
 
 def _demo_mode_enabled() -> bool:
@@ -159,6 +168,7 @@ async def lifespan(app: FastAPI):
                 "cypher_tool": cypher_tool,
                 "provider": settings.llm.provider,
                 "model_name": settings.llm.model,
+                "reranker_device": reranker.device,
             }
         )
         print(f"[api] Components loaded in {time.time() - started:.1f}s")
@@ -200,28 +210,7 @@ app.add_middleware(
 
 
 def _database_readiness(embedder) -> dict[str, Any]:
-    with embedder._get_driver().session(database=embedder.database) as session:
-        documents = session.run("MATCH (n:Document) RETURN count(n) AS count").single()[
-            "count"
-        ]
-        retrieval_nodes = session.run(
-            "MATCH (n) WHERE n:Article OR n:Clause OR n:Point RETURN count(n) AS count"
-        ).single()["count"]
-        index_rows = session.run("SHOW INDEXES YIELD name, state RETURN name, state")
-        index_states = {row["name"]: row["state"] for row in index_rows}
-
-    missing_indexes = sorted(REQUIRED_INDEXES - index_states.keys())
-    offline_indexes = sorted(
-        name
-        for name in REQUIRED_INDEXES
-        if name in index_states and index_states[name] != "ONLINE"
-    )
-    return {
-        "documents": documents,
-        "retrieval_nodes": retrieval_nodes,
-        "missing_indexes": missing_indexes,
-        "offline_indexes": offline_indexes,
-    }
+    return embedder.get_database_status()
 
 
 def _probe_llm(settings: RuntimeConfig) -> None:
@@ -270,6 +259,14 @@ def _require_ready(*, check_llm: bool = False) -> dict[str, Any]:
                 "offline_indexes": database["offline_indexes"],
             },
         )
+    if database["incomplete_embeddings"]:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Retrieval embeddings are incomplete",
+                "labels": database["incomplete_embeddings"],
+            },
+        )
     if check_llm:
         try:
             _probe_llm(settings)
@@ -285,10 +282,11 @@ def health():
     initialized = bool(_components) and not startup_error
     return {
         "status": "ok" if initialized else "degraded",
-        "ready": initialized and bool(_components.get("demo_mode")),
+        "ready": initialized,
         "demo_mode": bool(_components.get("demo_mode")),
         "provider": _components.get("provider"),
         "model": _components.get("model_name"),
+        "reranker_device": _components.get("reranker_device"),
         "startup_error": startup_error,
     }
 
@@ -311,6 +309,14 @@ def _generate(call: Callable[[], str]) -> str:
         ) from exc
 
 
+def _complete_timings(
+    timings: dict[str, float], request_started: float
+) -> dict[str, float]:
+    completed = dict(timings)
+    completed["total"] = round(time.perf_counter() - request_started, 3)
+    return completed
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     if _components.get("demo_mode"):
@@ -320,6 +326,7 @@ def chat(req: ChatRequest):
         demo_response["mode"] = "demo"
         return ChatResponse(**demo_response)
 
+    request_started = time.perf_counter()
     _require_ready(check_llm=False)
 
     from legal_scraper.embedder import Neo4jEmbedder
@@ -334,9 +341,9 @@ def chat(req: ChatRequest):
     history = [message.model_dump() for message in req.chat_history]
     history = history[-req.max_history * 2 :]
 
-    started = time.time()
+    started = time.perf_counter()
     intent = router.route(req.query)
-    timings["route"] = round(time.time() - started, 3)
+    timings["route"] = round(time.perf_counter() - started, 3)
 
     if intent == "reject":
         return ChatResponse(
@@ -345,18 +352,22 @@ def chat(req: ChatRequest):
                 "Việt Nam."
             ),
             intent=intent,
-            timings=timings,
+            timings=_complete_timings(timings, request_started),
         )
 
     if intent == "direct_answer":
-        started = time.time()
+        started = time.perf_counter()
         answer = _generate(lambda: generator.generate_direct_answer(req.query))
-        timings["generation"] = round(time.time() - started, 3)
-        return ChatResponse(answer=answer, intent=intent, timings=timings)
+        timings["generation"] = round(time.perf_counter() - started, 3)
+        return ChatResponse(
+            answer=answer,
+            intent=intent,
+            timings=_complete_timings(timings, request_started),
+        )
 
-    started = time.time()
+    started = time.perf_counter()
     rewritten_query = rewriter.rewrite(history, req.query)
-    timings["rewrite"] = round(time.time() - started, 3)
+    timings["rewrite"] = round(time.perf_counter() - started, 3)
 
     if intent == "cypher_query":
         cypher_tool = _components.get("cypher_tool")
@@ -365,7 +376,7 @@ def chat(req: ChatRequest):
                 status_code=503,
                 detail="Cypher query mode is disabled; set ENABLE_CYPHER_QUERY=1 with OpenRouter",
             )
-        started = time.time()
+        started = time.perf_counter()
         try:
             raw_result, generated_cypher = cypher_tool.run(rewritten_query)
         except Exception as exc:
@@ -379,11 +390,11 @@ def chat(req: ChatRequest):
                 )
             )
         )
-        timings["cypher"] = round(time.time() - started, 3)
+        timings["cypher"] = round(time.perf_counter() - started, 3)
         return ChatResponse(
             answer=answer,
             intent=intent,
-            timings=timings,
+            timings=_complete_timings(timings, request_started),
             rewritten_query=rewritten_query if rewritten_query != req.query else None,
             cypher_query=generated_cypher,
         )
@@ -416,7 +427,7 @@ def chat(req: ChatRequest):
         return ChatResponse(
             answer="Không tìm thấy kết quả phù hợp trong cơ sở dữ liệu pháp luật.",
             intent=intent,
-            timings=timings,
+            timings=_complete_timings(timings, request_started),
             rewritten_query=rewritten_query if rewritten_query != req.query else None,
             sub_queries=retrieval.sub_queries,
         )
@@ -426,6 +437,23 @@ def chat(req: ChatRequest):
         retrieval.final_results, retrieval.final_scores
     ):
         context = retrieval.context_map.get((result.uid, result.label), "")
+        metadata = retrieval.source_metadata_map.get(result.uid, {})
+        amendments = [
+            AmendmentItem(
+                document_number=amendment.get("amending_document_number"),
+                document_title=amendment.get("amending_document_title"),
+                provision=Neo4jEmbedder.format_uid_vn(
+                    amendment.get("amending_uid", "")
+                ),
+                relation_type=amendment.get("relation_type"),
+                effective_date=str(amendment["effect_date"])[:10]
+                if amendment.get("effect_date")
+                else None,
+                status=amendment.get("status"),
+                source_url=amendment.get("source_url"),
+            )
+            for amendment in retrieval.amends_map.get(result.uid, [])
+        ]
         sources.append(
             SourceItem(
                 uid=result.uid,
@@ -433,10 +461,17 @@ def chat(req: ChatRequest):
                 score=round(adjusted_score, 4),
                 uid_formatted=Neo4jEmbedder.format_uid_vn(result.uid),
                 context_snippet=context[:300],
+                document_number=metadata.get("document_number"),
+                document_title=metadata.get("document_title"),
+                source_url=metadata.get("source_url"),
+                effective_date=metadata.get("effective_date"),
+                expire_date=metadata.get("expire_date"),
+                status=metadata.get("status"),
+                amended_by=amendments,
             )
         )
 
-    started = time.time()
+    started = time.perf_counter()
     answer = _generate(
         lambda: generator.generate_rag_answer(
             req.query,
@@ -444,14 +479,14 @@ def chat(req: ChatRequest):
             rewritten_query=rewritten_query,
         )
     )
-    timings["generation"] = round(time.time() - started, 3)
+    timings["generation"] = round(time.perf_counter() - started, 3)
     answer = answer.encode("utf-8", errors="replace").decode("utf-8")
 
     return ChatResponse(
         answer=answer,
         intent=intent,
         sources=sources,
-        timings=timings,
+        timings=_complete_timings(timings, request_started),
         rewritten_query=rewritten_query if rewritten_query != req.query else None,
         sub_queries=retrieval.sub_queries,
     )

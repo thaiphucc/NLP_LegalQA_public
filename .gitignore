@@ -25,12 +25,13 @@ secrets*.json
 .vscode/
 
 # Generated data and experiment outputs
-data/
+data/*
 !data/raw/
 !data/parsed/
 !data/amendments/
 !data/samples/
 !data/README.md
+!data/manifest.csv
 data2/
 !data_sample/
 !data_sample/**

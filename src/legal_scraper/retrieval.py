@@ -44,6 +44,7 @@ class RetrievalResult:
     amends_map: dict[str, list[dict]] = field(default_factory=dict)
     siblings_map: dict[str, str] = field(default_factory=dict)
     children_map: dict[str, str] = field(default_factory=dict)
+    source_metadata_map: dict[str, dict] = field(default_factory=dict)
 
     # Timing breakdown (seconds)
     timings: dict[str, float] = field(default_factory=dict)
@@ -280,7 +281,7 @@ def retrieve_and_build_context(
         A ``RetrievalResult`` containing the final results, context string,
         timings, and all intermediate maps.
     """
-    import time
+    from time import perf_counter
 
     if labels is None:
         labels = ["Article", "Clause", "Point"]
@@ -293,28 +294,33 @@ def retrieve_and_build_context(
     if decompose:
         from legal_scraper.query_parser import QueryDecomposer
 
-        t = time.time()
+        t = perf_counter()
         decomposer = QueryDecomposer()
         try:
             sub_queries = decomposer.decompose(query)
             sub_queries.append({"query": query})
         except Exception:
             sub_queries = [{"query": query}]
-        timings["decompose"] = round(time.time() - t, 3)
+        timings["decompose"] = round(perf_counter() - t, 3)
 
         result.sub_queries = [sq["query"] for sq in sub_queries]
 
+        t = perf_counter()
         raw_results = embedder.multi_search(sub_queries, k=fetch_k, hybrid=hybrid)
+        timings["search"] = round(perf_counter() - t, 3)
+
+        t = perf_counter()
         search_results = aggregate_search_results(raw_results, strategy=aggregate)[
             :fetch_k
         ]
+        timings["aggregation"] = round(perf_counter() - t, 3)
         rerank_query = " ".join([sq["query"] for sq in sub_queries[:-1]])
     else:
-        t = time.time()
+        t = perf_counter()
         search_fn = embedder.hybrid_search if hybrid else embedder.search
         search_results = search_fn(labels, query, k=fetch_k)[:fetch_k]
         rerank_query = query
-        timings["search"] = round(time.time() - t, 3)
+        timings["search"] = round(perf_counter() - t, 3)
 
     result.rerank_query = rerank_query
 
@@ -324,21 +330,24 @@ def retrieve_and_build_context(
 
     # ── Step 2: Fetch context & cross-encoder rerank ────────────────────
 
-    t = time.time()
+    t = perf_counter()
     rerank_pool = min(rerank_top, len(search_results))
     context_map = fetch_context_for_results(
         embedder, search_results[:rerank_pool], include_hierarchy=True
     )
+    timings["context_fetch"] = round(perf_counter() - t, 3)
+
+    t = perf_counter()
     documents = [
         context_map.get((r.uid, r.label), "") for r in search_results[:rerank_pool]
     ]
     reranked_indices = reranker.rerank(rerank_query, documents, top_k=rerank_pool)
-    timings["rerank"] = round(time.time() - t, 3)
+    timings["rerank"] = round(perf_counter() - t, 3)
 
     # ── Step 3: Post-retrieval heuristic re-ranking ─────────────────────
 
     if heuristic:
-        t = time.time()
+        t = perf_counter()
         pool_uids = [search_results[idx].uid for idx, _ in reranked_indices]
 
         abolished_map = embedder.fetch_abolished_uids(pool_uids)
@@ -372,7 +381,7 @@ def retrieve_and_build_context(
             adjusted_indices.append((idx, score))
 
         adjusted_indices.sort(key=lambda x: x[1], reverse=True)
-        timings["heuristic_rerank"] = round(time.time() - t, 3)
+        timings["heuristic_rerank"] = round(perf_counter() - t, 3)
     else:
         # Skip heuristic scoring: use cross-encoder scores directly
         adjusted_indices = list(reranked_indices)
@@ -385,8 +394,10 @@ def retrieve_and_build_context(
 
     # ── Step 4: Fetch amends & expand context ───────────────────────────
 
+    t = perf_counter()
     top_k_uids = [r.uid for r in final_results]
     amends_map = embedder.fetch_amends(top_k_uids)
+    source_metadata_map = embedder.fetch_source_metadata(top_k_uids)
 
     siblings_map: dict[str, str] = {}
     children_map: dict[str, str] = {}
@@ -408,6 +419,7 @@ def retrieve_and_build_context(
         siblings_map=siblings_map,
         children_map=children_map,
     )
+    timings["context_build"] = round(perf_counter() - t, 3)
 
     # ── Pack result ─────────────────────────────────────────────────────
 
@@ -419,6 +431,7 @@ def retrieve_and_build_context(
     result.amends_map = amends_map
     result.siblings_map = siblings_map
     result.children_map = children_map
+    result.source_metadata_map = source_metadata_map
     result.timings = timings
 
     return result

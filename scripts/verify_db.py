@@ -1,10 +1,11 @@
-"""Verify Neo4j database counts, indexes, and embeddings."""
+"""Verify that Neo4j is usable by the LegalQA retrieval pipeline."""
 
 import argparse
 import os
 
 from dotenv import load_dotenv
-from neo4j import GraphDatabase
+
+from legal_scraper.embedder import Neo4jEmbedder, RETRIEVAL_LABELS
 
 
 def parse_args() -> argparse.Namespace:
@@ -21,66 +22,68 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def validation_errors(status: dict) -> list[str]:
+    """Return reasons the database cannot serve the retrieval pipeline."""
+    errors: list[str] = []
+    if status["documents"] == 0:
+        errors.append("database contains no Document nodes")
+    if status["retrieval_nodes"] == 0:
+        errors.append("database contains no Article, Clause, or Point nodes")
+    for label in RETRIEVAL_LABELS:
+        counts = status["embedding_counts"][label]
+        if counts["total"] == 0:
+            errors.append(f"database contains no {label} nodes")
+        elif counts["embedded"] < counts["total"]:
+            errors.append(
+                f"{label} embeddings are incomplete "
+                f"({counts['embedded']}/{counts['total']})"
+            )
+    if status["missing_indexes"]:
+        errors.append(f"missing indexes: {', '.join(status['missing_indexes'])}")
+    if status["offline_indexes"]:
+        errors.append(f"offline indexes: {', '.join(status['offline_indexes'])}")
+    return errors
+
+
+def print_status(status: dict) -> None:
+    print("=== Node Counts ===")
+    for label, count in status["node_counts"].items():
+        print(f"{label}: {count}")
+
+    print("\n=== Relationship Counts ===")
+    for relationship, count in status["relationship_counts"].items():
+        print(f"{relationship}: {count}")
+
+    print("\n=== Retrieval Indexes ===")
+    for name, state in sorted(status["index_states"].items()):
+        if name.endswith(("_embedding_index", "_fulltext_index")):
+            print(f"{name}: {state}")
+
+    print("\n=== Embeddings Check ===")
+    for label, counts in status["embedding_counts"].items():
+        print(f"{label}: {counts['embedded']} / {counts['total']}")
+
+
 def main() -> None:
     args = parse_args()
-    driver = GraphDatabase.driver(args.uri, auth=(args.user, args.password))
-
+    embedder = Neo4jEmbedder(args.uri, args.user, args.password, args.database)
     try:
-        with driver.session(database=args.database) as session:
-            print("=== Node Counts ===")
-            for label in [
-                "Document",
-                "Part",
-                "Chapter",
-                "Section",
-                "Article",
-                "Clause",
-                "Point",
-            ]:
-                result = session.run(f"MATCH (n:{label}) RETURN count(n) AS c")
-                count = result.single()["c"]
-                print(f"{label}: {count}")
-
-            print("\n=== Relationship Counts ===")
-            for rel in [
-                "HAS_PART",
-                "HAS_CHAPTER",
-                "HAS_SECTION",
-                "HAS_ARTICLE",
-                "HAS_CLAUSE",
-                "HAS_POINT",
-                "AMENDS",
-            ]:
-                result = session.run(f"MATCH ()-[r:{rel}]->() RETURN count(r) AS c")
-                count = result.single()["c"]
-                print(f"{rel}: {count}")
-
-            print("\n=== Vector Indexes ===")
-            result = session.run("SHOW VECTOR INDEXES")
-            for record in result:
-                name = record["name"]
-                state = record["state"]
-                print(f"{name}: {state}")
-
-            print("\n=== Fulltext Indexes ===")
-            result = session.run("SHOW FULLTEXT INDEXES")
-            for record in result:
-                name = record["name"]
-                state = record["state"]
-                print(f"{name}: {state}")
-
-            print("\n=== Embeddings Check ===")
-            for label in ["Article", "Clause", "Point"]:
-                result = session.run(
-                    f"MATCH (n:{label}) WHERE n.embedding IS NOT NULL RETURN count(n) AS c"
-                )
-                with_emb = result.single()["c"]
-                result = session.run(f"MATCH (n:{label}) RETURN count(n) AS c")
-                total = result.single()["c"]
-                print(f"{label} nodes with embeddings: {with_emb} / {total}")
-
+        status = embedder.get_database_status()
+        print_status(status)
+        errors = validation_errors(status)
+        if errors:
+            print("\nDatabase verification failed:")
+            for error in errors:
+                print(f"- {error}")
+            raise SystemExit(1)
+        print("\nDatabase verification passed.")
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"Database verification failed: {exc}")
+        raise SystemExit(1) from exc
     finally:
-        driver.close()
+        embedder.close()
 
 
 if __name__ == "__main__":

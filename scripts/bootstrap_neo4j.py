@@ -11,15 +11,11 @@ from neo4j import GraphDatabase
 from neo4j.exceptions import Neo4jError
 
 from legal_scraper.config import Neo4jConfig, env_flag
-from legal_scraper.embedder import Neo4jEmbedder
+from legal_scraper.embedder import Neo4jEmbedder, RETRIEVAL_LABELS
 from legal_scraper.neo4j_importer import Neo4jImporter
 
 
-LABELS = ("Article", "Clause", "Point")
-REQUIRED_INDEXES = {
-    *(f"{label}_fulltext_index" for label in LABELS),
-    *(f"{label}_embedding_index" for label in LABELS),
-}
+LABELS = RETRIEVAL_LABELS
 
 
 def parse_args() -> argparse.Namespace:
@@ -88,43 +84,36 @@ def prepare_indexes_and_embeddings(
     embedder = Neo4jEmbedder(config.uri, config.user, config.password, config.database)
     try:
         embedder.create_fulltext_indexes()
-        with embedder._get_driver().session(database=config.database) as session:
+        if force_embeddings:
             for label in LABELS:
-                if force_embeddings:
-                    session.run(f"MATCH (n:{label}) REMOVE n.embedding").consume()
-                row = session.run(
-                    f"MATCH (n:{label}) RETURN count(n) AS total, "
-                    "count(n.embedding) AS embedded"
-                ).single()
-                total = row["total"]
-                embedded = row["embedded"]
-                if total == 0:
-                    raise RuntimeError(f"No {label} nodes were imported")
-                if embedded < total:
-                    print(
-                        f"[bootstrap] Embedding {label}: {embedded}/{total} already ready."
-                    )
-                    embedder.embed_label(label)
-                else:
-                    print(f"[bootstrap] {label} embeddings already complete ({total}).")
+                embedder.clear_embeddings(label)
 
-            session.run("CALL db.awaitIndexes($timeout)", timeout=300).consume()
-            states = {
-                row["name"]: row["state"]
-                for row in session.run(
-                    "SHOW INDEXES YIELD name, state RETURN name, state"
+        counts = embedder.get_embedding_counts()
+        for label in LABELS:
+            total = counts[label]["total"]
+            embedded = counts[label]["embedded"]
+            if total == 0:
+                raise RuntimeError(f"No {label} nodes were imported")
+            if embedded < total:
+                print(
+                    f"[bootstrap] Embedding {label}: {embedded}/{total} already ready."
                 )
-            }
-            missing = sorted(REQUIRED_INDEXES - states.keys())
-            offline = sorted(
-                name
-                for name in REQUIRED_INDEXES
-                if name in states and states[name] != "ONLINE"
+                embedder.embed_label(label)
+            else:
+                print(f"[bootstrap] {label} embeddings already complete ({total}).")
+
+        embedder.await_indexes(timeout=300)
+        status = embedder.get_database_status()
+        if status["missing_indexes"] or status["offline_indexes"]:
+            raise RuntimeError(
+                "Indexes not ready. "
+                f"Missing={status['missing_indexes']}, "
+                f"offline={status['offline_indexes']}"
             )
-            if missing or offline:
-                raise RuntimeError(
-                    f"Indexes not ready. Missing={missing}, offline={offline}"
-                )
+        if status["incomplete_embeddings"]:
+            raise RuntimeError(
+                f"Embeddings incomplete: {status['incomplete_embeddings']}"
+            )
     finally:
         embedder.close()
 

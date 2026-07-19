@@ -10,6 +10,7 @@ Usage::
     streamlit run app.py
 """
 
+import html
 import os
 import requests
 import streamlit as st
@@ -88,7 +89,7 @@ html, body, [class*="css"] {
 .source-card {
     background: rgba(79, 139, 249, 0.08);
     border: 1px solid rgba(79, 139, 249, 0.2);
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 0.75rem 1rem;
     margin-bottom: 0.5rem;
     transition: border-color 0.2s ease;
@@ -120,6 +121,21 @@ html, body, [class*="css"] {
     font-size: 0.8rem;
     margin-top: 0.4rem;
     line-height: 1.5;
+}
+.source-title {
+    color: rgba(250,250,250,0.92);
+    font-size: 0.88rem;
+    font-weight: 600;
+    margin-top: 0.35rem;
+}
+.source-meta, .source-amendment {
+    color: rgba(250,250,250,0.62);
+    font-size: 0.76rem;
+    margin-top: 0.3rem;
+}
+.source-link {
+    color: #7AAFFF !important;
+    text-decoration: none;
 }
 
 /* ---- Timing bar ---- */
@@ -196,6 +212,7 @@ with st.sidebar:
         health = health_response.json()
         provider = health.get("provider", "N/A")
         model = health.get("model", "N/A")
+        reranker_device = health.get("reranker_device")
         demo_mode = health.get("demo_mode", False)
         mode_text = "Demo" if demo_mode else "Full RAG"
 
@@ -211,6 +228,8 @@ with st.sidebar:
                 unsafe_allow_html=True,
             )
             st.caption(f"Provider: {provider} | Model: {model}")
+            if reranker_device:
+                st.caption(f"Reranker: {reranker_device}")
         else:
             status = "not_ready"
             try:
@@ -293,6 +312,73 @@ with st.sidebar:
         st.rerun()
 
 
+def render_source_card(source: dict) -> None:
+    """Render one escaped legal citation card."""
+
+    def esc(value) -> str:
+        return html.escape(str(value or ""))
+
+    title = source.get("document_title") or source.get("document_number") or "Văn bản"
+    number = source.get("document_number") or "Không rõ số hiệu"
+    source_url = source.get("source_url")
+    source_link = (
+        f'<a class="source-link" href="{esc(source_url)}" target="_blank" '
+        'rel="noopener noreferrer">Mở nguồn</a>'
+        if source_url
+        else "Không có URL nguồn"
+    )
+    effective = esc(source.get("effective_date") or "Không rõ")
+    status_text = esc(source.get("status") or "Không rõ")
+    snippet = str(source.get("context_snippet") or "")
+    snippet = snippet[:300] + ("…" if len(snippet) > 300 else "")
+    snippet_html = esc(snippet).replace("\n", "<br>")
+    amendments = source.get("amended_by") or []
+    amendment_html = ""
+    if amendments:
+        entries = []
+        for amendment in amendments[:3]:
+            amend_number = esc(amendment.get("document_number") or "Văn bản khác")
+            relation = esc(amendment.get("relation_type") or "sửa đổi")
+            provision = esc(amendment.get("provision") or "")
+            entries.append(f"{amend_number} · {relation} · {provision}")
+        amendment_html = (
+            '<div class="source-amendment"><strong>Sửa đổi/thay thế bởi:</strong> '
+            + "<br>".join(entries)
+            + "</div>"
+        )
+
+    card_html = (
+        '<div class="source-card">'
+        f'<span class="source-uid">{esc(source.get("uid_formatted"))}</span>'
+        f'<span class="source-label">{esc(source.get("label"))}</span>'
+        f'<span class="source-score"> · score: {esc(source.get("score"))}</span>'
+        f'<div class="source-title">{esc(number)} · {esc(title)}</div>'
+        f'<div class="source-meta">Hiệu lực: {effective} · '
+        f"Trạng thái tại thời điểm thu thập: {status_text} · {source_link}</div>"
+        f"{amendment_html}"
+        f'<p class="source-snippet">{snippet_html}</p>'
+        "</div>"
+    )
+    st.markdown(card_html, unsafe_allow_html=True)
+
+
+def render_timings(timings: dict[str, float]) -> None:
+    total = timings.get("total")
+    stage_timings = {key: value for key, value in timings.items() if key != "total"}
+    chips = "".join(
+        f'<span class="timing-chip">{html.escape(key)}: {value:.2f}s</span>'
+        for key, value in stage_timings.items()
+    )
+    if total is None:
+        total = sum(stage_timings.values())
+    chips += (
+        '<span class="timing-chip" '
+        'style="border-color:rgba(79,139,249,0.3);color:#7AAFFF;">'
+        f"total: {total:.2f}s</span>"
+    )
+    st.markdown(f'<div class="timing-bar">{chips}</div>', unsafe_allow_html=True)
+
+
 # ---------------------------------------------------------------------------
 # Header
 # ---------------------------------------------------------------------------
@@ -322,23 +408,21 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
+        if msg["role"] == "assistant" and msg.get("rewritten_query"):
+            st.caption(f"Rewritten query: _{msg['rewritten_query']}_")
+
+        if msg["role"] == "assistant" and len(msg.get("sub_queries", [])) > 1:
+            with st.expander("Sub-queries", expanded=False):
+                for i, sub_query in enumerate(msg["sub_queries"], 1):
+                    st.text(f"  {i}. {sub_query}")
+
         # Show sources if available
         if msg["role"] == "assistant" and msg.get("sources"):
             with st.expander(
                 f"Sources ({len(msg['sources'])} results)", expanded=False
             ):
                 for src in msg["sources"]:
-                    st.markdown(
-                        f"""
-                    <div class="source-card">
-                        <span class="source-uid">{src["uid_formatted"]}</span>
-                        <span class="source-label">{src["label"]}</span>
-                        <span class="source-score"> — score: {src["score"]}</span>
-                        <div class="source-snippet">{src["context_snippet"][:200]}{"…" if len(src["context_snippet"]) > 200 else ""}</div>
-                    </div>
-                    """,
-                        unsafe_allow_html=True,
-                    )
+                    render_source_card(src)
 
         # Show cypher query if available
         if msg["role"] == "assistant" and msg.get("cypher_query"):
@@ -347,18 +431,7 @@ for msg in st.session_state.messages:
 
         # Show timings if available
         if msg["role"] == "assistant" and msg.get("timings"):
-            timings = msg["timings"]
-            chips = "".join(
-                [
-                    f'<span class="timing-chip">{k}: {v:.2f}s</span>'
-                    for k, v in timings.items()
-                ]
-            )
-            total = sum(timings.values())
-            chips += f'<span class="timing-chip" style="border-color:rgba(79,139,249,0.3);color:#7AAFFF;">total: {total:.2f}s</span>'
-            st.markdown(
-                f'<div class="timing-bar">{chips}</div>', unsafe_allow_html=True
-            )
+            render_timings(msg["timings"])
 
 
 # ---------------------------------------------------------------------------
@@ -427,31 +500,11 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
                         f"Nguồn tham khảo ({len(sources)} kết quả)", expanded=False
                     ):
                         for src in sources:
-                            st.markdown(
-                                f"""
-                            <div class="source-card">
-                                <span class="source-uid">{src["uid_formatted"]}</span>
-                                <span class="source-label">{src["label"]}</span>
-                                <span class="source-score"> — score: {src["score"]}</span>
-                                <div class="source-snippet">{src["context_snippet"][:200]}{"…" if len(src["context_snippet"]) > 200 else ""}</div>
-                            </div>
-                            """,
-                                unsafe_allow_html=True,
-                            )
+                            render_source_card(src)
 
                 # Show timings
                 if timings:
-                    chips = "".join(
-                        [
-                            f'<span class="timing-chip">{k}: {v:.2f}s</span>'
-                            for k, v in timings.items()
-                        ]
-                    )
-                    total = sum(timings.values())
-                    chips += f'<span class="timing-chip" style="border-color:rgba(79,139,249,0.3);color:#7AAFFF;">total: {total:.2f}s</span>'
-                    st.markdown(
-                        f'<div class="timing-bar">{chips}</div>', unsafe_allow_html=True
-                    )
+                    render_timings(timings)
 
                 # Save to session state
                 st.session_state.messages.append(
@@ -461,6 +514,8 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
                         "sources": sources,
                         "timings": timings,
                         "cypher_query": cypher_query,
+                        "rewritten_query": rewritten,
+                        "sub_queries": sub_queries,
                     }
                 )
 

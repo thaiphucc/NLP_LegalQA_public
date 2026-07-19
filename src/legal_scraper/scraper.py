@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
 
@@ -42,7 +44,14 @@ class LegalDocumentScraper:
             tag.insert_before("\n")
         return soup.get_text()
 
-    def save_document(self, doc_guid: str) -> Path:
+    @staticmethod
+    def source_url(doc_guid: str) -> str:
+        query = urlencode({"docGUId": doc_guid, "tabName": "noidung"})
+        return f"https://phapluat.gov.vn/api/legal-documents/detail?{query}"
+
+    def save_document(
+        self, doc_guid: str, *, generator_command: str | None = None
+    ) -> Path:
         """Download a document's full content and save as .txt + .json metadata."""
         detail = self.get_content(doc_guid)
         safe_name = doc_guid
@@ -55,6 +64,11 @@ class LegalDocumentScraper:
 
         # Save metadata as JSON (everything except the large HTML blob)
         meta = {k: v for k, v in detail.items() if k != "docContent"}
+        meta["_provenance"] = {
+            "source_url": self.source_url(doc_guid),
+            "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            "generator_command": generator_command,
+        }
         json_path = self.output_dir / f"{safe_name}.json"
         json_path.write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -63,7 +77,12 @@ class LegalDocumentScraper:
         return txt_path
 
     def scrape(
-        self, keywords: str, max_docs: int | None = None, **search_kwargs
+        self,
+        keywords: str,
+        max_docs: int | None = None,
+        *,
+        generator_command: str | None = None,
+        **search_kwargs,
     ) -> list[Path]:
         """Search for documents and save them all. Returns list of saved file paths."""
         docs = self.search(keywords, **search_kwargs)
@@ -75,7 +94,7 @@ class LegalDocumentScraper:
             guid = doc["docGUId"]
             clear_name = doc.get("docNameClear", doc.get("docName", guid))
             print(f"  Downloading: {clear_name}")
-            path = self.save_document(guid)
+            path = self.save_document(guid, generator_command=generator_command)
             saved.append(path)
             print(f"  Saved: {path}")
 

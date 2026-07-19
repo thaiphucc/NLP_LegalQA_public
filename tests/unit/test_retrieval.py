@@ -119,3 +119,57 @@ def test_build_context_str_adds_amendment_sibling_and_child_context():
     assert "Updated penalty range" in context
     assert "Sibling point b" in context
     assert "Child detail" in context
+
+
+def test_decomposed_pipeline_records_each_retrieval_stage(monkeypatch):
+    class FakeDecomposer:
+        def decompose(self, query):
+            return [{"query": f"formal {query}"}]
+
+    class PipelineEmbedder:
+        def multi_search(self, sub_queries, k, hybrid):
+            return {
+                0: [SearchResult("doc::article::1", "Article", 0.9)],
+                1: [SearchResult("doc::article::1", "Article", 0.8)],
+            }
+
+        def fetch_node_hierarchy(self, uids):
+            return {uid: f"Context for {uid}" for uid in uids}
+
+        def fetch_abolished_uids(self, uids):
+            return {uid: [] for uid in uids}
+
+        def fetch_doc_effect_dates(self, doc_ids):
+            return {doc_id: "2025-01-01" for doc_id in doc_ids}
+
+        def fetch_amends(self, uids):
+            return {uid: [] for uid in uids}
+
+        def fetch_source_metadata(self, uids):
+            return {uid: {"document_number": "doc"} for uid in uids}
+
+    class FakeReranker:
+        def rerank(self, query, documents, top_k):
+            return [(0, 1.0)]
+
+    monkeypatch.setattr("legal_scraper.query_parser.QueryDecomposer", FakeDecomposer)
+
+    result = retrieval.retrieve_and_build_context(
+        embedder=PipelineEmbedder(),
+        reranker=FakeReranker(),
+        query="question",
+        decompose=True,
+        top_k=1,
+    )
+
+    assert result.final_results
+    assert result.source_metadata_map["doc::article::1"]["document_number"] == "doc"
+    assert {
+        "decompose",
+        "search",
+        "aggregation",
+        "context_fetch",
+        "rerank",
+        "heuristic_rerank",
+        "context_build",
+    }.issubset(result.timings)

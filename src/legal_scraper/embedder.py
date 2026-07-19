@@ -1,9 +1,18 @@
 from collections import namedtuple
 from typing import List
+from urllib.parse import urlencode
 
 from neo4j import GraphDatabase
 
 SearchResult = namedtuple("SearchResult", ["uid", "label", "score"])
+
+RETRIEVAL_LABELS = ("Article", "Clause", "Point")
+REQUIRED_RETRIEVAL_INDEXES = {
+    f"{label}_{index_type}_index"
+    for label in RETRIEVAL_LABELS
+    for index_type in ("fulltext", "embedding")
+}
+SOURCE_DETAIL_ENDPOINT = "https://phapluat.gov.vn/api/legal-documents/detail"
 
 
 class VietnameseEmbeddings:
@@ -70,6 +79,109 @@ class Neo4jEmbedder:
                 self.uri, auth=(self.user, self.password)
             )
         return self._driver
+
+    @staticmethod
+    def _source_url(doc_guid: str | None) -> str | None:
+        if not doc_guid:
+            return None
+        return f"{SOURCE_DETAIL_ENDPOINT}?{urlencode({'docGUId': doc_guid, 'tabName': 'noidung'})}"
+
+    def get_embedding_counts(
+        self, labels: tuple[str, ...] = RETRIEVAL_LABELS
+    ) -> dict[str, dict[str, int]]:
+        """Return total and embedded node counts for retrieval labels."""
+        counts: dict[str, dict[str, int]] = {}
+        with self._get_driver().session(database=self.database) as session:
+            for label in labels:
+                if label not in RETRIEVAL_LABELS:
+                    raise ValueError(f"Unsupported retrieval label: {label}")
+                row = session.run(
+                    f"MATCH (n:{label}) RETURN count(n) AS total, "
+                    "count(n.embedding) AS embedded"
+                ).single()
+                counts[label] = {
+                    "total": int(row["total"]),
+                    "embedded": int(row["embedded"]),
+                }
+        return counts
+
+    def clear_embeddings(self, label: str) -> None:
+        """Remove stored embeddings for one supported retrieval label."""
+        if label not in RETRIEVAL_LABELS:
+            raise ValueError(f"Unsupported retrieval label: {label}")
+        with self._get_driver().session(database=self.database) as session:
+            session.run(f"MATCH (n:{label}) REMOVE n.embedding").consume()
+
+    def await_indexes(self, timeout: int = 300) -> None:
+        """Wait until Neo4j finishes populating indexes."""
+        with self._get_driver().session(database=self.database) as session:
+            session.run("CALL db.awaitIndexes($timeout)", timeout=timeout).consume()
+
+    def get_database_status(self) -> dict:
+        """Return data, relationship, embedding, and index readiness details."""
+        node_labels = (
+            "Document",
+            "Part",
+            "Chapter",
+            "Section",
+            *RETRIEVAL_LABELS,
+        )
+        relationship_types = (
+            "HAS_PART",
+            "HAS_CHAPTER",
+            "HAS_SECTION",
+            "HAS_ARTICLE",
+            "HAS_CLAUSE",
+            "HAS_POINT",
+            "AMENDS",
+        )
+        with self._get_driver().session(database=self.database) as session:
+            node_counts = {
+                label: int(
+                    session.run(f"MATCH (n:{label}) RETURN count(n) AS count").single()[
+                        "count"
+                    ]
+                )
+                for label in node_labels
+            }
+            relationship_counts = {
+                rel: int(
+                    session.run(
+                        f"MATCH ()-[r:{rel}]->() RETURN count(r) AS count"
+                    ).single()["count"]
+                )
+                for rel in relationship_types
+            }
+            index_states = {
+                row["name"]: row["state"]
+                for row in session.run(
+                    "SHOW INDEXES YIELD name, state RETURN name, state"
+                )
+            }
+
+        embedding_counts = self.get_embedding_counts()
+        missing_indexes = sorted(REQUIRED_RETRIEVAL_INDEXES - index_states.keys())
+        offline_indexes = sorted(
+            name
+            for name in REQUIRED_RETRIEVAL_INDEXES
+            if name in index_states and index_states[name] != "ONLINE"
+        )
+        incomplete_embeddings = sorted(
+            label
+            for label, counts in embedding_counts.items()
+            if counts["embedded"] < counts["total"]
+        )
+        return {
+            "documents": node_counts["Document"],
+            "retrieval_nodes": sum(node_counts[label] for label in RETRIEVAL_LABELS),
+            "node_counts": node_counts,
+            "relationship_counts": relationship_counts,
+            "embedding_counts": embedding_counts,
+            "index_states": index_states,
+            "missing_indexes": missing_indexes,
+            "offline_indexes": offline_indexes,
+            "incomplete_embeddings": incomplete_embeddings,
+        }
 
     def embed_label(self, labels: str | list[str], batch_size: int = 32) -> None:
         """Generate and store embeddings for all nodes of the given label(s).
@@ -481,9 +593,15 @@ class Neo4jEmbedder:
         
         WITH DISTINCT target_uid, h_node
         MATCH (amending_doc:Document)-[*]->(amending_node)-[r:AMENDS]->(h_node)
+        OPTIONAL MATCH (amending_doc)-[:HAS_STATUS]->(amending_status:EffectStatus)
         RETURN target_uid,
                amending_node.uid AS amending_uid,
+               r.type AS relation_type,
+               amending_doc.doc_identity AS amending_document_number,
+               amending_doc.doc_name AS amending_document_title,
+               amending_doc.doc_guid AS amending_doc_guid,
                amending_doc.effect_date AS effect_date,
+               amending_status.name AS amending_status,
                labels(amending_node) AS amending_labels,
                amending_node.content AS amending_content,
                h_node.uid AS amended_uid,
@@ -503,7 +621,12 @@ class Neo4jEmbedder:
                 result_map[target_uid].append(
                     {
                         "amending_uid": record["amending_uid"],
+                        "relation_type": record["relation_type"],
+                        "amending_document_number": record["amending_document_number"],
+                        "amending_document_title": record["amending_document_title"],
+                        "source_url": self._source_url(record["amending_doc_guid"]),
                         "effect_date": record["effect_date"],
+                        "status": record["amending_status"],
                         "amending_label": amending_labels[0]
                         if amending_labels
                         else "Unknown",
@@ -515,6 +638,40 @@ class Neo4jEmbedder:
                     }
                 )
         return result_map
+
+    def fetch_source_metadata(self, uids: list[str]) -> dict[str, dict]:
+        """Fetch document-level citation metadata for provision UIDs."""
+        if not uids:
+            return {}
+        query = """
+        UNWIND $uids AS target_uid
+        MATCH (target) WHERE target.uid = target_uid
+        MATCH (document:Document {doc_identity: split(target_uid, '::')[0]})
+        OPTIONAL MATCH (document)-[:HAS_STATUS]->(status:EffectStatus)
+        RETURN target_uid,
+               document.doc_identity AS document_number,
+               document.doc_name AS document_title,
+               document.doc_guid AS doc_guid,
+               document.effect_date AS effective_date,
+               document.expire_date AS expire_date,
+               status.name AS status
+        """
+        metadata: dict[str, dict] = {}
+        with self._get_driver().session(database=self.database) as session:
+            for record in session.run(query, uids=uids):
+                effective_date = record["effective_date"]
+                expire_date = record["expire_date"]
+                metadata[record["target_uid"]] = {
+                    "document_number": record["document_number"],
+                    "document_title": record["document_title"],
+                    "source_url": self._source_url(record["doc_guid"]),
+                    "effective_date": str(effective_date)[:10]
+                    if effective_date
+                    else None,
+                    "expire_date": str(expire_date)[:10] if expire_date else None,
+                    "status": record["status"],
+                }
+        return metadata
 
     def fetch_abolished_uids(self, uids: list[str]) -> dict[str, list[str]]:
         """Check which UIDs have been abolished/replaced via AMENDS edges.
