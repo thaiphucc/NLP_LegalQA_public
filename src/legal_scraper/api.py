@@ -1,37 +1,24 @@
-"""FastAPI backend exposing the Legal QA chat pipeline.
-
-Mirrors the CLI ``chat`` command:  rewrite → route → decompose → search →
-rerank → heuristic-rerank → expand → generate.
-
-All heavyweight components (Neo4jEmbedder, QueryRewriter, QueryRouter,
-AnswerGenerator, VietnameseReranker) are initialised **once** at startup and
-shared across requests.  Conversation history is managed client-side — the
-caller sends the full ``chat_history`` list with every request.
-
-Usage::
-
-    uv run uvicorn legal_scraper.api:app --host 0.0.0.0 --port 8000 --reload
-"""
+"""FastAPI backend for the Vietnamese Legal Graph RAG application."""
 
 from __future__ import annotations
 
 import os
-import sys
 import time
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Literal
 
-from fastapi import FastAPI
+import requests
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from neo4j.exceptions import Neo4jError, ServiceUnavailable
 from pydantic import BaseModel, Field
 
-# Ensure src/ is importable
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from legal_scraper.config import ConfigurationError, RuntimeConfig
+
 
 try:
     from dotenv import load_dotenv
-except ModuleNotFoundError:  # pragma: no cover - keeps offline demo resilient
+except ModuleNotFoundError:  # pragma: no cover
 
     def load_dotenv(*args, **kwargs):
         return False
@@ -40,23 +27,14 @@ except ModuleNotFoundError:  # pragma: no cover - keeps offline demo resilient
 load_dotenv()
 
 
-# ---------------------------------------------------------------------------
-# Pydantic models
-# ---------------------------------------------------------------------------
-
-
 class ChatMessage(BaseModel):
     role: str = Field(..., pattern="^(user|assistant)$")
     content: str
 
 
 class ChatRequest(BaseModel):
-    """Request body for ``POST /chat``."""
-
-    query: str
+    query: str = Field(..., min_length=1, max_length=4000)
     chat_history: list[ChatMessage] = Field(default_factory=list)
-
-    # Pipeline flags — mirrors every CLI ``chat`` flag
     decompose: bool = True
     hybrid: bool = True
     aggregate: str = Field(default="rrf", pattern="^(rrf|mean_score|max)$")
@@ -64,9 +42,10 @@ class ChatRequest(BaseModel):
     rerank_top: int = Field(default=15, ge=1, le=100)
     top_k: int = Field(default=8, ge=1, le=50)
     max_history: int = Field(default=10, ge=1, le=50)
-    labels: list[str] = Field(default_factory=lambda: ["Article", "Clause", "Point"])
+    labels: list[Literal["Article", "Clause", "Point"]] = Field(
+        default_factory=lambda: ["Article", "Clause", "Point"]
+    )
     expand: bool = False
-    provider: str | None = None  # "local" | "openrouter" | None (use env)
 
 
 class SourceItem(BaseModel):
@@ -88,11 +67,15 @@ class ChatResponse(BaseModel):
     cypher_query: str | None = None
 
 
-# ---------------------------------------------------------------------------
-# Global component references (populated during lifespan)
-# ---------------------------------------------------------------------------
-
 _components: dict[str, Any] = {}
+REQUIRED_INDEXES = {
+    "Article_fulltext_index",
+    "Clause_fulltext_index",
+    "Point_fulltext_index",
+    "Article_embedding_index",
+    "Clause_embedding_index",
+    "Point_embedding_index",
+}
 
 
 def _demo_mode_enabled() -> bool:
@@ -101,16 +84,28 @@ def _demo_mode_enabled() -> bool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialise heavy components once at startup, tear down on shutdown."""
-    if _demo_mode_enabled():
-        _components["demo_mode"] = True
-        _components["provider"] = "demo"
-        _components["model_name"] = "offline-demo"
-        _components["base_url"] = "none"
+    """Initialize shared components and expose startup failures via readiness."""
+    try:
+        settings = RuntimeConfig.from_env()
+    except ConfigurationError as exc:
+        _components["startup_error"] = str(exc)
+        print(f"[api] Configuration error: {exc}")
+        yield
+        _components.clear()
+        return
+
+    if settings.demo_mode:
+        _components.update(
+            {
+                "demo_mode": True,
+                "provider": "demo",
+                "model_name": "offline-demo",
+                "settings": settings,
+            }
+        )
         print("[api] Demo mode enabled. Heavy RAG components were not loaded.")
         yield
         _components.clear()
-        print("[api] Demo shutdown complete.")
         return
 
     from legal_scraper.embedder import Neo4jEmbedder
@@ -118,139 +113,214 @@ async def lifespan(app: FastAPI):
     from legal_scraper.query_rewriter import QueryRewriter
     from legal_scraper.reranker import VietnameseReranker
     from legal_scraper.router import QueryRouter
-    from legal_scraper.text2cypher import Neo4jGeminiQuery
 
-    print("[api] Initializing components …")
-    t0 = time.time()
-
-    embedder = Neo4jEmbedder(
-        uri=os.getenv("NEO4J_URI", ""),
-        user=os.getenv("NEO4J_USER", ""),
-        password=os.getenv("NEO4J_PASSWORD", ""),
-        database=os.getenv("NEO4J_DATABASE", "neo4j"),
-    )
-    rewriter = QueryRewriter()
-    router = QueryRouter()
-    generator = AnswerGenerator()
-    reranker = VietnameseReranker()
-
+    assert settings.neo4j is not None
+    assert settings.llm is not None
+    embedder = None
+    print("[api] Initializing full RAG components...")
+    started = time.time()
     try:
-        cypher_tool = Neo4jGeminiQuery(
-            url=os.getenv("NEO4J_URI", ""),
-            user=os.getenv("NEO4J_USER", ""),
-            password=os.getenv("NEO4J_PASSWORD", ""),
-            gemini_api_key=os.getenv("OPENROUTER_API_KEY", ""),
+        embedder = Neo4jEmbedder(
+            uri=settings.neo4j.uri,
+            user=settings.neo4j.user,
+            password=settings.neo4j.password,
+            database=settings.neo4j.database,
         )
-    except Exception as e:
-        print(f"[api] Warning: cypher_tool init failed: {e}")
+        rewriter = QueryRewriter()
+        router = QueryRouter()
+        generator = AnswerGenerator(raise_on_error=True)
+        reranker = VietnameseReranker()
+
         cypher_tool = None
+        if settings.enable_cypher_query:
+            if settings.llm.provider != "openrouter":
+                print("[api] Cypher queries require LLM_PROVIDER=openrouter; disabled.")
+            else:
+                try:
+                    from legal_scraper.text2cypher import Neo4jGeminiQuery
 
-    _components["embedder"] = embedder
-    _components["rewriter"] = rewriter
-    _components["router"] = router
-    _components["generator"] = generator
-    _components["reranker"] = reranker
-    _components["cypher_tool"] = cypher_tool
+                    cypher_tool = Neo4jGeminiQuery(
+                        url=settings.neo4j.uri,
+                        user=settings.neo4j.user,
+                        password=settings.neo4j.password,
+                        gemini_api_key=settings.llm.api_key,
+                    )
+                except Exception as exc:
+                    print(f"[api] Cypher tool disabled: {exc}")
 
-    provider = os.getenv("LLM_PROVIDER", "local")
-    _components["provider"] = provider
-    _components["model_name"] = getattr(rewriter.llm, "model_name", "unknown")
-    _components["base_url"] = getattr(rewriter.llm, "openai_api_base", "unknown")
+        _components.update(
+            {
+                "settings": settings,
+                "embedder": embedder,
+                "rewriter": rewriter,
+                "router": router,
+                "generator": generator,
+                "reranker": reranker,
+                "cypher_tool": cypher_tool,
+                "provider": settings.llm.provider,
+                "model_name": settings.llm.model,
+            }
+        )
+        print(f"[api] Components loaded in {time.time() - started:.1f}s")
+    except Exception as exc:
+        if embedder is not None:
+            embedder.close()
+        _components.clear()
+        _components["startup_error"] = f"Component initialization failed: {exc}"
+        print(f"[api] Component initialization failed: {exc}")
 
-    print(f"[api] Components ready ({time.time() - t0:.1f}s)")
-    print(f"[api] LLM Provider: {provider}")
-    print(f"[api] Model:    {_components['model_name']}")
-    print(f"[api] Base URL: {_components['base_url']}")
+    yield
 
-    yield  # app is running
-
-    # Shutdown
-    embedder.close()
+    current_embedder = _components.get("embedder")
+    if current_embedder is not None:
+        current_embedder.close()
     _components.clear()
     print("[api] Shutdown complete.")
 
 
-# ---------------------------------------------------------------------------
-# FastAPI app
-# ---------------------------------------------------------------------------
-
 app = FastAPI(
     title="Legal QA API",
-    description="Vietnamese traffic-law RAG chatbot API",
+    description="Vietnamese traffic-law Graph RAG chatbot API",
     version="1.0.0",
     lifespan=lifespan,
 )
 
 allow_origins = [
-    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8501").split(",")
+    if origin.strip()
 ]
-if not allow_origins:
-    allow_origins = ["*"]
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allow_origins,
-    allow_credentials=True if allow_origins != ["*"] else False,
-    allow_methods=["*"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
 
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
+def _database_readiness(embedder) -> dict[str, Any]:
+    with embedder._get_driver().session(database=embedder.database) as session:
+        documents = session.run("MATCH (n:Document) RETURN count(n) AS count").single()[
+            "count"
+        ]
+        retrieval_nodes = session.run(
+            "MATCH (n) WHERE n:Article OR n:Clause OR n:Point RETURN count(n) AS count"
+        ).single()["count"]
+        index_rows = session.run("SHOW INDEXES YIELD name, state RETURN name, state")
+        index_states = {row["name"]: row["state"] for row in index_rows}
+
+    missing_indexes = sorted(REQUIRED_INDEXES - index_states.keys())
+    offline_indexes = sorted(
+        name
+        for name in REQUIRED_INDEXES
+        if name in index_states and index_states[name] != "ONLINE"
+    )
+    return {
+        "documents": documents,
+        "retrieval_nodes": retrieval_nodes,
+        "missing_indexes": missing_indexes,
+        "offline_indexes": offline_indexes,
+    }
+
+
+def _probe_llm(settings: RuntimeConfig) -> None:
+    assert settings.llm is not None
+    headers = {}
+    if settings.llm.api_key != "not-needed":
+        headers["Authorization"] = f"Bearer {settings.llm.api_key}"
+    try:
+        response = requests.get(settings.llm.models_url, headers=headers, timeout=8)
+    except requests.RequestException as exc:
+        raise RuntimeError("LLM endpoint is unreachable") from exc
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"LLM endpoint returned HTTP {response.status_code}; check URL and API key"
+        )
+
+
+def _require_ready(*, check_llm: bool = False) -> dict[str, Any]:
+    startup_error = _components.get("startup_error")
+    if startup_error:
+        raise HTTPException(status_code=503, detail=startup_error)
+    if _components.get("demo_mode"):
+        return {"status": "ready", "mode": "demo"}
+    embedder = _components.get("embedder")
+    settings = _components.get("settings")
+    if embedder is None or settings is None:
+        raise HTTPException(status_code=503, detail="Components are initializing")
+    try:
+        database = _database_readiness(embedder)
+    except (Neo4jError, ServiceUnavailable, OSError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Neo4j is unavailable; start or configure the database",
+        ) from exc
+    if database["documents"] == 0 or database["retrieval_nodes"] == 0:
+        raise HTTPException(
+            status_code=503,
+            detail="Neo4j is empty; run scripts/bootstrap_neo4j.py",
+        )
+    if database["missing_indexes"] or database["offline_indexes"]:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Retrieval indexes are not ready",
+                "missing_indexes": database["missing_indexes"],
+                "offline_indexes": database["offline_indexes"],
+            },
+        )
+    if check_llm:
+        try:
+            _probe_llm(settings)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"status": "ready", "mode": "real", **database}
 
 
 @app.get("/health")
-async def health():
-    """Health check — returns component status and LLM info."""
-    ready = bool(_components)
+def health():
+    """Liveness endpoint. Use /ready before routing user traffic."""
+    startup_error = _components.get("startup_error")
+    initialized = bool(_components) and not startup_error
     return {
-        "status": "ok" if ready else "initializing",
+        "status": "ok" if initialized else "degraded",
+        "ready": initialized and bool(_components.get("demo_mode")),
         "demo_mode": bool(_components.get("demo_mode")),
-        "components_loaded": list(_components.keys()),
         "provider": _components.get("provider"),
         "model": _components.get("model_name"),
-        "base_url": _components.get("base_url"),
+        "startup_error": startup_error,
     }
 
 
 @app.get("/ready")
-def ready():
-    """Readiness probe: validates database connection and component status."""
-    from fastapi import HTTPException
+def ready(check_llm: bool = False):
+    """Readiness endpoint for configuration, data, indexes and optional LLM probe."""
+    return _require_ready(check_llm=check_llm)
 
-    if _components.get("demo_mode"):
-        return {"status": "ready (demo)"}
 
-    if not _components:
-        raise HTTPException(status_code=503, detail="Components initializing")
-
-    embedder = _components.get("embedder")
-    if not embedder:
-        raise HTTPException(status_code=503, detail="Database not configured")
+def _generate(call: Callable[[], str]) -> str:
+    from legal_scraper.generator import AnswerGenerationError
 
     try:
-        # Check connection using a fast query
-        with embedder._get_driver().session(database=embedder.database) as session:
-            result = session.run("RETURN 1")
-            if result.single()[0] != 1:
-                raise Exception("DB test query failed")
-    except Exception as e:
-        raise HTTPException(status_code=503, detail=f"Database connection failed: {e}")
-
-    return {"status": "ready"}
+        return call()
+    except AnswerGenerationError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="The LLM provider failed to generate an answer; check provider logs and credentials",
+        ) from exc
 
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
-    """Full chat pipeline: rewrite → route → decompose → search → rerank → generate."""
     if _components.get("demo_mode"):
         from legal_scraper.demo import build_demo_response
 
-        demo_resp = build_demo_response(req.query)
-        demo_resp["mode"] = "demo"
-        return ChatResponse(**demo_resp)
+        demo_response = build_demo_response(req.query)
+        demo_response["mode"] = "demo"
+        return ChatResponse(**demo_response)
+
+    _require_ready(check_llm=False)
 
     from legal_scraper.embedder import Neo4jEmbedder
 
@@ -261,63 +331,55 @@ def chat(req: ChatRequest):
     reranker = _components["reranker"]
 
     timings: dict[str, float] = {}
-    sources: list[SourceItem] = []
-    sub_query_texts: list[str] = []
+    history = [message.model_dump() for message in req.chat_history]
+    history = history[-req.max_history * 2 :]
 
-    # Trim history to max_history turns (each turn = 2 messages)
-    history_dicts = [m.model_dump() for m in req.chat_history]
-    max_msgs = req.max_history * 2
-    if len(history_dicts) > max_msgs:
-        history_dicts = history_dicts[-max_msgs:]
-
-    # --- Step 0: Route the ORIGINAL query first ---
-    # This must happen BEFORE rewriting, because the rewriter will
-    # incorporate chat history and transform greetings like "hello" into
-    # legal questions, preventing the router from recognising them.
-    t0 = time.time()
+    started = time.time()
     intent = router.route(req.query)
-    timings["route"] = round(time.time() - t0, 3)
+    timings["route"] = round(time.time() - started, 3)
 
     if intent == "reject":
-        answer = "Xin lỗi, tôi là chatbot pháp luật giao thông đường bộ Việt Nam. Câu hỏi của bạn nằm ngoài phạm vi tư vấn của tôi."
         return ChatResponse(
-            answer=answer,
+            answer=(
+                "Xin lỗi, tôi chỉ hỗ trợ câu hỏi về pháp luật giao thông đường bộ "
+                "Việt Nam."
+            ),
             intent=intent,
             timings=timings,
         )
 
     if intent == "direct_answer":
-        t1 = time.time()
-        answer = generator.generate_direct_answer(req.query)
-        timings["generation"] = round(time.time() - t1, 3)
-        return ChatResponse(
-            answer=answer,
-            intent=intent,
-            timings=timings,
-        )
+        started = time.time()
+        answer = _generate(lambda: generator.generate_direct_answer(req.query))
+        timings["generation"] = round(time.time() - started, 3)
+        return ChatResponse(answer=answer, intent=intent, timings=timings)
 
-    # --- Step 1: Rewrite (only for "retrieve" and "cypher_query" intent) ---
-    t1 = time.time()
-    rewritten_query = rewriter.rewrite(history_dicts, req.query)
-    timings["rewrite"] = round(time.time() - t1, 3)
+    started = time.time()
+    rewritten_query = rewriter.rewrite(history, req.query)
+    timings["rewrite"] = round(time.time() - started, 3)
 
     if intent == "cypher_query":
-        t2 = time.time()
         cypher_tool = _components.get("cypher_tool")
-        if not cypher_tool:
-            return ChatResponse(
-                answer="Xin lỗi, tính năng tra cứu bằng Cypher hiện không khả dụng (chưa được cấu hình).",
-                intent=intent,
-                timings=timings,
+        if cypher_tool is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Cypher query mode is disabled; set ENABLE_CYPHER_QUERY=1 with OpenRouter",
             )
-
-        raw_result, generated_cypher = cypher_tool.run(rewritten_query)
-        if isinstance(raw_result, str):
-            answer = raw_result
-        else:
-            answer = generator.generate_cypher_answer(rewritten_query, str(raw_result))
-
-        timings["cypher"] = round(time.time() - t2, 3)
+        started = time.time()
+        try:
+            raw_result, generated_cypher = cypher_tool.run(rewritten_query)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Cypher query failed") from exc
+        answer = (
+            raw_result
+            if isinstance(raw_result, str)
+            else _generate(
+                lambda: generator.generate_cypher_answer(
+                    rewritten_query, str(raw_result)
+                )
+            )
+        )
+        timings["cypher"] = round(time.time() - started, 3)
         return ChatResponse(
             answer=answer,
             intent=intent,
@@ -326,57 +388,63 @@ def chat(req: ChatRequest):
             cypher_query=generated_cypher,
         )
 
-    # --- intent == "retrieve" ---
     from legal_scraper.retrieval import retrieve_and_build_context
 
-    retrieval_result = retrieve_and_build_context(
-        embedder=embedder,
-        reranker=reranker,
-        query=rewritten_query,
-        decompose=req.decompose,
-        hybrid=req.hybrid,
-        aggregate=req.aggregate,
-        fetch_k=req.fetch_k,
-        rerank_top=req.rerank_top,
-        top_k=req.top_k,
-        labels=req.labels,
-        expand=req.expand,
-    )
-    timings.update(retrieval_result.timings)
-    sub_query_texts = retrieval_result.sub_queries
+    try:
+        retrieval = retrieve_and_build_context(
+            embedder=embedder,
+            reranker=reranker,
+            query=rewritten_query,
+            decompose=req.decompose,
+            hybrid=req.hybrid,
+            aggregate=req.aggregate,
+            fetch_k=req.fetch_k,
+            rerank_top=req.rerank_top,
+            top_k=req.top_k,
+            labels=req.labels,
+            expand=req.expand,
+        )
+    except (Neo4jError, ServiceUnavailable, OSError) as exc:
+        raise HTTPException(status_code=503, detail="Neo4j retrieval failed") from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail="Retrieval pipeline failed"
+        ) from exc
 
-    if not retrieval_result.final_results:
+    timings.update(retrieval.timings)
+    if not retrieval.final_results:
         return ChatResponse(
             answer="Không tìm thấy kết quả phù hợp trong cơ sở dữ liệu pháp luật.",
             intent=intent,
             timings=timings,
             rewritten_query=rewritten_query if rewritten_query != req.query else None,
-            sub_queries=sub_query_texts,
+            sub_queries=retrieval.sub_queries,
         )
 
-    # Build source items for the response
-    for r, (_, adj_score) in zip(
-        retrieval_result.final_results, retrieval_result.final_scores
+    sources = []
+    for result, (_, adjusted_score) in zip(
+        retrieval.final_results, retrieval.final_scores
     ):
-        ctx = retrieval_result.context_map.get((r.uid, r.label), "")
+        context = retrieval.context_map.get((result.uid, result.label), "")
         sources.append(
             SourceItem(
-                uid=r.uid,
-                label=r.label,
-                score=round(adj_score, 4),
-                uid_formatted=Neo4jEmbedder.format_uid_vn(r.uid),
-                context_snippet=ctx[:300] if ctx else "",
+                uid=result.uid,
+                label=result.label,
+                score=round(adjusted_score, 4),
+                uid_formatted=Neo4jEmbedder.format_uid_vn(result.uid),
+                context_snippet=context[:300],
             )
         )
 
-    # Generate answer
-    t4 = time.time()
-    answer = generator.generate_rag_answer(
-        req.query, retrieval_result.context_str, rewritten_query=rewritten_query
+    started = time.time()
+    answer = _generate(
+        lambda: generator.generate_rag_answer(
+            req.query,
+            retrieval.context_str,
+            rewritten_query=rewritten_query,
+        )
     )
-    timings["generation"] = round(time.time() - t4, 3)
-
-    # Sanitize surrogates
+    timings["generation"] = round(time.time() - started, 3)
     answer = answer.encode("utf-8", errors="replace").decode("utf-8")
 
     return ChatResponse(
@@ -385,23 +453,17 @@ def chat(req: ChatRequest):
         sources=sources,
         timings=timings,
         rewritten_query=rewritten_query if rewritten_query != req.query else None,
-        sub_queries=sub_query_texts,
+        sub_queries=retrieval.sub_queries,
     )
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-
 def main():
-    """Run the API server via ``uv run python -m legal_scraper.api``."""
     import uvicorn
 
     uvicorn.run(
         "legal_scraper.api:app",
         host="0.0.0.0",
-        port=8000,
+        port=int(os.getenv("PORT", "8000")),
         reload=False,
     )
 

@@ -42,7 +42,7 @@ def test_real_retrieval_pipeline_against_sample_data():
         reranker = VietnameseReranker()
 
         # Run retrieval
-        query = "quy định về tốc độ"
+        query = "quy dinh ve toc do"
         result = retrieve_and_build_context(
             embedder=embedder,
             reranker=reranker,

@@ -1,6 +1,50 @@
-version: '3.8'
+x-neo4j-client-env: &neo4j-client-env
+  NEO4J_URI: neo4j://neo4j:7687
+  NEO4J_USER: neo4j
+  NEO4J_PASSWORD: ${NEO4J_PASSWORD:-legalqa_password}
+  NEO4J_DATABASE: ${NEO4J_DATABASE:-neo4j}
 
 services:
+  neo4j:
+    image: neo4j:5.18
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-legalqa_password}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-legalqa_password}
+      NEO4J_PLUGINS: '["apoc"]'
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "cypher-shell -u neo4j -p \"$${NEO4J_PASSWORD}\" 'RETURN 1'",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 18
+      start_period: 30s
+    restart: unless-stopped
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    command: ["python", "scripts/bootstrap_neo4j.py", "--data-dir", "data"]
+    environment:
+      <<: *neo4j-client-env
+      LEGALQA_DEMO: ${LEGALQA_DEMO:-0}
+      LEGALQA_FORCE_REEMBED: ${LEGALQA_FORCE_REEMBED:-0}
+      HF_TOKEN: ${HF_TOKEN:-}
+    depends_on:
+      neo4j:
+        condition: service_healthy
+    volumes:
+      - huggingface_cache:/cache/huggingface
+    restart: "no"
+
   api:
     build:
       context: .
@@ -8,16 +52,40 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # Full RAG mode
-      - LEGALQA_DEMO=0
-      - NEO4J_URI=neo4j://neo4j:7687
-      - NEO4J_USER=neo4j
-      - NEO4J_PASSWORD=legalqa_password
-      - NEO4J_DATABASE=neo4j
-      - LLM_PROVIDER=local
-      - OPENAI_API_BASE=http://host.docker.internal:11434/v1
+      <<: *neo4j-client-env
+      LEGALQA_DEMO: ${LEGALQA_DEMO:-0}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-not-needed}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      ENABLE_CYPHER_QUERY: ${ENABLE_CYPHER_QUERY:-0}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8501}
+      HF_TOKEN: ${HF_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
-      - neo4j
+      bootstrap:
+        condition: service_completed_successfully
+    volumes:
+      - huggingface_cache:/cache/huggingface
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready', timeout=5)",
+        ]
+      interval: 20s
+      timeout: 10s
+      retries: 12
+      start_period: 90s
+    restart: unless-stopped
 
   ui:
     build:
@@ -26,20 +94,12 @@ services:
     ports:
       - "8501:8501"
     environment:
-      - API_BASE=http://api:8000
+      API_BASE: http://api:8000
     depends_on:
-      - api
-
-  neo4j:
-    image: neo4j:5.18
-    ports:
-      - "7474:7474"
-      - "7687:7687"
-    environment:
-      - NEO4J_AUTH=neo4j/legalqa_password
-      - NEO4J_PLUGINS=["apoc"]
-    volumes:
-      - neo4j_data:/data
+      api:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   neo4j_data:
+  huggingface_cache:

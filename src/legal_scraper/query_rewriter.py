@@ -1,14 +1,15 @@
 """Query rewriter for multi-turn conversation using LangChain.
 
 Uses ChatPromptTemplate + MessagesPlaceholder to contextualize follow-up
-questions based on conversation history. Supports two LLM backends via
+questions based on conversation history. Supports three LLM backends via
 a single ``ChatOpenAI`` class (works with any OpenAI-compatible endpoint):
 
-  "local"      – Your ngrok / vLLM / Ollama endpoint (default)
+  "local"      – Your ngrok / vLLM / Ollama endpoint
   "openrouter" – OpenRouter API
+  "openai"     – OpenAI API
 
 Environment variables:
-    LLM_PROVIDER       : "local" (default) or "openrouter"
+    LLM_PROVIDER       : "local", "openrouter", or "openai"
 
     # local (any OpenAI-compatible server, including ngrok)
     LLM_BASE_URL       : Base URL (default: http://localhost:8000/v1)
@@ -20,7 +21,6 @@ Environment variables:
     OPENROUTER_MODEL   : Model (default: google/gemma-4-26b-a4b-it:free)
 """
 
-import os
 from typing import List, Dict, Optional
 
 from langchain_openai import ChatOpenAI
@@ -30,6 +30,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from legal_scraper.prompts import _REWRITE_SYSTEM_PROMPT
+from legal_scraper.config import LLMConfig
 
 
 # ---------------------------------------------------------------------------
@@ -66,31 +67,15 @@ def create_chat_llm(
     Returns:
         A ready-to-use LangChain chat model.
     """
-    provider = provider or os.getenv("LLM_PROVIDER", "local")
-
-    if provider == "openrouter":
-        api_key = os.getenv("OPENROUTER_API_KEY")
-        if not api_key:
-            raise ValueError(
-                "OPENROUTER_API_KEY must be set when LLM_PROVIDER=openrouter"
-            )
-        return ChatOpenAI(
-            base_url="https://openrouter.ai/api/v1",
-            api_key=api_key,
-            model=os.getenv("OPENROUTER_MODEL", "google/gemma-4-26b-a4b-it:free"),
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **kwargs,
-        )
-    else:  # local (ngrok, vLLM, Ollama — anything OpenAI-compatible)
-        return ChatOpenAI(
-            base_url=os.getenv("LLM_BASE_URL", "http://localhost:8000/v1"),
-            api_key=os.getenv("LLM_API_KEY", "not-needed"),
-            model=os.getenv("LLM_MODEL", "gemma-4"),
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **kwargs,
-        )
+    config = LLMConfig.from_env(provider)
+    return ChatOpenAI(
+        base_url=config.base_url,
+        api_key=config.api_key,
+        model=config.model,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        **kwargs,
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -84,7 +84,7 @@ pyproject.toml
 uv.lock
 src/legal_scraper/       Core scraper, parser, Neo4j import, retrieval, reranking, API
 streamlit_ui/            Streamlit chat prototype
-scripts/                 Evaluation and local Neo4j demo setup scripts
+scripts/                 Evaluation and Neo4j bootstrap scripts
 data/                    Dataset directory
   raw/                   Raw HTML legal documents
   parsed/                Parsed JSON files
@@ -109,79 +109,102 @@ cp .env.example .env
 
 ## Running the Application
 
-There are two ways to run the application: **Demo Mode** (offline, no database required) and **Full RAG Mode** (requires Neo4j and LLM provider).
+The public repository supports two explicit modes. Full RAG is the product path; demo mode is an offline UI sample and is always labelled as demo.
 
-### 1. Demo Mode (No Database Needed)
-This mode returns deterministic sample responses and does not perform real retrieval or LLM generation. It's useful for testing the UI.
+### Full RAG with Docker Compose
 
-Using Python (uv):
+Prerequisites: Docker Desktop, an OpenRouter/OpenAI API key or a running OpenAI-compatible local model server, and enough disk space for the Vietnamese embedding and reranker models.
+
+1. Create the local environment file:
+
 ```bash
-# Terminal 1: API
-LEGALQA_DEMO=1 uv run legal-api
-
-# Terminal 2: UI
-API_BASE=http://localhost:8000 uv run --extra ui streamlit run streamlit_ui/app.py
+cp .env.example .env
 ```
 
-Using Docker:
-```bash
-# The docker-compose.yml is configured for demo mode by default
-docker-compose up --build
-```
-Access the UI at `http://localhost:8501`.
+2. Choose one LLM provider in `.env`.
 
-### 2. Full RAG Mode
+OpenRouter:
 
-#### Step 2.1: Configure Environment
-Edit `.env` (or configure your Docker environment variables) with your Neo4j and LLM provider credentials:
 ```env
-# Disable demo mode
 LEGALQA_DEMO=0
+LLM_PROVIDER=openrouter
+OPENROUTER_API_KEY=your_key
+OPENROUTER_MODEL=provider/model-id
+```
 
-# Neo4j Settings
-NEO4J_URI=neo4j://localhost:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=your_password
-NEO4J_DATABASE=neo4j
+OpenAI:
 
-# LLM Settings (e.g. OpenAI, Ollama, OpenRouter)
+```env
+LEGALQA_DEMO=0
+LLM_PROVIDER=openai
+OPENAI_API_KEY=your_key
+OPENAI_MODEL=your-model-id
+```
+
+Local Ollama/vLLM/OpenAI-compatible endpoint:
+
+```env
+LEGALQA_DEMO=0
 LLM_PROVIDER=local
-OPENAI_API_BASE=http://localhost:11434/v1
+LLM_BASE_URL=http://host.docker.internal:11434/v1
+LLM_MODEL=your-local-model-id
+LLM_API_KEY=not-needed
 ```
 
-If using Docker, update `docker-compose.yml` to reflect these settings.
+3. Build and start the complete stack:
 
-#### Step 2.2: Import Data to Neo4j
-1. Ensure Neo4j is running.
-2. Initialize Neo4j constraints:
 ```bash
-uv run python scripts/init_neo4j.py
-```
-3. Import the dataset and generate embeddings:
-```bash
-# Import the full dataset
-uv run python scripts/import_data.py --data-dir data
-```
-4. Verify the database:
-```bash
-uv run python scripts/verify_db.py
+docker compose up --build
 ```
 
-#### Step 2.3: Start Services
-Using Python (uv):
+On the first run, the `bootstrap` service waits for Neo4j, imports the legal documents and amendment edges, generates embeddings, creates BM25/vector indexes, and exits successfully before the API starts. Model downloads and embedding generation can take several minutes. Later runs reuse the Neo4j and Hugging Face cache volumes.
+
+4. Verify the real runtime:
+
 ```bash
-# Terminal 1: API
+curl "http://localhost:8000/ready?check_llm=true"
+```
+
+A usable Full RAG deployment returns HTTP 200 with `"status": "ready"`. Then open:
+
+- Streamlit UI: `http://localhost:8501`
+- FastAPI docs: `http://localhost:8000/docs`
+- Neo4j Browser: `http://localhost:7474`
+
+Useful operational commands:
+
+```bash
+docker compose logs -f bootstrap
+docker compose logs -f api
+docker compose down
+```
+
+Use `docker compose down -v` only when you intentionally want to delete the imported Neo4j database and regenerate all embeddings.
+
+### Full RAG without Docker
+
+Start Neo4j and the selected LLM endpoint first, use `neo4j://localhost:7687` in `.env`, then run:
+
+```bash
+uv sync --extra ui
+uv run python scripts/bootstrap_neo4j.py --data-dir data
 uv run legal-api
+```
 
-# Terminal 2: UI
+In another terminal:
+
+```bash
 uv run --extra ui streamlit run streamlit_ui/app.py
 ```
 
-Using Docker:
+### Offline Demo Mode
+
+Demo mode performs no retrieval or LLM generation and is intended only for UI checks:
+
 ```bash
-docker-compose up --build
+LEGALQA_DEMO=1 uv run legal-api
+uv run --extra ui streamlit run streamlit_ui/app.py
 ```
-Access the UI at `http://localhost:8501`.
 
 ## Testing
 
@@ -190,10 +213,19 @@ Run the default offline unit tests:
 uv run --extra dev pytest
 ```
 
-Run integration tests (requires configured Neo4j):
+Run the Neo4j integration tests:
+
 ```bash
-uv run --extra dev pytest -m integration
+uv run --extra dev pytest -o addopts="" -m integration tests/integration/test_sample_neo4j.py
 ```
+
+After bootstrap and LLM configuration, run the full API acceptance test:
+
+```bash
+uv run --extra dev pytest -o addopts="" -m integration tests/integration/test_real_api.py
+```
+
+CI runs the offline unit suite plus the Neo4j import/index integration test. The external-LLM acceptance test remains explicit because it requires a private API key or local model server.
 
 ## Evaluation Summary
 

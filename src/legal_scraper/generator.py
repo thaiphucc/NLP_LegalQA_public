@@ -7,11 +7,16 @@ from legal_scraper.prompts import _QA_FEW_SHOT_SYSTEM_PROMPT, _QA_USER_PROMPT
 from legal_scraper.query_rewriter import create_chat_llm
 
 
+class AnswerGenerationError(RuntimeError):
+    """Raised when the configured LLM cannot generate a response."""
+
+
 class AnswerGenerator:
     """Generates answers based on retrieved context or directly for conversational queries."""
 
-    def __init__(self, llm=None):
+    def __init__(self, llm=None, *, raise_on_error: bool = False):
         self.llm = llm or create_chat_llm(temperature=0.1, max_tokens=4096)
+        self.raise_on_error = raise_on_error
 
     def _call_llm(self, system_prompt: str, user_prompt: str) -> str:
         chain = (
@@ -66,6 +71,8 @@ class AnswerGenerator:
             )
             return self._call_llm(sys_prompt, user_prompt)
         except Exception as e:
+            if self.raise_on_error:
+                raise AnswerGenerationError("RAG generation failed") from e
             print(f"RAG Generation error: {e}")
             return "Xin lỗi, đã có lỗi xảy ra trong quá trình tổng hợp câu trả lời từ hệ thống."
 
@@ -78,6 +85,8 @@ class AnswerGenerator:
             sys_prompt = f"Bạn là một Chatbot hỗ trợ tư vấn pháp luật giao thông đường bộ Việt Nam. Hãy trả lời câu hỏi của người dùng một cách thân thiện và ngắn gọn. Ngày hiện tại: {date_str}."
             return self._call_llm(sys_prompt, f"Câu hỏi: {query}")
         except Exception as e:
+            if self.raise_on_error:
+                raise AnswerGenerationError("Direct generation failed") from e
             print(f"Direct Generation error: {e}")
             return "Xin lỗi, hiện tại tôi không thể xử lý câu hỏi này."
 
@@ -88,5 +97,7 @@ class AnswerGenerator:
             user_prompt = f"Câu hỏi: {query}\nKết quả truy xuất: {cypher_result}\nHãy trả lời câu hỏi trên."
             return self._call_llm(sys_prompt, user_prompt)
         except Exception as e:
+            if self.raise_on_error:
+                raise AnswerGenerationError("Cypher answer generation failed") from e
             print(f"Cypher Generation error: {e}")
             return "Đã xảy ra lỗi khi tạo câu trả lời từ dữ liệu truy xuất."
