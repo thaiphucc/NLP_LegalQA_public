@@ -6,12 +6,14 @@ from legal_scraper.retrieval import retrieve_and_build_context
 
 pytestmark = pytest.mark.integration
 
+
 def _missing_neo4j_env() -> list[str]:
     return [
         name
         for name in ("NEO4J_URI", "NEO4J_USER", "NEO4J_PASSWORD")
         if not os.getenv(name)
     ]
+
 
 def test_real_retrieval_pipeline_against_sample_data():
     missing = _missing_neo4j_env()
@@ -24,7 +26,7 @@ def test_real_retrieval_pipeline_against_sample_data():
         os.environ["NEO4J_PASSWORD"],
         os.getenv("NEO4J_DATABASE", "neo4j"),
     )
-    
+
     # Check if database has any nodes
     try:
         with embedder._get_driver().session(database=embedder.database) as session:
@@ -38,7 +40,7 @@ def test_real_retrieval_pipeline_against_sample_data():
 
     try:
         reranker = VietnameseReranker()
-        
+
         # Run retrieval
         query = "quy định về tốc độ"
         result = retrieve_and_build_context(
@@ -49,9 +51,9 @@ def test_real_retrieval_pipeline_against_sample_data():
             hybrid=True,
             top_k=2,
             expand=False,
-            heuristic=False
+            heuristic=False,
         )
-        
+
         # We don't assert strict equality since data might change, just check types/sizes
         assert len(result.final_results) <= 2
         assert isinstance(result.context_str, str)

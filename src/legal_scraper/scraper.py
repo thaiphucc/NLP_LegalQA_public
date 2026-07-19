@@ -36,7 +36,9 @@ class LegalDocumentScraper:
         """Strip HTML tags and return clean text with line breaks preserved."""
         soup = BeautifulSoup(html, "html.parser")
         # Insert newlines before block-level elements so get_text() preserves structure
-        for tag in soup.find_all(["p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6"]):
+        for tag in soup.find_all(
+            ["p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6"]
+        ):
             tag.insert_before("\n")
         return soup.get_text()
 
@@ -47,16 +49,22 @@ class LegalDocumentScraper:
 
         # Save plain text content
         txt_path = self.output_dir / f"{safe_name}.txt"
-        txt_path.write_text(self.html_to_text(detail.get("docContent", "")), encoding="utf-8")
+        txt_path.write_text(
+            self.html_to_text(detail.get("docContent", "")), encoding="utf-8"
+        )
 
         # Save metadata as JSON (everything except the large HTML blob)
         meta = {k: v for k, v in detail.items() if k != "docContent"}
         json_path = self.output_dir / f"{safe_name}.json"
-        json_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        json_path.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
         return txt_path
 
-    def scrape(self, keywords: str, max_docs: int | None = None, **search_kwargs) -> list[Path]:
+    def scrape(
+        self, keywords: str, max_docs: int | None = None, **search_kwargs
+    ) -> list[Path]:
         """Search for documents and save them all. Returns list of saved file paths."""
         docs = self.search(keywords, **search_kwargs)
         if max_docs is not None:

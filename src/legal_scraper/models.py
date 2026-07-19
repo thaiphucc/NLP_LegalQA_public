@@ -148,4 +148,3 @@ class Relationship:
     from_id: str
     to_label: str
     to_id: str
-

@@ -17,8 +17,14 @@ def test_build_chapter_uid_handles_parent_part():
 
 def test_build_section_uid_handles_parent_chapter_and_part():
     assert build_section_uid("doc_1", "2") == "doc_1::section::2"
-    assert build_section_uid("doc_1", "2", parent_chapter="II") == "doc_1::chapter::II::section::2"
-    assert build_section_uid("doc_1", "2", parent_chapter="II", parent_part="1") == "doc_1::part::1::chapter::II::section::2"
+    assert (
+        build_section_uid("doc_1", "2", parent_chapter="II")
+        == "doc_1::chapter::II::section::2"
+    )
+    assert (
+        build_section_uid("doc_1", "2", parent_chapter="II", parent_part="1")
+        == "doc_1::part::1::chapter::II::section::2"
+    )
 
 
 def test_build_article_uid_is_document_scoped():
@@ -27,7 +33,10 @@ def test_build_article_uid_is_document_scoped():
 
 
 def test_build_clause_uid_uses_article_context():
-    assert build_clause_uid("56/2024/QH15", "1", "3") == "56/2024/QH15::article::1::clause::3"
+    assert (
+        build_clause_uid("56/2024/QH15", "1", "3")
+        == "56/2024/QH15::article::1::clause::3"
+    )
 
 
 def test_build_point_uid_uses_full_parent_path():
@@ -44,17 +53,30 @@ def test_constraint_statements_include_document_unique_key():
 
 def test_constraint_statements_cover_all_labels():
     labels = [
-        "DocumentGroup", "DocumentType", "EffectStatus",
-        "Organization", "Signer", "Field",
-        "Part", "Chapter", "Section", "Article", "Clause", "Point",
+        "DocumentGroup",
+        "DocumentType",
+        "EffectStatus",
+        "Organization",
+        "Signer",
+        "Field",
+        "Part",
+        "Chapter",
+        "Section",
+        "Article",
+        "Clause",
+        "Point",
     ]
     for label in labels:
-        assert any(label in s for s in get_constraint_statements()), f"Missing constraint for {label}"
+        assert any(label in s for s in get_constraint_statements()), (
+            f"Missing constraint for {label}"
+        )
 
 
 def test_load_parsed_payload_extracts_document_identity(tmp_path):
     path = tmp_path / "test.json"
-    path.write_text('{"doc_stem":"test","nodes":{"document":{"doc_identity":"56/2024/QH15"}},"relationships":[]}', encoding="utf-8")
+    path.write_text(
+        '{"doc_stem":"test","nodes":{"document":{"doc_identity":"56/2024/QH15"}},"relationships":[]}',
+        encoding="utf-8",
+    )
     payload = load_parsed_payload(path)
     assert payload["nodes"]["document"]["doc_identity"] == "56/2024/QH15"
-

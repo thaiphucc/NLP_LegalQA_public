@@ -36,6 +36,7 @@ from legal_scraper.prompts import _REWRITE_SYSTEM_PROMPT
 # LLM Factory
 # ---------------------------------------------------------------------------
 
+
 def create_chat_llm(
     provider: Optional[str] = None,
     temperature: float = 0.1,
@@ -96,6 +97,7 @@ def create_chat_llm(
 # Query Rewriter
 # ---------------------------------------------------------------------------
 
+
 class QueryRewriter:
     """Rewrites follow-up queries into standalone queries using chat history.
 
@@ -118,11 +120,13 @@ class QueryRewriter:
         self.llm = llm or create_chat_llm(temperature=0, max_tokens=256)
 
         self.chain = (
-            ChatPromptTemplate.from_messages([
-                ("system", _REWRITE_SYSTEM_PROMPT),
-                MessagesPlaceholder("chat_history"),
-                ("human", "{query}"),
-            ])
+            ChatPromptTemplate.from_messages(
+                [
+                    ("system", _REWRITE_SYSTEM_PROMPT),
+                    MessagesPlaceholder("chat_history"),
+                    ("human", "{query}"),
+                ]
+            )
             | self.llm
             | StrOutputParser()
         )
@@ -176,10 +180,12 @@ class QueryRewriter:
         messages = self._to_langchain_messages(chat_history)
 
         try:
-            rewritten = self.chain.invoke({
-                "chat_history": messages,
-                "query": query,
-            })
+            rewritten = self.chain.invoke(
+                {
+                    "chat_history": messages,
+                    "query": query,
+                }
+            )
             return rewritten.strip()
         except Exception as e:
             print(f"[!] Rewrite failed: {e}. Using original query.")

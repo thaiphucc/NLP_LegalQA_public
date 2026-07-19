@@ -16,13 +16,20 @@ def build_part_uid(doc_identity: str, number: str) -> str:
     return f"{doc_identity}::part::{number}"
 
 
-def build_chapter_uid(doc_identity: str, number: str, parent_part: str | None = None) -> str:
+def build_chapter_uid(
+    doc_identity: str, number: str, parent_part: str | None = None
+) -> str:
     if parent_part:
         return f"{doc_identity}::part::{parent_part}::chapter::{number}"
     return f"{doc_identity}::chapter::{number}"
 
 
-def build_section_uid(doc_identity: str, number: str, parent_chapter: str | None = None, parent_part: str | None = None) -> str:
+def build_section_uid(
+    doc_identity: str,
+    number: str,
+    parent_chapter: str | None = None,
+    parent_part: str | None = None,
+) -> str:
     uid = f"{doc_identity}"
     if parent_part:
         uid += f"::part::{parent_part}"
@@ -165,7 +172,9 @@ class Neo4jImporter:
 
         with self.driver.session(database=self.database) as session:
             # All writes in one transaction
-            result = session.execute_write(self._tx_import, nodes, relationships, doc_identity, preamble, footer)
+            result = session.execute_write(
+                self._tx_import, nodes, relationships, doc_identity, preamble, footer
+            )
             counters.update(result)
 
         return counters
@@ -214,7 +223,9 @@ class Neo4jImporter:
 
         # ── Content hierarchy nodes + relationships ────────────────────────────
         counters["nodes"] += self._upsert_content_nodes(tx, nodes, doc_identity)
-        counters["rels"] += self._upsert_content_relationships(tx, relationships, doc_identity)
+        counters["rels"] += self._upsert_content_relationships(
+            tx, relationships, doc_identity
+        )
 
         return counters
 
@@ -385,7 +396,10 @@ class Neo4jImporter:
         # Sections
         for sec in nodes.get("sections", []):
             uid = build_section_uid(
-                doc_identity, sec["number"], sec.get("parent_chapter"), sec.get("parent_part")
+                doc_identity,
+                sec["number"],
+                sec.get("parent_chapter"),
+                sec.get("parent_part"),
             )
             tx.run(
                 """
@@ -512,9 +526,7 @@ class Neo4jImporter:
 
         return count
 
-    def _build_from_uid(
-        self, from_label: str, from_id: str, doc_identity: str
-    ) -> str:
+    def _build_from_uid(self, from_label: str, from_id: str, doc_identity: str) -> str:
         if from_label == "Document":
             return doc_identity  # doc_identity IS the Document primary key
         if from_label == "Part":
@@ -672,22 +684,28 @@ class Neo4jImporter:
 
         return counters
 
-    def _tx_import_amends(self, tx, amends_list: list[dict[str, Any]]) -> dict[str, int]:
+    def _tx_import_amends(
+        self, tx, amends_list: list[dict[str, Any]]
+    ) -> dict[str, int]:
         count = 0
         for amend in amends_list:
             # Source resolution
             src_doc = amend.get("amending_doc_identity")
             src_art = amend.get("amending_article")
-            src_cl  = amend.get("amending_clause")
-            src_pt  = amend.get("amending_point")
-            src_label, src_uid = self._resolve_amend_node_uid(src_doc, src_art, src_cl, src_pt)
+            src_cl = amend.get("amending_clause")
+            src_pt = amend.get("amending_point")
+            src_label, src_uid = self._resolve_amend_node_uid(
+                src_doc, src_art, src_cl, src_pt
+            )
 
             # Target resolution
             tgt_doc = amend.get("target_doc_identity")
             tgt_art = amend.get("target_article")
-            tgt_cl  = amend.get("target_clause")
-            tgt_pt  = amend.get("target_point")
-            tgt_label, tgt_uid = self._resolve_amend_node_uid(tgt_doc, tgt_art, tgt_cl, tgt_pt)
+            tgt_cl = amend.get("target_clause")
+            tgt_pt = amend.get("target_point")
+            tgt_label, tgt_uid = self._resolve_amend_node_uid(
+                tgt_doc, tgt_art, tgt_cl, tgt_pt
+            )
 
             amend_type = amend.get("amend_type", "sửa đổi")
 
@@ -707,7 +725,11 @@ class Neo4jImporter:
         return {"rels": count}
 
     def _resolve_amend_node_uid(
-        self, doc_identity: str, article: str | None, clause: str | None, point: str | None
+        self,
+        doc_identity: str,
+        article: str | None,
+        clause: str | None,
+        point: str | None,
     ) -> tuple[str, str]:
         if point:
             return "Point", build_point_uid(doc_identity, article, clause, point)
@@ -718,6 +740,7 @@ class Neo4jImporter:
 
 
 # ── ID property helpers ──────────────────────────────────────────────────────
+
 
 def _id_prop(label: str) -> str:
     """Return the primary key property name for a node label."""

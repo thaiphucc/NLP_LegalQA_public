@@ -19,6 +19,7 @@ from legal_scraper.reranker import VietnameseReranker
 # Data structures
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class RetrievalResult:
     """Output of the shared retrieval pipeline.
@@ -51,6 +52,7 @@ class RetrievalResult:
 # ---------------------------------------------------------------------------
 # Low-level helpers (unchanged, used by eval scripts too)
 # ---------------------------------------------------------------------------
+
 
 def aggregate_search_results(
     results_dict: Dict[int, List[SearchResult]],
@@ -169,7 +171,10 @@ def build_context_str(
         amends = amends_map.get(r.uid, [])
         if amends:
             amend_str = "\n".join(
-                [f"Đã được sửa đổi/bổ sung bởi {Neo4jEmbedder.format_uid_vn(a['amending_uid'])}: {a['amending_content']}" for a in amends]
+                [
+                    f"Đã được sửa đổi/bổ sung bởi {Neo4jEmbedder.format_uid_vn(a['amending_uid'])}: {a['amending_content']}"
+                    for a in amends
+                ]
             )
             ctx = f"{ctx}\n\n[LƯU Ý - NỘI DUNG SỬA ĐỔI]:\n{amend_str}"
 
@@ -193,10 +198,11 @@ def build_context_str_for_uids(
 ) -> str:
     """Build retrieval-style context_str when the caller already has final UIDs."""
     final_results = [
-        SearchResult(uid=uid, label=_label_from_uid(uid), score=0.0)
-        for uid in uids
+        SearchResult(uid=uid, label=_label_from_uid(uid), score=0.0) for uid in uids
     ]
-    context_map = fetch_context_for_results(embedder, final_results, include_hierarchy=True)
+    context_map = fetch_context_for_results(
+        embedder, final_results, include_hierarchy=True
+    )
     abolished_map = embedder.fetch_abolished_uids(uids)
     amends_map = embedder.fetch_amends(uids)
 
@@ -206,7 +212,9 @@ def build_context_str_for_uids(
         point_uids = [r.uid for r in final_results if r.label == "Point"]
         siblings_map = embedder.fetch_sibling_points(point_uids) if point_uids else {}
         parent_uids = [r.uid for r in final_results if r.label in ("Article", "Clause")]
-        children_map = embedder.fetch_children_context(parent_uids) if parent_uids else {}
+        children_map = (
+            embedder.fetch_children_context(parent_uids) if parent_uids else {}
+        )
 
     return build_context_str(
         final_results,
@@ -221,6 +229,7 @@ def build_context_str_for_uids(
 # ---------------------------------------------------------------------------
 # Shared retrieval pipeline
 # ---------------------------------------------------------------------------
+
 
 def retrieve_and_build_context(
     *,
@@ -296,7 +305,9 @@ def retrieve_and_build_context(
         result.sub_queries = [sq["query"] for sq in sub_queries]
 
         raw_results = embedder.multi_search(sub_queries, k=fetch_k, hybrid=hybrid)
-        search_results = aggregate_search_results(raw_results, strategy=aggregate)[:fetch_k]
+        search_results = aggregate_search_results(raw_results, strategy=aggregate)[
+            :fetch_k
+        ]
         rerank_query = " ".join([sq["query"] for sq in sub_queries[:-1]])
     else:
         t = time.time()
@@ -318,7 +329,9 @@ def retrieve_and_build_context(
     context_map = fetch_context_for_results(
         embedder, search_results[:rerank_pool], include_hierarchy=True
     )
-    documents = [context_map.get((r.uid, r.label), "") for r in search_results[:rerank_pool]]
+    documents = [
+        context_map.get((r.uid, r.label), "") for r in search_results[:rerank_pool]
+    ]
     reranked_indices = reranker.rerank(rerank_query, documents, top_k=rerank_pool)
     timings["rerank"] = round(time.time() - t, 3)
 
@@ -381,7 +394,9 @@ def retrieve_and_build_context(
         point_uids = [r.uid for r in final_results if r.label == "Point"]
         siblings_map = embedder.fetch_sibling_points(point_uids) if point_uids else {}
         parent_uids = [r.uid for r in final_results if r.label in ("Article", "Clause")]
-        children_map = embedder.fetch_children_context(parent_uids) if parent_uids else {}
+        children_map = (
+            embedder.fetch_children_context(parent_uids) if parent_uids else {}
+        )
 
     # ── Step 5: Build context string for LLM ────────────────────────────
 

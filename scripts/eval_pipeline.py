@@ -59,9 +59,11 @@ from legal_scraper.reranker import VietnameseReranker  # noqa: E402
 # Ablation Configurations
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 @dataclass
 class AblationConfig:
     """A single ablation configuration for the retrieval pipeline."""
+
     name: str
     hybrid: bool = True
     heuristic: bool = True
@@ -92,8 +94,14 @@ ABLATION_CONFIGS = {
 # ─────────────────────────────────────────────────────────────────────────────
 
 METRIC_NAMES = [
-    "recall@1", "recall@3", "recall@5", "recall@7", "recall@10",
-    "precision@1", "precision@3", "mrr",
+    "recall@1",
+    "recall@3",
+    "recall@5",
+    "recall@7",
+    "recall@10",
+    "precision@1",
+    "precision@3",
+    "mrr",
 ]
 
 
@@ -130,7 +138,9 @@ def compute_row_metrics(retrieved_uids: list[str], references: list[str]) -> dic
 
     for k in [1, 3, 5, 7, 10]:
         top_k = retrieved_uids[:k]
-        found_refs = {ref for uid in top_k for ref in references if is_relevant(uid, ref)}
+        found_refs = {
+            ref for uid in top_k for ref in references if is_relevant(uid, ref)
+        }
         rel_in_k = len(found_refs)
         metrics[f"recall@{k}"] = recall_at_k(rel_in_k, total_relevant)
         if k in [1, 3]:
@@ -143,6 +153,7 @@ def compute_row_metrics(retrieved_uids: list[str], references: list[str]) -> dic
 # ─────────────────────────────────────────────────────────────────────────────
 # Dataset helpers
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def load_dataset(path: str) -> pd.DataFrame:
     df = pd.read_csv(path)
@@ -163,6 +174,7 @@ def parse_reference(ref_str: str) -> list[str]:
 # ─────────────────────────────────────────────────────────────────────────────
 # Core evaluation
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def evaluate_config(
     config: AblationConfig,
@@ -218,7 +230,9 @@ def evaluate_config(
             skipped += 1
             continue
 
-        print(f"\n  [{row_id}/{len(df)}] Q: {question[:80]}{'...' if len(question) > 80 else ''}")
+        print(
+            f"\n  [{row_id}/{len(df)}] Q: {question[:80]}{'...' if len(question) > 80 else ''}"
+        )
 
         # --- Run retrieval pipeline ---
         while True:
@@ -252,7 +266,9 @@ def evaluate_config(
         # --- Compute metrics ---
         row_metrics = compute_row_metrics(retrieved_uids, references)
         hit = "✓" if row_metrics["recall@5"] > 0 else "✗"
-        print(f"  {hit} R@1={row_metrics['recall@1']:.2f}  R@5={row_metrics['recall@5']:.2f}  MRR={row_metrics['mrr']:.2f}")
+        print(
+            f"  {hit} R@1={row_metrics['recall@1']:.2f}  R@5={row_metrics['recall@5']:.2f}  MRR={row_metrics['mrr']:.2f}"
+        )
 
         # Log sub-queries
         sub_query_text = " | ".join(rr.sub_queries[:-1]) if rr.sub_queries else ""
@@ -280,19 +296,26 @@ def evaluate_config(
         # On fresh start, first write creates file with header.
         write_header = not row_path.exists()
         pd.DataFrame([new_record]).to_csv(
-            row_path, mode='a', header=write_header, index=False,
+            row_path,
+            mode="a",
+            header=write_header,
+            index=False,
         )
 
         if len(processed_ids) % 10 == 0:
-            print(f"\n  --- Progress: {len(processed_ids)}/{len(df)} questions processed ---")
+            print(
+                f"\n  --- Progress: {len(processed_ids)}/{len(df)} questions processed ---"
+            )
 
         # Give the LLM backend time to clear VRAM
         time.sleep(sleep_seconds)
 
     t_config_total = time.time() - t_config_start
-    print(f"\n  Config '{config.name}' done — {len(row_records)} evaluated, "
-          f"{skipped} skipped, {fallback_count} empty results. "
-          f"Total time: {t_config_total:.0f}s")
+    print(
+        f"\n  Config '{config.name}' done — {len(row_records)} evaluated, "
+        f"{skipped} skipped, {fallback_count} empty results. "
+        f"Total time: {t_config_total:.0f}s"
+    )
 
     # --- Save final summary ---
     if not row_records:
@@ -302,7 +325,9 @@ def evaluate_config(
     row_df = pd.DataFrame(row_records)
     row_df.to_csv(row_path, index=False)
 
-    summary = {m: sum(r[m] for r in row_records) / len(row_records) for m in METRIC_NAMES}
+    summary = {
+        m: sum(r[m] for r in row_records) / len(row_records) for m in METRIC_NAMES
+    }
     summary["config"] = config.name
     summary["num_evaluated"] = len(row_records)
 
@@ -318,6 +343,7 @@ def evaluate_config(
 # Comparison & Dashboard
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def print_summary_table(summaries: list[dict]):
     """Print a formatted comparison table of all configs."""
 
@@ -326,7 +352,14 @@ def print_summary_table(summaries: list[dict]):
     print(f"{'=' * 80}")
 
     # Header
-    header_metrics = ["recall@1", "recall@3", "recall@5", "recall@10", "precision@1", "mrr"]
+    header_metrics = [
+        "recall@1",
+        "recall@3",
+        "recall@5",
+        "recall@10",
+        "precision@1",
+        "mrr",
+    ]
     header = f"  {'Config':<20}"
     for m in header_metrics:
         header += f" {m:>10}"
@@ -368,16 +401,23 @@ def save_ablation_comparison(summaries: list[dict], out_dir: Path):
 # CLI
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Evaluate the unified retrieval pipeline with ablation testing",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--input", required=True, help="Path to QA dataset CSV")
-    parser.add_argument("--output", default="eval_results_v4", help="Output directory (default: eval_results_v4)")
+    parser.add_argument(
+        "--output",
+        default="eval_results_v4",
+        help="Output directory (default: eval_results_v4)",
+    )
 
     # Neo4j connection (defaults from env)
-    parser.add_argument("--uri", default=os.getenv("NEO4J_URI", "neo4j+ssc://localhost:7687"))
+    parser.add_argument(
+        "--uri", default=os.getenv("NEO4J_URI", "neo4j+ssc://localhost:7687")
+    )
     parser.add_argument("--user", default=os.getenv("NEO4J_USER", "neo4j"))
     parser.add_argument("--password", default=os.getenv("NEO4J_PASSWORD", ""))
     parser.add_argument("--database", default=os.getenv("NEO4J_DATABASE", "neo4j"))
@@ -410,6 +450,7 @@ def parse_args():
 # ─────────────────────────────────────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def main():
     args = parse_args()

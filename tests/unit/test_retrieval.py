@@ -73,7 +73,9 @@ def test_aggregate_search_results_rejects_unknown_strategy():
 def test_fetch_context_for_results_uses_hierarchy_when_requested():
     results = [SearchResult(uid="doc1::Article", label="Article", score=0.9)]
 
-    ctx = retrieval.fetch_context_for_results(FakeEmbedder(), results, include_hierarchy=True)
+    ctx = retrieval.fetch_context_for_results(
+        FakeEmbedder(), results, include_hierarchy=True
+    )
 
     assert ctx[("doc1::Article", "Article")] == "Hierarchy for doc1::Article"
 
@@ -81,14 +83,18 @@ def test_fetch_context_for_results_uses_hierarchy_when_requested():
 def test_fetch_context_for_results_can_fetch_node_content_only():
     results = [SearchResult(uid="doc1::Article", label="Article", score=0.9)]
 
-    ctx = retrieval.fetch_context_for_results(FakeEmbedder(), results, include_hierarchy=False)
+    ctx = retrieval.fetch_context_for_results(
+        FakeEmbedder(), results, include_hierarchy=False
+    )
 
     assert "Article title" in ctx[("doc1::Article", "Article")]
     assert "Content for doc1::Article" in ctx[("doc1::Article", "Article")]
 
 
 def test_build_context_str_adds_amendment_sibling_and_child_context():
-    result = SearchResult(uid="doc1::article::1::clause::1::point::a", label="Point", score=0.9)
+    result = SearchResult(
+        uid="doc1::article::1::clause::1::point::a", label="Point", score=0.9
+    )
     context_map = {(result.uid, result.label): "Original provision"}
     amends_map = {
         result.uid: [

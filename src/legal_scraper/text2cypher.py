@@ -27,6 +27,7 @@ WITH startNode(rel) AS source, endNode(rel) AS target, type(rel) AS relType
 RETURN {source: labels(source)[0], relationship: relType, target: labels(target)[0]} AS output
 """
 
+
 def schema_text(node_props, rel_props, rels):
     return f"""
   Đây là schema của cơ sở dữ liệu Neo4j.
@@ -39,16 +40,15 @@ def schema_text(node_props, rel_props, rels):
   Hãy đảm bảo tuân thủ đúng các loại quan hệ và hướng của chúng.
   """
 
+
 class Neo4jGeminiQuery:
     def __init__(self, url, user, password, gemini_api_key):
         self.driver = GraphDatabase.driver(url, auth=(user, password))
         self.client = OpenAI(
-            base_url="https://openrouter.ai/api/v1",
-            api_key=gemini_api_key
+            base_url="https://openrouter.ai/api/v1", api_key=gemini_api_key
         )
         # construct schema
         self.schema = self.generate_schema()
-
 
     def generate_schema(self):
         node_props = self.query_database(node_properties_query)
@@ -86,7 +86,7 @@ class Neo4jGeminiQuery:
             model="google/gemini-2.5-flash",
             temperature=0.0,
             # max_tokens=1000,
-            messages=messages
+            messages=messages,
         )
         return completions.choices[0].message.content
 
@@ -129,8 +129,11 @@ class Neo4jGeminiQuery:
     def construct_cypher(self, question, rewrite, history=None):
         messages = [
             {"role": "system", "content": self.get_system_message()},
-            {"role": "user", "content": f"""Câu hỏi gốc của người dùng: {question}.
-                                Câu truy vấn đã được viết lại: {rewrite}."""},
+            {
+                "role": "user",
+                "content": f"""Câu hỏi gốc của người dùng: {question}.
+                                Câu truy vấn đã được viết lại: {rewrite}.""",
+            },
         ]
         # Used for Cypher healing flows
         if history:
@@ -140,7 +143,7 @@ class Neo4jGeminiQuery:
             model="google/gemini-2.5-flash",
             temperature=0.0,
             # max_tokens=1000,
-            messages=messages
+            messages=messages,
         )
         return completions.choices[0].message.content
 
@@ -154,9 +157,9 @@ class Neo4jGeminiQuery:
         except (CypherSyntaxError, Neo4jError) as e:
             # If out of retries
             if not retry:
-              return "Cú pháp Cypher sinh ra từ câu hỏi không hợp lệ.", cypher
-        # Self-healing Cypher flow by
-        # providing specific error to Gemini
+                return "Cú pháp Cypher sinh ra từ câu hỏi không hợp lệ.", cypher
+            # Self-healing Cypher flow by
+            # providing specific error to Gemini
             return self.run(
                 question,
                 [
@@ -167,5 +170,5 @@ class Neo4jGeminiQuery:
                         Hãy cung cấp cho tôi một câu truy vấn đã được cải thiện để chạy được mà không cần bất kỳ lời giải thích hay xin lỗi nào.""",
                     },
                 ],
-                retry=False
+                retry=False,
             )

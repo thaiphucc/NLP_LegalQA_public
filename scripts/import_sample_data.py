@@ -15,9 +15,13 @@ def parse_args() -> argparse.Namespace:
     load_dotenv()
     repo_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description="Import NLP-LegalQA sample data")
-    parser.add_argument("--uri", default=os.getenv("NEO4J_URI", "neo4j://localhost:7687"))
+    parser.add_argument(
+        "--uri", default=os.getenv("NEO4J_URI", "neo4j://localhost:7687")
+    )
     parser.add_argument("--user", default=os.getenv("NEO4J_USER", "neo4j"))
-    parser.add_argument("--password", default=os.getenv("NEO4J_PASSWORD", "change_me_for_local_demo"))
+    parser.add_argument(
+        "--password", default=os.getenv("NEO4J_PASSWORD", "change_me_for_local_demo")
+    )
     parser.add_argument("--database", default=os.getenv("NEO4J_DATABASE", "neo4j"))
     parser.add_argument(
         "--input",

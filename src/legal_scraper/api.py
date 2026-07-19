@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 try:
     from dotenv import load_dotenv
 except ModuleNotFoundError:  # pragma: no cover - keeps offline demo resilient
+
     def load_dotenv(*args, **kwargs):
         return False
 
@@ -43,6 +44,7 @@ load_dotenv()
 # Pydantic models
 # ---------------------------------------------------------------------------
 
+
 class ChatMessage(BaseModel):
     role: str = Field(..., pattern="^(user|assistant)$")
     content: str
@@ -50,6 +52,7 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     """Request body for ``POST /chat``."""
+
     query: str
     chat_history: list[ChatMessage] = Field(default_factory=list)
 
@@ -178,7 +181,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-allow_origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+allow_origins = [
+    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
+]
 if not allow_origins:
     allow_origins = ["*"]
 
@@ -194,6 +199,7 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+
 
 @app.get("/health")
 async def health():
@@ -213,7 +219,7 @@ async def health():
 def ready():
     """Readiness probe: validates database connection and component status."""
     from fastapi import HTTPException
-    
+
     if _components.get("demo_mode"):
         return {"status": "ready (demo)"}
 
@@ -304,13 +310,13 @@ def chat(req: ChatRequest):
                 intent=intent,
                 timings=timings,
             )
-        
+
         raw_result, generated_cypher = cypher_tool.run(rewritten_query)
         if isinstance(raw_result, str):
             answer = raw_result
         else:
             answer = generator.generate_cypher_answer(rewritten_query, str(raw_result))
-            
+
         timings["cypher"] = round(time.time() - t2, 3)
         return ChatResponse(
             answer=answer,
@@ -349,19 +355,25 @@ def chat(req: ChatRequest):
         )
 
     # Build source items for the response
-    for r, (_, adj_score) in zip(retrieval_result.final_results, retrieval_result.final_scores):
+    for r, (_, adj_score) in zip(
+        retrieval_result.final_results, retrieval_result.final_scores
+    ):
         ctx = retrieval_result.context_map.get((r.uid, r.label), "")
-        sources.append(SourceItem(
-            uid=r.uid,
-            label=r.label,
-            score=round(adj_score, 4),
-            uid_formatted=Neo4jEmbedder.format_uid_vn(r.uid),
-            context_snippet=ctx[:300] if ctx else "",
-        ))
+        sources.append(
+            SourceItem(
+                uid=r.uid,
+                label=r.label,
+                score=round(adj_score, 4),
+                uid_formatted=Neo4jEmbedder.format_uid_vn(r.uid),
+                context_snippet=ctx[:300] if ctx else "",
+            )
+        )
 
     # Generate answer
     t4 = time.time()
-    answer = generator.generate_rag_answer(req.query, retrieval_result.context_str, rewritten_query=rewritten_query)
+    answer = generator.generate_rag_answer(
+        req.query, retrieval_result.context_str, rewritten_query=rewritten_query
+    )
     timings["generation"] = round(time.time() - t4, 3)
 
     # Sanitize surrogates
@@ -381,9 +393,11 @@ def chat(req: ChatRequest):
 # Entry point
 # ---------------------------------------------------------------------------
 
+
 def main():
     """Run the API server via ``uv run python -m legal_scraper.api``."""
     import uvicorn
+
     uvicorn.run(
         "legal_scraper.api:app",
         host="0.0.0.0",

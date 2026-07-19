@@ -14,7 +14,11 @@ class VietnameseEmbeddings:
     before embedding both documents and queries.
     """
 
-    def __init__(self, model_name: str = "bkai-foundation-models/vietnamese-bi-encoder", **model_kwargs):
+    def __init__(
+        self,
+        model_name: str = "bkai-foundation-models/vietnamese-bi-encoder",
+        **model_kwargs,
+    ):
         from langchain_huggingface import HuggingFaceEmbeddings
 
         self._embeddings = HuggingFaceEmbeddings(
@@ -25,14 +29,15 @@ class VietnameseEmbeddings:
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         """Tokenize each document and embed via the underlying model."""
         from pyvi.ViTokenizer import tokenize
+
         tokenized = [tokenize(text) for text in texts]
         return self._embeddings.embed_documents(tokenized)
 
     def embed_query(self, text: str) -> List[float]:
         """Tokenize the query and embed via the underlying model."""
         from pyvi.ViTokenizer import tokenize
-        return self._embeddings.embed_query(tokenize(text))
 
+        return self._embeddings.embed_query(tokenize(text))
 
 
 class Neo4jEmbedder:
@@ -61,7 +66,9 @@ class Neo4jEmbedder:
 
     def _get_driver(self):
         if self._driver is None:
-            self._driver = GraphDatabase.driver(self.uri, auth=(self.user, self.password))
+            self._driver = GraphDatabase.driver(
+                self.uri, auth=(self.user, self.password)
+            )
         return self._driver
 
     def embed_label(self, labels: str | list[str], batch_size: int = 32) -> None:
@@ -89,7 +96,9 @@ class Neo4jEmbedder:
                 database=self.database,
                 index_name=f"{label}_embedding_index",
                 node_label=label,
-                text_node_properties=["title", "content"] if label == "Article" else ["content"],
+                text_node_properties=["title", "content"]
+                if label == "Article"
+                else ["content"],
                 embedding_node_property="embedding",
             )
 
@@ -129,7 +138,9 @@ class Neo4jEmbedder:
                 password=self.password,
                 database=self.database,
                 index_name=f"{label}_embedding_index",
-                text_node_properties=["title", "content"] if label == "Article" else ["content"],
+                text_node_properties=["title", "content"]
+                if label == "Article"
+                else ["content"],
                 embedding_node_property="embedding",
             )
 
@@ -143,7 +154,7 @@ class Neo4jEmbedder:
 
     def create_fulltext_indexes(self) -> None:
         """Create fulltext indexes for Article, Clause, and Point nodes.
-        
+
         These indexes enable BM25 keyword search. Safe to call multiple times
         (uses IF NOT EXISTS). Does NOT modify any node data.
         """
@@ -196,7 +207,11 @@ class Neo4jEmbedder:
                     for record in result:
                         uid = record["uid"]
                         if uid:
-                            all_results.append(SearchResult(uid=uid, label=label, score=record["score"]))
+                            all_results.append(
+                                SearchResult(
+                                    uid=uid, label=label, score=record["score"]
+                                )
+                            )
                 except Exception as e:
                     print(f"Keyword search failed for {label}: {e}")
 
@@ -260,13 +275,17 @@ class Neo4jEmbedder:
 
         # Build fused results
         fused = [
-            SearchResult(uid=result_map[key].uid, label=result_map[key].label, score=score)
+            SearchResult(
+                uid=result_map[key].uid, label=result_map[key].label, score=score
+            )
             for key, score in rrf_scores.items()
         ]
         fused.sort(key=lambda r: r.score, reverse=True)
         return fused
 
-    def fetch_nodes(self, uids: list[str], labels: list[str]) -> dict[tuple[str, str], dict]:
+    def fetch_nodes(
+        self, uids: list[str], labels: list[str]
+    ) -> dict[tuple[str, str], dict]:
         """Fetch content and title for nodes by (uid, label).
 
         Uses a single Cypher query per label.
@@ -293,11 +312,11 @@ class Neo4jEmbedder:
 
     def fetch_node_hierarchy(self, uids: list[str]) -> dict[str, str]:
         """Fetch nodes and format their parent hierarchy into context text.
-        
+
         Uses a variable-length path query from Document down to the target node
         to reconstruct the full context (e.g., Chapter > Section > Article > Clause).
         The Document node itself is dropped from the returned string, per user request.
-        
+
         Returns a dict mapping uid -> formatted context string.
         """
         query = """
@@ -313,41 +332,59 @@ class Neo4jEmbedder:
             for record in result:
                 uid = record["uid"]
                 hierarchy_nodes = record["hierarchy_nodes"] or []
-                
+
                 context_lines = []
                 for n in hierarchy_nodes:
                     labels = list(n.labels)
                     label = labels[0] if labels else ""
-                    
+
                     if label == "Part":
                         title = n.get("title")
-                        context_lines.append(f"Phần {n.get('number')}: {title}" if title else f"Phần {n.get('number')}")
+                        context_lines.append(
+                            f"Phần {n.get('number')}: {title}"
+                            if title
+                            else f"Phần {n.get('number')}"
+                        )
                     elif label == "Chapter":
                         title = n.get("title")
-                        context_lines.append(f"Chương {n.get('number')}: {title}" if title else f"Chương {n.get('number')}")
+                        context_lines.append(
+                            f"Chương {n.get('number')}: {title}"
+                            if title
+                            else f"Chương {n.get('number')}"
+                        )
                     elif label == "Section":
                         title = n.get("title")
-                        context_lines.append(f"Mục {n.get('number')}: {title}" if title else f"Mục {n.get('number')}")
+                        context_lines.append(
+                            f"Mục {n.get('number')}: {title}"
+                            if title
+                            else f"Mục {n.get('number')}"
+                        )
                     elif label == "Article":
                         title = n.get("title")
-                        context_lines.append(f"Điều {n.get('number')}: {title}" if title else f"Điều {n.get('number')}")
+                        context_lines.append(
+                            f"Điều {n.get('number')}: {title}"
+                            if title
+                            else f"Điều {n.get('number')}"
+                        )
                     elif label == "Clause":
                         if n == hierarchy_nodes[-1]:
                             context_lines.append(f"Khoản {n.get('number')}.")
                         else:
-                            clause_content = n.get('content', '').strip()
+                            clause_content = n.get("content", "").strip()
                             if clause_content:
-                                context_lines.append(f"Khoản {n.get('number')}.\n{clause_content}")
+                                context_lines.append(
+                                    f"Khoản {n.get('number')}.\n{clause_content}"
+                                )
                             else:
                                 context_lines.append(f"Khoản {n.get('number')}.")
                     elif label == "Point":
                         context_lines.append(f"Điểm {n.get('letter')}.")
 
-                # The last node is the target itself. We can extract its content explicitly 
+                # The last node is the target itself. We can extract its content explicitly
                 # (though it might already have been hit by the loop above, we'll append the detailed content)
                 target_node = hierarchy_nodes[-1] if hierarchy_nodes else None
                 main_content = target_node.get("content", "") if target_node else ""
-                
+
                 # Build document header
                 doc_id = record["doc_identity"] or ""
                 eff_date = record["effect_date"]
@@ -356,44 +393,48 @@ class Neo4jEmbedder:
 
                 # Combine headers and full content
                 header_text = "\n".join(context_lines)
-                full_text = header_text + "\nNội dung: " + main_content if main_content else header_text
+                full_text = (
+                    header_text + "\nNội dung: " + main_content
+                    if main_content
+                    else header_text
+                )
                 full_text = doc_header + "\n" + full_text
                 result_map[uid] = full_text.strip()
-                
+
         return result_map
 
     @staticmethod
     def format_uid_vn(uid: str) -> str:
         """Format a technical UID into a Vietnamese legal reference.
-        
-        Example: "168/2024/NĐ-CP::article::52::clause::8::point::d" 
+
+        Example: "168/2024/NĐ-CP::article::52::clause::8::point::d"
                  -> "Điểm d Khoản 8 Điều 52 168/2024/NĐ-CP"
         """
         if "::" not in uid:
             return uid
-            
+
         parts = uid.split("::")
         doc_id = parts[0]
         segments = parts[1:]
-        
+
         label_map = {
             "article": "Điều",
             "clause": "Khoản",
             "point": "Điểm",
             "section": "Mục",
             "chapter": "Chương",
-            "part": "Phần"
+            "part": "Phần",
         }
-        
+
         formatted_segments = []
         for i in range(0, len(segments), 2):
             if i + 1 >= len(segments):
                 break
             label = segments[i].lower()
-            val = segments[i+1]
+            val = segments[i + 1]
             vn_label = label_map.get(label, label.capitalize())
             formatted_segments.append(f"{vn_label} {val}")
-            
+
         # Reverse to get smaller units first (Point -> Clause -> Article)
         formatted_segments.reverse()
         return " ".join(formatted_segments + [doc_id])
@@ -407,19 +448,25 @@ class Neo4jEmbedder:
             if amends:
                 # User requested to remove the "[!] NOTE:" line from prompt
                 for amend in amends:
-                    eff_date = amend.get('effect_date')
-                    eff_str = f" (Effective: {eff_date[:10]})" if eff_date and len(eff_date) >= 10 else ""
-                    
-                    amending_vn = Neo4jEmbedder.format_uid_vn(amend['amending_uid'])
-                    amended_vn = Neo4jEmbedder.format_uid_vn(amend['amended_uid'])
-                    
-                    output.append(f"      - Amended by: {amending_vn}{eff_str} (applied to {amended_vn})")
+                    eff_date = amend.get("effect_date")
+                    eff_str = (
+                        f" (Effective: {eff_date[:10]})"
+                        if eff_date and len(eff_date) >= 10
+                        else ""
+                    )
+
+                    amending_vn = Neo4jEmbedder.format_uid_vn(amend["amending_uid"])
+                    amended_vn = Neo4jEmbedder.format_uid_vn(amend["amended_uid"])
+
+                    output.append(
+                        f"      - Amended by: {amending_vn}{eff_str} (applied to {amended_vn})"
+                    )
                     output.append(f"        Content: {amend['amending_content']}")
         return "\n".join(output)
 
     def fetch_amends(self, uids: list[str]) -> dict[str, list[dict]]:
         """Fetch amends for the given node UIDs.
-        
+
         An item is considered amended if it is amended directly or if any of its parent nodes
         (Article, Chapter, etc.) are amended.
         Returns a mapping from target_uid to a list of amendment dictionaries.
@@ -445,22 +492,28 @@ class Neo4jEmbedder:
         result_map: dict[str, list[dict]] = {uid: [] for uid in uids}
         if not uids:
             return result_map
-            
+
         with self._get_driver().session(database=self.database) as session:
             result = session.run(query, uids=uids)
             for record in result:
                 target_uid = record["target_uid"]
                 amending_labels = record["amending_labels"]
                 amended_labels = record["amended_labels"]
-                
-                result_map[target_uid].append({
-                    "amending_uid": record["amending_uid"],
-                    "effect_date": record["effect_date"],
-                    "amending_label": amending_labels[0] if amending_labels else "Unknown",
-                    "amending_content": record["amending_content"],
-                    "amended_uid": record["amended_uid"],
-                    "amended_label": amended_labels[0] if amended_labels else "Unknown"
-                })
+
+                result_map[target_uid].append(
+                    {
+                        "amending_uid": record["amending_uid"],
+                        "effect_date": record["effect_date"],
+                        "amending_label": amending_labels[0]
+                        if amending_labels
+                        else "Unknown",
+                        "amending_content": record["amending_content"],
+                        "amended_uid": record["amended_uid"],
+                        "amended_label": amended_labels[0]
+                        if amended_labels
+                        else "Unknown",
+                    }
+                )
         return result_map
 
     def fetch_abolished_uids(self, uids: list[str]) -> dict[str, list[str]]:
@@ -485,7 +538,9 @@ class Neo4jEmbedder:
                 result[record["uid"]] = types
         return result
 
-    def fetch_doc_effect_dates(self, doc_identities: list[str]) -> dict[str, str | None]:
+    def fetch_doc_effect_dates(
+        self, doc_identities: list[str]
+    ) -> dict[str, str | None]:
         """Get effect_date for documents by doc_identity."""
         if not doc_identities:
             return {}
@@ -584,7 +639,6 @@ class Neo4jEmbedder:
                     result[record["uid"]] = "\n".join(lines)
         return result
 
-
     def multi_search(
         self, sub_queries: List[dict], k: int = 5, hybrid: bool = False
     ) -> dict[int, list["SearchResult"]]:
@@ -606,7 +660,9 @@ class Neo4jEmbedder:
 
         all_labels = ["Article", "Clause", "Point"]
         search_fn = self.hybrid_search if hybrid else self.search
-        results: dict[int, list[SearchResult]] = {i: [] for i in range(len(sub_queries))}
+        results: dict[int, list[SearchResult]] = {
+            i: [] for i in range(len(sub_queries))
+        }
 
         with ThreadPoolExecutor(max_workers=min(6, len(sub_queries))) as executor:
             futures = {
@@ -618,7 +674,6 @@ class Neo4jEmbedder:
                 results[idx] = future.result()
 
         return results
-
 
     def close(self) -> None:
         if self._driver:

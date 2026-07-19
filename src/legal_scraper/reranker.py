@@ -20,13 +20,12 @@ class VietnameseReranker:
         self.device = device
         self.max_length = max_length
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        
+
         # Load in half precision (FP16) to fit inside 4GB VRAM
         self.model = AutoModelForSequenceClassification.from_pretrained(
-            model_name,
-            torch_dtype=torch.float16 if device == "cuda" else torch.float32
+            model_name, torch_dtype=torch.float16 if device == "cuda" else torch.float32
         ).to(self.device)
-        
+
         self.model.eval()
 
     def rerank(
@@ -38,7 +37,7 @@ class VietnameseReranker:
             query: The user query string.
             documents: List of contextual document texts to score.
             top_k: Number of top results to return.
-            batch_size: Number of documents to process in a single GPU pass. 
+            batch_size: Number of documents to process in a single GPU pass.
                        Small values (1-4) are recommended for 4GB VRAM.
 
         Returns:
@@ -61,11 +60,17 @@ class VietnameseReranker:
                     return_tensors="pt",
                     max_length=self.max_length,
                 ).to(self.device)
-                
+
                 # Model returns logits; we take them as scores directly
-                batch_logits = self.model(**inputs, return_dict=True).logits.view(-1,).float()
+                batch_logits = (
+                    self.model(**inputs, return_dict=True)
+                    .logits.view(
+                        -1,
+                    )
+                    .float()
+                )
                 all_scores.append(batch_logits)
-            
+
             # Combine scores from all batches
             scores = torch.cat(all_scores)
 

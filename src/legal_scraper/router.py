@@ -9,12 +9,14 @@ from legal_scraper.query_rewriter import create_chat_llm
 
 IntentType = Literal["direct_answer", "retrieve", "reject", "cypher_query"]
 
+
 class RouteIntent(BaseModel):
     intent: IntentType = Field(description="The classified intent of the user query.")
 
+
 class QueryRouter:
     """Classifies user queries to determine the appropriate response strategy."""
-    
+
     def __init__(self, llm=None):
         self.llm = llm or create_chat_llm(temperature=0, max_tokens=64)
         if hasattr(self.llm, "with_structured_output"):
@@ -22,17 +24,20 @@ class QueryRouter:
         else:
             # Fallback if the underlying LLM somehow doesn't support it, though most modern ones do
             structured_llm = self.llm
-        
+
         self.chain = (
-            ChatPromptTemplate.from_messages([
-                ("system", _ROUTER_SYSTEM_PROMPT),
-                ("human", "{query}"),
-            ])
+            ChatPromptTemplate.from_messages(
+                [
+                    ("system", _ROUTER_SYSTEM_PROMPT),
+                    ("human", "{query}"),
+                ]
+            )
             | structured_llm
         )
 
     def route(self, query: str) -> IntentType:
         """Classify the user query. Fallback to 'retrieve' on failure."""
+
         @retry(
             stop=stop_after_attempt(2),
             wait=wait_exponential(multiplier=1, min=2, max=5),
@@ -45,7 +50,9 @@ class QueryRouter:
             response = _call()
             if isinstance(response, RouteIntent):
                 return response.intent
-            return self._parse_intent_fallback(str(response.content if hasattr(response, 'content') else response))
+            return self._parse_intent_fallback(
+                str(response.content if hasattr(response, "content") else response)
+            )
         except Exception as e:
             print(f"Router error: {e}. Falling back to 'retrieve'.")
             return "retrieve"

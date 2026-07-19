@@ -17,9 +17,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--data-dir", type=str, default="data", help="Path to data directory"
     )
-    parser.add_argument("--uri", default=os.getenv("NEO4J_URI", "neo4j://localhost:7687"))
+    parser.add_argument(
+        "--uri", default=os.getenv("NEO4J_URI", "neo4j://localhost:7687")
+    )
     parser.add_argument("--user", default=os.getenv("NEO4J_USER", "neo4j"))
-    parser.add_argument("--password", default=os.getenv("NEO4J_PASSWORD", "change_me_for_local_demo"))
+    parser.add_argument(
+        "--password", default=os.getenv("NEO4J_PASSWORD", "change_me_for_local_demo")
+    )
     parser.add_argument("--database", default=os.getenv("NEO4J_DATABASE", "neo4j"))
     parser.add_argument(
         "--skip-embeddings", action="store_true", help="Skip generating embeddings"
@@ -43,8 +47,12 @@ def main() -> None:
     try:
         importer.ensure_constraints()
         parsed_summary = importer.import_parsed_directory(parsed_dir)
-        print(f"Imported {parsed_summary['succeeded']} of {parsed_summary['total']} documents.")
-        print(f"Created {parsed_summary['node_count']} nodes and {parsed_summary['rel_count']} relationships.")
+        print(
+            f"Imported {parsed_summary['succeeded']} of {parsed_summary['total']} documents."
+        )
+        print(
+            f"Created {parsed_summary['node_count']} nodes and {parsed_summary['rel_count']} relationships."
+        )
         if parsed_summary["errors"]:
             print(f"Encountered {parsed_summary['failed']} errors.")
     finally:
@@ -55,7 +63,9 @@ def main() -> None:
         importer = Neo4jImporter(args.uri, args.user, args.password, args.database)
         try:
             amends_summary = importer.import_amends_directory(amends_dir)
-            print(f"Imported amendments from {amends_summary['succeeded']} of {amends_summary['total']} files.")
+            print(
+                f"Imported amendments from {amends_summary['succeeded']} of {amends_summary['total']} files."
+            )
             print(f"Created {amends_summary['rel_count']} AMENDS relationships.")
         finally:
             importer.close()

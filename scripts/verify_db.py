@@ -6,12 +6,17 @@ import os
 from dotenv import load_dotenv
 from neo4j import GraphDatabase
 
+
 def parse_args() -> argparse.Namespace:
     load_dotenv()
     parser = argparse.ArgumentParser(description="Verify Neo4j database")
-    parser.add_argument("--uri", default=os.getenv("NEO4J_URI", "neo4j://localhost:7687"))
+    parser.add_argument(
+        "--uri", default=os.getenv("NEO4J_URI", "neo4j://localhost:7687")
+    )
     parser.add_argument("--user", default=os.getenv("NEO4J_USER", "neo4j"))
-    parser.add_argument("--password", default=os.getenv("NEO4J_PASSWORD", "change_me_for_local_demo"))
+    parser.add_argument(
+        "--password", default=os.getenv("NEO4J_PASSWORD", "change_me_for_local_demo")
+    )
     parser.add_argument("--database", default=os.getenv("NEO4J_DATABASE", "neo4j"))
     return parser.parse_args()
 
@@ -23,13 +28,29 @@ def main() -> None:
     try:
         with driver.session(database=args.database) as session:
             print("=== Node Counts ===")
-            for label in ["Document", "Part", "Chapter", "Section", "Article", "Clause", "Point"]:
+            for label in [
+                "Document",
+                "Part",
+                "Chapter",
+                "Section",
+                "Article",
+                "Clause",
+                "Point",
+            ]:
                 result = session.run(f"MATCH (n:{label}) RETURN count(n) AS c")
                 count = result.single()["c"]
                 print(f"{label}: {count}")
 
             print("\n=== Relationship Counts ===")
-            for rel in ["HAS_PART", "HAS_CHAPTER", "HAS_SECTION", "HAS_ARTICLE", "HAS_CLAUSE", "HAS_POINT", "AMENDS"]:
+            for rel in [
+                "HAS_PART",
+                "HAS_CHAPTER",
+                "HAS_SECTION",
+                "HAS_ARTICLE",
+                "HAS_CLAUSE",
+                "HAS_POINT",
+                "AMENDS",
+            ]:
                 result = session.run(f"MATCH ()-[r:{rel}]->() RETURN count(r) AS c")
                 count = result.single()["c"]
                 print(f"{rel}: {count}")
@@ -60,6 +81,7 @@ def main() -> None:
 
     finally:
         driver.close()
+
 
 if __name__ == "__main__":
     main()

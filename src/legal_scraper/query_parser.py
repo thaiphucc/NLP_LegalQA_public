@@ -10,15 +10,19 @@ from legal_scraper.query_rewriter import create_chat_llm
 
 SubQuery = dict
 
+
 class QueryDecomposer:
     """Handles parsing and decomposing user queries into subqueries using LangChain."""
+
     def __init__(self, llm=None):
         self.llm = llm or create_chat_llm(temperature=0, max_tokens=512)
         self.chain = (
-            ChatPromptTemplate.from_messages([
-                ("system", _DECOMPOSE_SYSTEM_PROMPT),
-                ("human", "{query}"),
-            ])
+            ChatPromptTemplate.from_messages(
+                [
+                    ("system", _DECOMPOSE_SYSTEM_PROMPT),
+                    ("human", "{query}"),
+                ]
+            )
             | self.llm
             | StrOutputParser()
         )
@@ -33,7 +37,7 @@ class QueryDecomposer:
             if lines[-1].startswith("```"):
                 lines = lines[:-1]
             text = "\n".join(lines).strip()
-            
+
         try:
             return json.loads(text)
         except json.JSONDecodeError:
@@ -49,19 +53,26 @@ class QueryDecomposer:
 
     def decompose(self, query: str) -> List[SubQuery]:
         """Decompose a user query into a list of SubQuery dictionaries."""
+
         @retry(
             stop=stop_after_attempt(3),
             wait=wait_exponential(multiplier=1, min=2, max=10),
             reraise=True,
         )
         def _call():
-            return self.chain.invoke({"query": _DECOMPOSE_USER_PROMPT.format(query=query)})
+            return self.chain.invoke(
+                {"query": _DECOMPOSE_USER_PROMPT.format(query=query)}
+            )
 
         raw_str = _call()
         fallback = self._parse_json_fallback(raw_str)
-        validated = [{"query": str(item["query"])} for item in fallback if isinstance(item, dict) and "query" in item]
-        
+        validated = [
+            {"query": str(item["query"])}
+            for item in fallback
+            if isinstance(item, dict) and "query" in item
+        ]
+
         if not validated:
             raise ValueError(f"LLM generated invalid subqueries. Raw output: {raw_str}")
-            
+
         return validated

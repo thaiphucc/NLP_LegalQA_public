@@ -150,7 +150,9 @@ Nếu nhiều văn bản cùng quy định một hành vi:
 
 """
 
-_QA_FEW_SHOT_SYSTEM_PROMPT = _QA_SYSTEM_PROMPT + '''
+_QA_FEW_SHOT_SYSTEM_PROMPT = (
+    _QA_SYSTEM_PROMPT
+    + '''
 Một số ví dụ minh họa:
 
 Câu hỏi: "Hiệu lệnh của người điều khiển giao thông được quy định như thế nào?"
@@ -170,6 +172,7 @@ Câu trả lời: "Hành vi này của chị vi phạm quy tắc giao thông đ�
 k) Không thắt dây đai an toàn khi điều khiển xe chạy trên đường;
 l) Chở người trên xe ô tô không thắt dây đai an toàn (tại vị trí có trang bị dây đai an toàn) khi xe đang chạy;"""
 '''
+)
 
 _QA_USER_PROMPT = """[Ngày hiện tại]: {current_date}
 

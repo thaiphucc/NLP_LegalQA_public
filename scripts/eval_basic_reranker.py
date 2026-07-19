@@ -33,6 +33,7 @@ from legal_scraper.reranker import VietnameseReranker  # noqa: E402
 # Relevance & Metrics (Same as eval_rag.py)
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def is_relevant(retrieved_uid: str, reference: str) -> bool:
     """Return True if `retrieved_uid` shares a prefix with `reference`."""
     return retrieved_uid.startswith(reference)
@@ -65,7 +66,9 @@ def compute_row_metrics(retrieved_uids: list[str], references: list[str]):
 
     for k in [1, 3, 5, 7, 10]:
         top_k = retrieved_uids[:k]
-        found_refs = {ref for uid in top_k for ref in references if is_relevant(uid, ref)}
+        found_refs = {
+            ref for uid in top_k for ref in references if is_relevant(uid, ref)
+        }
         rel_in_k = len(found_refs)
         metrics[f"recall@{k}"] = recall_at_k(rel_in_k, total_relevant)
         if k in [1, 3]:
@@ -79,8 +82,11 @@ def compute_row_metrics(retrieved_uids: list[str], references: list[str]):
 # Main evaluation
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="Evaluate RAG with cross-encoder reranker")
+    parser = argparse.ArgumentParser(
+        description="Evaluate RAG with cross-encoder reranker"
+    )
     parser.add_argument("--input", required=True, help="Path to QA_NLP.csv")
     parser.add_argument("--output", required=True, help="Output directory for results")
     parser.add_argument(
@@ -135,8 +141,16 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     row_records = []
-    metric_names = ["recall@1", "recall@3", "recall@5", "recall@7", "recall@10",
-                    "precision@1", "precision@3", "mrr"]
+    metric_names = [
+        "recall@1",
+        "recall@3",
+        "recall@5",
+        "recall@7",
+        "recall@10",
+        "precision@1",
+        "precision@3",
+        "mrr",
+    ]
     skipped = 0
 
     for idx, row in df.iterrows():
@@ -153,8 +167,10 @@ def main():
             continue
 
         # 1. Base Vector Search
-        search_results = embedder.search(labels=["Point", "Clause", "Article"], query=question, k=30)
-        search_results = search_results[:30] # Limit to global top 30
+        search_results = embedder.search(
+            labels=["Point", "Clause", "Article"], query=question, k=30
+        )
+        search_results = search_results[:30]  # Limit to global top 30
         uids = [res.uid for res in search_results]
 
         # 2. Fetch context
@@ -170,20 +186,24 @@ def main():
         # 3. Cross-Encoder Reranking
         if documents:
             reranked_results = reranker.rerank(question, documents, top_k=30)
-            retrieved_uids = [valid_uids[orig_idx] for orig_idx, _score in reranked_results]
+            retrieved_uids = [
+                valid_uids[orig_idx] for orig_idx, _score in reranked_results
+            ]
         else:
             retrieved_uids = []
 
         # 4. Computer Metrics
         row_metrics = compute_row_metrics(retrieved_uids, references)
 
-        row_records.append({
-            "id": row.get("id", idx + 1),
-            "question": question,
-            "retrieved_uids": ";".join(retrieved_uids),
-            "references": ";".join(references),
-            **row_metrics,
-        })
+        row_records.append(
+            {
+                "id": row.get("id", idx + 1),
+                "question": question,
+                "retrieved_uids": ";".join(retrieved_uids),
+                "references": ";".join(references),
+                **row_metrics,
+            }
+        )
 
         if (idx + 1) % 10 == 0:
             print(f"  Processed {idx + 1}/{len(df)} questions ...")
@@ -191,13 +211,18 @@ def main():
     print(f"\nDone — {len(row_records)} rows evaluated, {skipped} skipped.")
 
     # Save outputs
-    row_df = pd.DataFrame(row_records, columns=["id", "question", "retrieved_uids", "references"] + metric_names)
+    row_df = pd.DataFrame(
+        row_records,
+        columns=["id", "question", "retrieved_uids", "references"] + metric_names,
+    )
     row_path = out_dir / "row_results_reranker.csv"
     row_df.to_csv(row_path, index=False)
     print(f"Saved per-row results → {row_path}")
 
     if row_records:
-        summary = {m: sum(r[m] for r in row_records) / len(row_records) for m in metric_names}
+        summary = {
+            m: sum(r[m] for r in row_records) / len(row_records) for m in metric_names
+        }
         summary_df = pd.DataFrame([summary])
         summary_path = out_dir / "metrics_summary_reranker.csv"
         summary_df.to_csv(summary_path, index=False)

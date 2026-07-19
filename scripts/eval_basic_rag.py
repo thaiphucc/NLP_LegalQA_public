@@ -37,6 +37,7 @@ from legal_scraper.embedder import VietnameseEmbeddings  # noqa: E402
 # Relevance
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def is_relevant(retrieved_uid: str, reference: str) -> bool:
     """Return True if `retrieved_uid` shares a prefix with `reference`."""
     return retrieved_uid.startswith(reference)
@@ -45,6 +46,7 @@ def is_relevant(retrieved_uid: str, reference: str) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 # Metrics
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def recall_at_k(relevant_in_top_k: int, total_relevant: int) -> float:
     if total_relevant == 0:
@@ -76,7 +78,9 @@ def compute_row_metrics(retrieved_uids: list[str], references: list[str]):
     for k in [1, 3, 5, 7, 10]:
         top_k = retrieved_uids[:k]
         # Count unique references covered — a reference is "found" once
-        found_refs = {ref for uid in top_k for ref in references if is_relevant(uid, ref)}
+        found_refs = {
+            ref for uid in top_k for ref in references if is_relevant(uid, ref)
+        }
         rel_in_k = len(found_refs)
         metrics[f"recall@{k}"] = recall_at_k(rel_in_k, total_relevant)
         if k in [1, 3]:
@@ -91,8 +95,11 @@ def compute_row_metrics(retrieved_uids: list[str], references: list[str]):
 # Main evaluation
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="Evaluate RAG retrieval on legal QA dataset")
+    parser = argparse.ArgumentParser(
+        description="Evaluate RAG retrieval on legal QA dataset"
+    )
     parser.add_argument("--input", required=True, help="Path to QA_NLP.csv")
     parser.add_argument("--output", required=True, help="Output directory for results")
     parser.add_argument(
@@ -182,7 +189,9 @@ def main():
             password=args.password,
             database=args.database,
             index_name=f"{label}_embedding_index",
-            text_node_properties=["title", "content"] if label == "Article" else ["content"],
+            text_node_properties=["title", "content"]
+            if label == "Article"
+            else ["content"],
             embedding_node_property="embedding",
         )
         print(f"  Index '{label}_embedding_index' ready.")
@@ -193,9 +202,16 @@ def main():
 
     # Per-row results
     row_records = []
-    metric_names = ["recall@1", "recall@3", "recall@5", "recall@7", "recall@10",
-                    "precision@1", "precision@3",
-                    "mrr"]
+    metric_names = [
+        "recall@1",
+        "recall@3",
+        "recall@5",
+        "recall@7",
+        "recall@10",
+        "precision@1",
+        "precision@3",
+        "mrr",
+    ]
 
     skipped = 0
 
@@ -219,13 +235,15 @@ def main():
         # Compute metrics
         row_metrics = compute_row_metrics(retrieved_uids, references)
 
-        row_records.append({
-            "id": row.get("id", idx + 1),
-            "question": question,
-            "retrieved_uids": ";".join(retrieved_uids),
-            "references": ";".join(references),
-            **row_metrics,
-        })
+        row_records.append(
+            {
+                "id": row.get("id", idx + 1),
+                "question": question,
+                "retrieved_uids": ";".join(retrieved_uids),
+                "references": ";".join(references),
+                **row_metrics,
+            }
+        )
 
         if (idx + 1) % 10 == 0:
             print(f"  Processed {idx + 1}/{len(df)} questions ...")
@@ -233,14 +251,19 @@ def main():
     print(f"\nDone — {len(row_records)} rows evaluated, {skipped} skipped.")
 
     # ── Save per-row results ──────────────────────────────────────────────────
-    row_df = pd.DataFrame(row_records, columns=["id", "question", "retrieved_uids", "references"] + metric_names)
+    row_df = pd.DataFrame(
+        row_records,
+        columns=["id", "question", "retrieved_uids", "references"] + metric_names,
+    )
     row_path = out_dir / "row_results.csv"
     row_df.to_csv(row_path, index=False)
     print(f"Saved per-row results → {row_path}")
 
     # ── Save summary (averaged metrics) ───────────────────────────────────────
     if row_records:
-        summary = {m: sum(r[m] for r in row_records) / len(row_records) for m in metric_names}
+        summary = {
+            m: sum(r[m] for r in row_records) / len(row_records) for m in metric_names
+        }
         summary_df = pd.DataFrame([summary])
         summary_path = out_dir / "metrics_summary.csv"
         summary_df.to_csv(summary_path, index=False)
