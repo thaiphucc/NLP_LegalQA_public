@@ -1,177 +1,159 @@
-# NLP-LegalQA: Vietnamese Legal Graph RAG & QA Chatbot
+<div align="center">
 
-[![CI](https://github.com/thaiphucc/NLP_LegalQA_public/actions/workflows/ci.yml/badge.svg)](https://github.com/thaiphucc/NLP_LegalQA_public/actions/workflows/ci.yml)
+# NLP-LegalQA
 
-## Architecture Overview
+### Vietnamese Legal Graph RAG & QA Chatbot
 
-Vietnamese legal document retrieval and QA chatbot built for an Intro to Statistical Linguistics coursework team project. The system parses legal documents into a Neo4j graph, retrieves relevant legal provisions with hybrid search, reranks candidates, constructs amendment-aware context, and serves answers through FastAPI and a Streamlit prototype.
+Hybrid legal retrieval over a Neo4j knowledge graph, amendment-aware context construction, Vietnamese reranking, and grounded answer generation.
 
-### Data Pipeline
+[![CI](https://img.shields.io/github/actions/workflow/status/thaiphucc/NLP_LegalQA_public/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/thaiphucc/NLP_LegalQA_public/actions/workflows/ci.yml)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
+
+<br />
+
+![Python](https://img.shields.io/badge/PYTHON-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FASTAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
+![Streamlit](https://img.shields.io/badge/STREAMLIT-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)
+![Neo4j](https://img.shields.io/badge/NEO4J-4581C3?style=for-the-badge&logo=neo4j&logoColor=white)
+![LangChain](https://img.shields.io/badge/LANGCHAIN-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PYTORCH-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white)
+![Docker](https://img.shields.io/badge/DOCKER-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![OpenRouter](https://img.shields.io/badge/OPENROUTER-6467F2?style=for-the-badge&logo=openai&logoColor=white)
+
+</div>
+
+---
+
+NLP-LegalQA is a coursework team project for Vietnamese legal question answering. It converts hierarchical legal documents into a Neo4j graph, combines dense retrieval with Neo4j full-text/BM25 search, reranks the fused candidates, injects amendment relationships into context, and returns an answer with legal sources through FastAPI and Streamlit.
+
+> A user question is not sent directly to an LLM. It first passes through intent routing, legal query rewriting or decomposition, hybrid retrieval, Reciprocal Rank Fusion, cross-encoder reranking, and amendment-aware context construction.
+
+## Product Demo
+
+<p align="center">
+  <img src="assets/Demo.png" alt="NLP-LegalQA Streamlit interface showing a legal answer and retrieval controls" width="100%" />
+</p>
+
+The public runtime has been verified end to end with real Neo4j data and an OpenRouter-hosted model. The API returned `mode=real`, retrieved three legal sources, and generated an answer from retrieved context; demo mode was not used for that acceptance test.
+
+## System Snapshot
+
+| Area | Current public runtime |
+| --- | --- |
+| Legal corpus | 12 parsed Vietnamese legal documents |
+| Graph | 7,689 imported nodes and 440 stored `AMENDS` relationships |
+| Retrieval nodes | 568 Articles, 2,763 Clauses, and 4,054 Points |
+| Search | Vietnamese bi-encoder vector search + Neo4j BM25/full-text |
+| Ranking | RRF aggregation + Vietnamese cross-encoder reranker |
+| Generation | OpenRouter, OpenAI, or a local OpenAI-compatible model |
+| Product surface | FastAPI, Streamlit, Neo4j Browser, Docker Compose |
+
+## Key Capabilities
+
+- **Hierarchical query routing** classifies intent and complexity before retrieval.
+- **Legal query rewriting and decomposition** converts conversational Vietnamese into formal legal search queries.
+- **Hybrid retrieval** runs dense semantic search and sparse Neo4j full-text search together.
+- **Result fusion and reranking** combines candidates with RRF and applies a Vietnamese cross-encoder.
+- **Amendment-aware context** expands graph relationships and penalizes stale legal provisions.
+- **Grounded generation** instructs the LLM to answer only from retrieved legal context.
+- **Operational readiness** verifies configuration, Neo4j data, vector/full-text indexes, and the LLM endpoint.
+- **Explicit demo isolation** prevents a broken full runtime from silently falling back to mock answers.
+
+## Architecture
 
 ```mermaid
-flowchart TD
-    S["Legal Sources<br/>National Legal Portal / legal websites"]
-    SCR["Scraper<br/>fetch metadata and HTML content"]
-    PAR["Parser<br/>clean HTML and extract hierarchy"]
-    KG[("Neo4j Graph DB")]
-    VI[("Vector Index")]
-    AR[("Amendment Relations")]
-
-    S --> SCR --> PAR
-    PAR --> KG
-    PAR --> VI
-    PAR --> AR
+flowchart LR
+    U["Vietnamese user query"] --> R["Intent and complexity router"]
+    R --> Q["Rewrite or decompose"]
+    Q --> V["Dense vector retrieval"]
+    Q --> B["Neo4j BM25 retrieval"]
+    V --> F["RRF aggregation"]
+    B --> F
+    F --> X["Vietnamese cross-encoder"]
+    X --> A["Amendment-aware graph expansion"]
+    A --> C["Grounded legal context"]
+    C --> L["Hy3 / OpenAI-compatible LLM"]
+    L --> API["FastAPI"]
+    API --> UI["Streamlit chat"]
 ```
 
-### QA Pipeline
-
-```mermaid
-flowchart TD
-    U["User Query"]
-    R["Intent Classification / Router"]
-    Q["Query Rewriting and Decomposition"]
-    H["Hybrid Retrieval"]
-
-    V["Vector Search"]
-    B["Neo4j Full-text / BM25 Search"]
-
-    F["Result Fusion / Aggregation"]
-    RR["Reranking"]
-    A["Amendment-aware Filter"]
-    C["Graph Context Builder"]
-    L["LLM Answer Generation"]
-    O["Answer with Legal Sources"]
-
-    U --> R --> Q --> H
-    H --> V --> F
-    H --> B --> F
-    F --> RR --> A --> C --> L --> O
-```
-
-## Project Note
-
-This repository is a sanitized public version of a coursework team project. 
-It does not claim the full project as solo work.
-
-My main contributions:
-- Query routing and query rewriting/decomposition
-- Hybrid retrieval integration combining dense retrieval and sparse BM25/Neo4j full-text search
-- Reranking and evaluation pipeline integration
-- Legal answer generation prompts and context construction
-- FastAPI and Streamlit prototype wiring
-
-Other components, including parts of the data collection, parsing, annotation, evaluation dataset, and broader project reporting, were developed collaboratively by the team.
-
-## Amendment-aware Legal Reasoning
-
-The RAG pipeline is specifically designed to handle the complexity of Vietnamese legal documents, where provisions are frequently amended, supplemented, or replaced by subsequent laws. 
-- **Graph-based Dependency Tracking**: Amendment relationships are stored natively in Neo4j.
-- **Context Expansion**: When a specific Article or Clause is retrieved, the pipeline queries Neo4j for related amendments. 
-- **Stale Context Penalization**: Outdated documents are penalized during the retrieval phase.
-- **Hierarchical Construction**: The context contains both the original provision and its explicit amendments.
-
-## Repository Structure
+Legal documents preserve their native hierarchy:
 
 ```text
-README.md
-LICENSE
-.env.example
-.gitignore
-docker-compose.yml
-Dockerfile.api
-Dockerfile.ui
-pyproject.toml
-uv.lock
-src/legal_scraper/       Core scraper, parser, Neo4j import, retrieval, reranking, API
-streamlit_ui/            Streamlit chat prototype
-scripts/                 Evaluation and Neo4j bootstrap scripts
-data/                    Dataset directory
-  raw/                   Raw HTML legal documents
-  parsed/                Parsed JSON files
-  amendments/            Extracted amendment relationships
-  samples/               Small sample data for quick tests
-qa_dataset/              Question Answering evaluation datasets
-docs/evaluation.md       Sanitized evaluation summary
-tests/                   Unit and Integration tests
+Document -> Chapter -> Section -> Article -> Clause -> Point
+                           |                    |
+                           +------ AMENDS ------+
 ```
 
-## Setup
+## Evaluation Highlights
+
+The sanitized evaluation snapshot contains 200 ground-truth QA examples. Full experiment details are available in [docs/evaluation.md](docs/evaluation.md).
+
+| Retrieval configuration | Recall@5 | Recall@10 | MRR |
+| --- | ---: | ---: | ---: |
+| Basic RAG baseline | 0.489 | 0.574 | 0.463 |
+| Best tested aggregation | 0.677 | 0.719 | 0.713 |
+
+| Answer configuration | BLEU | ROUGE-L | METEOR | Judge overall |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 4 few-shot | 0.348 | 0.516 | 0.592 | 8.363 |
+| Gemma 4 zero-shot | 0.293 | 0.481 | 0.558 | 8.488 |
+
+These results are a sanitized coursework snapshot, not a claim of production legal accuracy. The application should not be treated as a substitute for professional legal advice.
+
+## Quick Start
+
+### Requirements
+
+- Docker Desktop with at least 15 GB of free disk space
+- An OpenRouter/OpenAI API key, or a running Ollama/vLLM endpoint
+- `uv` only if running without Docker
+
+### 1. Configure the runtime
 
 ```bash
-uv sync
-```
-
-Copy the environment template and fill in local values as needed:
-
-```bash
+git clone https://github.com/thaiphucc/NLP_LegalQA_public.git
+cd NLP_LegalQA_public
 cp .env.example .env
 ```
 
-## Running the Application
-
-The public repository supports two explicit modes. Full RAG is the product path; demo mode is an offline UI sample and is always labelled as demo.
-
-### Full RAG with Docker Compose
-
-Prerequisites: Docker Desktop, an OpenRouter/OpenAI API key or a running OpenAI-compatible local model server, and enough disk space for the Vietnamese embedding and reranker models.
-
-1. Create the local environment file:
-
-```bash
-cp .env.example .env
-```
-
-2. Choose one LLM provider in `.env`.
-
-OpenRouter:
+OpenRouter example:
 
 ```env
 LEGALQA_DEMO=0
 LLM_PROVIDER=openrouter
 OPENROUTER_API_KEY=your_key
-OPENROUTER_MODEL=provider/model-id
+OPENROUTER_MODEL=tencent/hy3:free
+NEO4J_PASSWORD=choose_a_local_password
 ```
 
-OpenAI:
+Model availability on free tiers can change. Replace the example with any currently available OpenRouter chat model when necessary.
 
-```env
-LEGALQA_DEMO=0
-LLM_PROVIDER=openai
-OPENAI_API_KEY=your_key
-OPENAI_MODEL=your-model-id
-```
-
-Local Ollama/vLLM/OpenAI-compatible endpoint:
-
-```env
-LEGALQA_DEMO=0
-LLM_PROVIDER=local
-LLM_BASE_URL=http://host.docker.internal:11434/v1
-LLM_MODEL=your-local-model-id
-LLM_API_KEY=not-needed
-```
-
-3. Build and start the complete stack:
+### 2. Start the product
 
 ```bash
 docker compose up --build
 ```
 
-On the first run, the `bootstrap` service waits for Neo4j, imports the legal documents and amendment edges, generates embeddings, creates BM25/vector indexes, and exits successfully before the API starts. Model downloads and embedding generation can take several minutes. Later runs reuse the Neo4j and Hugging Face cache volumes.
+The first cold build may take **10-15 minutes** because the API image installs the PyTorch/transformer stack and downloads Vietnamese embedding/reranking models. Bootstrap then imports the graph and creates vector/full-text indexes. Docker and Hugging Face volumes make subsequent starts faster.
 
-4. Verify the real runtime:
+### 3. Verify full readiness
 
 ```bash
 curl "http://localhost:8000/ready?check_llm=true"
 ```
 
-A usable Full RAG deployment returns HTTP 200 with `"status": "ready"`. Then open:
+A usable full deployment returns HTTP `200` with `"status": "ready"`.
 
-- Streamlit UI: `http://localhost:8501`
-- FastAPI docs: `http://localhost:8000/docs`
-- Neo4j Browser: `http://localhost:7474`
+| Service | URL |
+| --- | --- |
+| Streamlit product UI | http://localhost:8501 |
+| FastAPI/OpenAPI docs | http://localhost:8000/docs |
+| Neo4j Browser | http://localhost:7474 |
 
-Useful operational commands:
+Useful commands:
 
 ```bash
 docker compose logs -f bootstrap
@@ -179,14 +161,30 @@ docker compose logs -f api
 docker compose down
 ```
 
-Use `docker compose down -v` only when you intentionally want to delete the imported Neo4j database and regenerate all embeddings.
+Use `docker compose down -v` only when intentionally deleting the imported graph and all cached model data.
 
-### Full RAG without Docker
+## API Surface
 
-Start Neo4j and the selected LLM endpoint first, use `neo4j://localhost:7687` in `.env`, then run:
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Lightweight process liveness and runtime mode |
+| `GET` | `/ready?check_llm=true` | Database, indexes, data, configuration, and LLM readiness |
+| `POST` | `/chat` | Full routing, retrieval, reranking, and answer generation |
+
+Example:
 
 ```bash
-uv sync --extra ui
+curl -X POST "http://localhost:8000/chat" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Xe may di vao lan BRT bi phat bao nhieu?","top_k":3}'
+```
+
+## Local Development
+
+Start Neo4j and your selected LLM provider, configure `.env` with `neo4j://localhost:7687`, then run:
+
+```bash
+uv sync --extra dev --extra ui
 uv run python scripts/bootstrap_neo4j.py --data-dir data
 uv run legal-api
 ```
@@ -197,42 +195,61 @@ In another terminal:
 uv run --extra ui streamlit run streamlit_ui/app.py
 ```
 
-### Offline Demo Mode
-
-Demo mode performs no retrieval or LLM generation and is intended only for UI checks:
+Explicit offline UI mode:
 
 ```bash
 LEGALQA_DEMO=1 uv run legal-api
-uv run --extra ui streamlit run streamlit_ui/app.py
 ```
+
+Demo mode performs no real retrieval or generation and is always labelled as demo.
 
 ## Testing
 
-Run the default offline unit tests:
 ```bash
+# Offline unit suite
 uv run --extra dev pytest
+
+# Neo4j import/index integration
+uv run --extra dev pytest -o addopts="" -m integration \
+  tests/integration/test_sample_neo4j.py
+
+# Real Neo4j + external LLM acceptance test
+uv run --env-file .env pytest -o addopts="" -m integration \
+  tests/integration/test_real_api.py
 ```
 
-Run the Neo4j integration tests:
+GitHub Actions runs secret scanning, Docker Compose validation, Ruff, the offline unit suite, and a clean Neo4j import/index integration test.
 
-```bash
-uv run --extra dev pytest -o addopts="" -m integration tests/integration/test_sample_neo4j.py
+## Repository Layout
+
+```text
+src/legal_scraper/   Routing, retrieval, graph, reranking, generation, API
+streamlit_ui/        Interactive product UI
+scripts/             Data import, bootstrap, verification, evaluation
+data/                Sanitized raw, parsed, amendment, and sample data
+qa_dataset/          Sanitized QA evaluation data
+tests/               Unit and integration coverage
+docs/                Evaluation and repository audit notes
 ```
 
-After bootstrap and LLM configuration, run the full API acceptance test:
+## Team Project and Credit
 
-```bash
-uv run --extra dev pytest -o addopts="" -m integration tests/integration/test_real_api.py
-```
+This repository is a sanitized public version of a coursework **team project**. It does not present the complete project as solo work.
 
-CI runs the offline unit suite plus the Neo4j import/index integration test. The external-LLM acceptance test remains explicit because it requires a private API key or local model server.
+**My primary contributions (Thai Hoang Phuc):**
 
-## Evaluation Summary
+- Query routing and query rewriting/decomposition
+- Hybrid retrieval integration combining dense retrieval and Neo4j BM25/full-text search
+- Reranking and evaluation pipeline integration
+- Legal answer generation prompts and amendment-aware context construction
+- FastAPI and Streamlit prototype integration
 
-A sanitized high-level summary of the evaluation is available in [`docs/evaluation.md`](docs/evaluation.md).
-- Hybrid graph/vector retrieval improves over the basic RAG baseline.
-- Reranking and multi-query aggregation improve retrieval quality.
+Other parts of the coursework system were developed collaboratively by the team. This public repository intentionally lists only my own responsibilities rather than assigning unconfirmed roles to other contributors.
 
-## License and Attribution
+## Public Release Note
 
-This code is released under the MIT License. The original project was developed collaboratively for coursework; attribution and copyright details are preserved in [`LICENSE`](LICENSE).
+The original development repository remains private. This portfolio release removes credentials, local databases, raw experiment outputs, and internal artifacts. Runtime secrets belong only in `.env`, which is excluded from Git.
+
+## License
+
+Released under the [MIT License](LICENSE). The original project was developed collaboratively for coursework; contributor attribution is preserved at project level.

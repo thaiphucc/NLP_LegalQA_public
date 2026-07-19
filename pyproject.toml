@@ -25,6 +25,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "sentencepiece>=0.2.2",
+    "protobuf>=5.29.0",
 ]
 
 [project.optional-dependencies]

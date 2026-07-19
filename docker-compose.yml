@@ -12,7 +12,7 @@ services:
       - "7687:7687"
     environment:
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-legalqa_password}
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-legalqa_password}
+      LEGALQA_NEO4J_PASSWORD: ${NEO4J_PASSWORD:-legalqa_password}
       NEO4J_PLUGINS: '["apoc"]'
     volumes:
       - neo4j_data:/data
@@ -20,7 +20,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "cypher-shell -u neo4j -p \"$${NEO4J_PASSWORD}\" 'RETURN 1'",
+          "cypher-shell -u neo4j -p \"$${LEGALQA_NEO4J_PASSWORD}\" 'RETURN 1'",
         ]
       interval: 10s
       timeout: 10s
