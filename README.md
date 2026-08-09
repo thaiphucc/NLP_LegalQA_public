@@ -26,9 +26,9 @@ Hybrid legal retrieval over a Neo4j knowledge graph, amendment-aware context con
 
 ---
 
-NLP-LegalQA is a coursework team project for Vietnamese legal question answering. It converts hierarchical legal documents into a Neo4j graph, combines dense retrieval with Neo4j full-text/BM25 search, reranks the fused candidates, injects amendment relationships into context, and returns an answer with legal sources through FastAPI and Streamlit.
+NLP-LegalQA is a project for Vietnamese legal question answering. It converts hierarchical legal documents into a Neo4j graph, combines dense retrieval with Neo4j full-text/BM25 search, reranks the fused candidates, injects amendment relationships into context, and returns an answer with legal sources through FastAPI and Streamlit.
 
-> A user question is not sent directly to an LLM. It first passes through intent routing, legal query rewriting or decomposition, hybrid retrieval, Reciprocal Rank Fusion, cross-encoder reranking, and amendment-aware context construction.
+> A user question first passes through intent routing, legal query rewriting or decomposition, hybrid retrieval, Reciprocal Rank Fusion, cross-encoder reranking, and amendment-aware context construction.
 
 ## Product Demo
 
@@ -36,7 +36,7 @@ NLP-LegalQA is a coursework team project for Vietnamese legal question answering
   <img src="assets/Demo.gif" alt="NLP-LegalQA real-mode Streamlit demo showing query decomposition, legal source cards, and pipeline timings" width="100%" />
 </p>
 
-The recording uses the real Neo4j and OpenRouter path with the cross-encoder on CUDA. It shows query decomposition, amendment-aware source metadata, and per-stage timings; demo mode is not used in the recording.
+The above GIF shows query decomposition, amendment-aware source metadata, and per-stage timings.
 
 ## System Snapshot
 
@@ -47,12 +47,12 @@ The recording uses the real Neo4j and OpenRouter path with the cross-encoder on 
 | Retrieval nodes | 568 Articles, 2,763 Clauses, and 4,054 Points |
 | Search | Vietnamese bi-encoder vector search + Neo4j BM25/full-text |
 | Ranking | RRF aggregation + Vietnamese cross-encoder reranker |
-| Generation | OpenRouter, OpenAI, or a local OpenAI-compatible model |
+| Generation | OpenRouter or a local OpenAI-compatible model |
 | Product surface | FastAPI, Streamlit, Neo4j Browser, Docker Compose |
 
 ## Key Capabilities
 
-- **Hierarchical query routing** classifies intent and complexity before retrieval.
+- **Query routing** classifies intent and complexity before retrieval.
 - **Legal query rewriting and decomposition** converts conversational Vietnamese into formal legal search queries.
 - **Hybrid retrieval** runs dense semantic search and sparse Neo4j full-text search together.
 - **Result fusion and reranking** combines candidates with RRF and applies a Vietnamese cross-encoder.
@@ -60,13 +60,12 @@ The recording uses the real Neo4j and OpenRouter path with the cross-encoder on 
 - **Legal source cards** expose document number, title, source URL, effective date, snapshot status, and amendment relationships.
 - **Grounded generation** instructs the LLM to answer only from retrieved legal context.
 - **Operational readiness** verifies configuration, Neo4j data, vector/full-text indexes, and the LLM endpoint.
-- **Explicit demo isolation** prevents a broken full runtime from silently falling back to mock answers.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    U["Vietnamese user query"] --> R["Intent and complexity router"]
+    U["Vietnamese user query"] --> R["Intent router"]
     R --> Q["Rewrite or decompose"]
     Q --> V["Dense vector retrieval"]
     Q --> B["Neo4j BM25 retrieval"]
@@ -75,7 +74,7 @@ flowchart LR
     F --> X["Vietnamese cross-encoder"]
     X --> A["Amendment-aware graph expansion"]
     A --> C["Grounded legal context"]
-    C --> L["Hy3 / OpenAI-compatible LLM"]
+    C --> L["LLM"]
     L --> API["FastAPI"]
     API --> UI["Streamlit chat"]
 ```
@@ -90,7 +89,7 @@ Document -> Chapter -> Section -> Article -> Clause -> Point
 
 ## Evaluation Highlights
 
-The sanitized evaluation snapshot contains 200 ground-truth QA examples. Full experiment details are available in [docs/evaluation.md](docs/evaluation.md).
+The evaluation snapshot contains 200 ground-truth QA examples. Full experiment details are available in [docs/evaluation.md](docs/evaluation.md).
 
 | Retrieval configuration | Recall@5 | Recall@10 | MRR |
 | --- | ---: | ---: | ---: |
@@ -102,15 +101,14 @@ The sanitized evaluation snapshot contains 200 ground-truth QA examples. Full ex
 | Gemma 4 few-shot | 0.348 | 0.516 | 0.592 | 8.363 |
 | Gemma 4 zero-shot | 0.293 | 0.481 | 0.558 | 8.488 |
 
-These results are a sanitized coursework snapshot, not a claim of production legal accuracy. The application should not be treated as a substitute for professional legal advice.
 
 ## Quick Start
 
 ### Requirements
 
-- Docker Desktop with at least 15 GB of free disk space
+- Docker Desktop 
 - An OpenRouter/OpenAI API key, or a running Ollama/vLLM endpoint
-- `uv` only if running without Docker
+- `uv` (if running without Docker)
 
 ### 1. Configure the runtime
 
@@ -126,11 +124,10 @@ OpenRouter example:
 LEGALQA_DEMO=0
 LLM_PROVIDER=openrouter
 OPENROUTER_API_KEY=your_key
-OPENROUTER_MODEL=tencent/hy3:free
+OPENROUTER_MODEL=your_model
 NEO4J_PASSWORD=choose_a_local_password
 ```
 
-Model availability on free tiers can change. Replace the example with any currently available OpenRouter chat model when necessary.
 
 ### 2. Start the product
 
@@ -138,7 +135,7 @@ Model availability on free tiers can change. Replace the example with any curren
 docker compose up --build
 ```
 
-Optional NVIDIA GPU path for the cross-encoder reranker:
+NVIDIA GPU path for the cross-encoder reranker:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
@@ -170,8 +167,6 @@ docker compose logs -f api
 docker compose exec -T api python scripts/verify_db.py
 docker compose down
 ```
-
-Use `docker compose down -v` only when intentionally deleting the imported graph and all cached model data.
 
 ## API Surface
 
@@ -217,7 +212,6 @@ Demo mode performs no real retrieval or generation and is always labelled as dem
 
 [`data/manifest.csv`](data/manifest.csv) records one row per committed source document with its document number, title, exact source URL, retrieval timestamp, effective date, snapshot status, SHA-256 hashes, artifact paths, and available generation commands. See [`data/README.md`](data/README.md) for legacy-snapshot limitations and redistribution notes.
 
-The repository stores extracted plain text and metadata JSON, not the source HTML body or referenced third-party PDF files. Public availability is not treated as blanket redistribution permission.
 
 ## Testing
 
@@ -233,8 +227,6 @@ uv run --extra dev pytest -o addopts="" -m integration \
 uv run --env-file .env pytest -o addopts="" -m integration \
   tests/integration/test_real_api.py
 ```
-
-GitHub Actions runs secret scanning, Docker Compose validation, Ruff, the offline unit suite, and a clean Neo4j import/index integration test.
 
 ## Repository Layout
 
@@ -262,10 +254,6 @@ This repository is a sanitized public version of a coursework **team project**. 
 
 Other parts of the coursework system were developed collaboratively by the team. This public repository intentionally lists only my own responsibilities rather than assigning unconfirmed roles to other contributors.
 
-## Public Release Note
-
-The original development repository remains private. This portfolio release removes credentials, local databases, raw experiment outputs, and internal artifacts. Runtime secrets belong only in `.env`, which is excluded from Git.
-
 ## License
 
-The software code is released under the [MIT License](LICENSE). That license does not relicense the collected legal corpus or third-party metadata; consult the recorded sources and their current terms before redistributing data. The original project was developed collaboratively for coursework, with attribution recorded above.
+The software code is released under the [MIT License](LICENSE). 
