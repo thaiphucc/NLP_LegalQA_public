@@ -26,6 +26,7 @@ st.set_page_config(
 )
 
 API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+CHAT_TIMEOUT_SECONDS = float(os.getenv("CHAT_TIMEOUT_SECONDS", "300"))
 
 # ---------------------------------------------------------------------------
 # Custom CSS
@@ -298,7 +299,7 @@ with st.sidebar:
         "Top K (final results)",
         1,
         20,
-        15,
+        5,
         help="Number of final results used for answer generation",
     )
     max_history = st.slider(
@@ -461,7 +462,11 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
                     "labels": labels,
                     "expand": expand,
                 }
-                resp = requests.post(f"{API_BASE}/chat", json=payload, timeout=120)
+                resp = requests.post(
+                    f"{API_BASE}/chat",
+                    json=payload,
+                    timeout=CHAT_TIMEOUT_SECONDS,
+                )
                 if not resp.ok:
                     try:
                         detail = resp.json().get("detail", resp.text)
@@ -469,7 +474,9 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
                         detail = resp.text
                     raise RuntimeError(f"API returned {resp.status_code}: {detail}")
                 data = resp.json()
-                answer = data.get("answer", "No answer received.")
+                answer = str(data.get("answer") or "").strip()
+                if not answer:
+                    raise RuntimeError("API returned an empty answer")
                 sources = data.get("sources", [])
                 timings = data.get("timings", {})
                 rewritten = data.get("rewritten_query")

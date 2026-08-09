@@ -11,6 +11,14 @@ class AnswerGenerationError(RuntimeError):
     """Raised when the configured LLM cannot generate a response."""
 
 
+def _require_nonempty_answer(answer: str) -> str:
+    """Normalize an LLM answer and reject successful-but-empty responses."""
+    normalized = answer.strip()
+    if not normalized:
+        raise AnswerGenerationError("LLM returned an empty response")
+    return normalized
+
+
 class AnswerGenerator:
     """Generates answers based on retrieved context or directly for conversational queries."""
 
@@ -36,7 +44,7 @@ class AnswerGenerator:
             reraise=True,
         )
         def _do_request() -> str:
-            return chain.invoke({"input": user_prompt})
+            return _require_nonempty_answer(chain.invoke({"input": user_prompt}))
 
         return _do_request()
 

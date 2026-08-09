@@ -129,19 +129,15 @@ NEO4J_PASSWORD=choose_a_local_password
 ```
 
 
-### 2. Start the product
+### 2. Start the product with NVIDIA GPU
 
 ```bash
 docker compose up --build
 ```
 
-NVIDIA GPU path for the cross-encoder reranker:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
-```
-
-The GPU override requires Docker Desktop GPU support and an NVIDIA driver. The base command remains CPU-compatible.
+The default stack assigns the available NVIDIA GPU to the API container for
+cross-encoder reranking. It requires Docker Desktop GPU support and an NVIDIA
+driver.
 
 The first cold build may take **10-15 minutes** because the API image installs the PyTorch/transformer stack and downloads Vietnamese embedding/reranking models. Bootstrap then imports the graph and creates vector/full-text indexes. Docker and Hugging Face volumes make subsequent starts faster.
 

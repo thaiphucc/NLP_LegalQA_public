@@ -49,6 +49,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.api
+    gpus: all
     ports:
       - "8000:8000"
     environment:
@@ -95,6 +96,7 @@ services:
       - "8501:8501"
     environment:
       API_BASE: http://api:8000
+      CHAT_TIMEOUT_SECONDS: ${CHAT_TIMEOUT_SECONDS:-300}
     depends_on:
       api:
         condition: service_healthy
