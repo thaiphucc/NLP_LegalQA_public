@@ -54,3 +54,10 @@ neo4j_data/
 out.txt
 test.html
 test.txt
+
+# Local pilot run artifacts
+.pilot-run/
+
+# Reviewed pilot evidence
+!data/pilot/
+!data/pilot/**

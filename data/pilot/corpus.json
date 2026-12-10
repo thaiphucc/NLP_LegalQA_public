@@ -1,0 +1,202 @@
+{
+  "snapshot_id": "vn-motorcycle-pilot-2024-12-01_2025-01-31-v1",
+  "reviewed_on": "2026-12-10",
+  "versions": [
+    {
+      "id": "red_light@2024-12-01",
+      "offense": "red_light",
+      "valid_from": "2024-12-01",
+      "valid_until": "2025-01-01",
+      "fine_min_vnd": 600000,
+      "fine_max_vnd": 1000000,
+      "evidence": [
+        {
+          "kind": "amount",
+          "document_number": "100/2019/NĐ-CP",
+          "locator": "Điều 6 khoản 4; Công báo số 21+22, trang in 22 (PDF trang 21)",
+          "source_url": "https://congbao.chinhphu.vn/van-ban/nghi-dinh-so-100-2019-nd-cp-30341/29265.htm",
+          "attachment_sha256": "a7449b82cd0092d5dd9ade6634cdfb3639957cb981e8f2e147d810877236ad83",
+          "quote": "4. Phạt tiền từ 600.000 đồng đến 1.000.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"
+        },
+        {
+          "kind": "conduct",
+          "document_number": "100/2019/NĐ-CP",
+          "locator": "Điều 6 khoản 4 điểm e; Công báo số 21+22, trang in 23 (PDF trang 22)",
+          "source_url": "https://congbao.chinhphu.vn/van-ban/nghi-dinh-so-100-2019-nd-cp-30341/29265.htm",
+          "attachment_sha256": "a7449b82cd0092d5dd9ade6634cdfb3639957cb981e8f2e147d810877236ad83",
+          "quote": "e) Không chấp hành hiệu lệnh của đèn tín hiệu giao thông;"
+        }
+      ],
+      "supersedes": null
+    },
+    {
+      "id": "red_light@2025-01-01",
+      "offense": "red_light",
+      "valid_from": "2025-01-01",
+      "valid_until": "2025-02-01",
+      "fine_min_vnd": 4000000,
+      "fine_max_vnd": 6000000,
+      "evidence": [
+        {
+          "kind": "amount",
+          "document_number": "168/2024/NĐ-CP",
+          "locator": "Điều 7 khoản 7; signed PDF, trang in 19",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+          "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+          "quote": "7. Phạt tiền từ 4.000.000 đồng đến 6.000.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"
+        },
+        {
+          "kind": "conduct",
+          "document_number": "168/2024/NĐ-CP",
+          "locator": "Điều 7 khoản 7 điểm c; signed PDF, trang in 20",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+          "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+          "quote": "c) Không chấp hành hiệu lệnh của đèn tín hiệu giao thông;"
+        }
+      ],
+      "supersedes": "red_light@2024-12-01"
+    },
+    {
+      "id": "rider_helmet@2024-12-01",
+      "offense": "rider_helmet",
+      "valid_from": "2024-12-01",
+      "valid_until": "2025-01-01",
+      "fine_min_vnd": 400000,
+      "fine_max_vnd": 600000,
+      "evidence": [
+        {
+          "kind": "amount",
+          "document_number": "100/2019/NĐ-CP",
+          "locator": "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)",
+          "source_url": "https://congbao.chinhphu.vn/van-ban/nghi-dinh-so-100-2019-nd-cp-30341/29265.htm",
+          "attachment_sha256": "a7449b82cd0092d5dd9ade6634cdfb3639957cb981e8f2e147d810877236ad83",
+          "quote": "3. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"
+        },
+        {
+          "kind": "conduct",
+          "document_number": "123/2021/NĐ-CP",
+          "locator": "Điều 2 khoản 4 điểm b, điểm n được bổ sung vào Điều 6 khoản 3 Nghị định 100/2019/NĐ-CP; signed PDF, trang in 48",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2022/01/nd-123_2021-12-28-1-.signed.pdf",
+          "attachment_sha256": "664e5d08755e92107886767c5ccd0345b89d5a31b05cb923c2fa123bf1198f4e",
+          "quote": "n) Không đội “mũ bảo hiểm cho người đi mô tô, xe máy” hoặc đội “mũ bảo hiểm cho người đi mô tô, xe máy” không cài quai đúng quy cách khi điều khiển xe tham gia giao thông trên đường bộ;"
+        },
+        {
+          "kind": "transition",
+          "document_number": "123/2021/NĐ-CP",
+          "locator": "Điều 2 khoản 36 điểm b (đoạn bãi bỏ điểm i, điểm k khoản 2); signed PDF, trang in 83",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2022/01/nd-123_2021-12-28-1-.signed.pdf",
+          "attachment_sha256": "664e5d08755e92107886767c5ccd0345b89d5a31b05cb923c2fa123bf1198f4e",
+          "quote": "b) Bãi bỏ điểm i, điểm k khoản 2;"
+        }
+      ],
+      "supersedes": null
+    },
+    {
+      "id": "rider_helmet@2025-01-01",
+      "offense": "rider_helmet",
+      "valid_from": "2025-01-01",
+      "valid_until": "2025-02-01",
+      "fine_min_vnd": 400000,
+      "fine_max_vnd": 600000,
+      "evidence": [
+        {
+          "kind": "amount",
+          "document_number": "168/2024/NĐ-CP",
+          "locator": "Điều 7 khoản 2; signed PDF, trang in 17",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+          "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+          "quote": "2. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"
+        },
+        {
+          "kind": "conduct",
+          "document_number": "168/2024/NĐ-CP",
+          "locator": "Điều 7 khoản 2 điểm h; signed PDF, trang in 17",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+          "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+          "quote": "h) Không đội “mũ bảo hiểm cho người đi mô tô, xe máy” hoặc đội “mũ bảo hiểm cho người đi mô tô, xe máy” không cài quai đúng quy cách khi điều khiển xe tham gia giao thông trên đường bộ;"
+        }
+      ],
+      "supersedes": "rider_helmet@2024-12-01"
+    },
+    {
+      "id": "wrong_lane@2024-12-01",
+      "offense": "wrong_lane",
+      "valid_from": "2024-12-01",
+      "valid_until": "2025-01-01",
+      "fine_min_vnd": 400000,
+      "fine_max_vnd": 600000,
+      "evidence": [
+        {
+          "kind": "amount",
+          "document_number": "100/2019/NĐ-CP",
+          "locator": "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)",
+          "source_url": "https://congbao.chinhphu.vn/van-ban/nghi-dinh-so-100-2019-nd-cp-30341/29265.htm",
+          "attachment_sha256": "a7449b82cd0092d5dd9ade6634cdfb3639957cb981e8f2e147d810877236ad83",
+          "quote": "3. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"
+        },
+        {
+          "kind": "conduct",
+          "document_number": "100/2019/NĐ-CP",
+          "locator": "Điều 6 khoản 3 điểm g; Công báo số 21+22, trang in 22 (PDF trang 21)",
+          "source_url": "https://congbao.chinhphu.vn/van-ban/nghi-dinh-so-100-2019-nd-cp-30341/29265.htm",
+          "attachment_sha256": "a7449b82cd0092d5dd9ade6634cdfb3639957cb981e8f2e147d810877236ad83",
+          "quote": "g) Điều khiển xe không đi bên phải theo chiều đi của mình; đi không đúng phần đường, làn đường quy định (làn cùng chiều hoặc làn ngược chiều); điều khiển xe đi qua dải phân cách cố định ở giữa hai phần đường xe chạy; điều khiển xe đi trên hè phố, trừ trường hợp điều khiển xe đi qua hè phố để vào nhà;"
+        }
+      ],
+      "supersedes": null
+    },
+    {
+      "id": "wrong_lane@2025-01-01",
+      "offense": "wrong_lane",
+      "valid_from": "2025-01-01",
+      "valid_until": "2025-02-01",
+      "fine_min_vnd": 600000,
+      "fine_max_vnd": 800000,
+      "evidence": [
+        {
+          "kind": "amount",
+          "document_number": "168/2024/NĐ-CP",
+          "locator": "Điều 7 khoản 3; signed PDF, trang in 17",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+          "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+          "quote": "3. Phạt tiền từ 600.000 đồng đến 800.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"
+        },
+        {
+          "kind": "conduct",
+          "document_number": "168/2024/NĐ-CP",
+          "locator": "Điều 7 khoản 3 điểm d; signed PDF, trang in 18",
+          "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+          "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+          "quote": "d) Điều khiển xe không đi bên phải theo chiều đi của mình; đi không đúng phần đường, làn đường quy định (làn cùng chiều hoặc làn ngược chiều); điều khiển xe đi qua dải phân cách cố định ở giữa hai phần đường xe chạy;"
+        }
+      ],
+      "supersedes": "wrong_lane@2024-12-01"
+    }
+  ],
+  "transition_evidence": [
+    {
+      "kind": "transition",
+      "document_number": "168/2024/NĐ-CP",
+      "locator": "Điều 52 khoản 8 điểm d; signed PDF, trang in 109",
+      "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+      "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+      "quote": "d) Bãi bỏ Điều 5, Điều 6, Điều 7, Điều 8, Điều 9, Điều 10, Điều 11;"
+    },
+    {
+      "kind": "transition",
+      "document_number": "168/2024/NĐ-CP",
+      "locator": "Điều 53 khoản 1–2; signed PDF, trang in 110",
+      "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+      "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+      "quote": "1. Nghị định này có hiệu lực thi hành từ ngày 01 tháng 01 năm 2025, trừ quy định tại khoản 2 Điều này. 2. Quy định tại điểm m khoản 3 Điều 6, điểm e khoản 4 Điều 26, điểm b khoản 1 Điều 27 của Nghị định này có hiệu lực thi hành từ ngày 01 tháng 01 năm 2026; quy định tại điểm b khoản 1 Điều 32 của Nghị định này có hiệu lực thi hành theo quy định của pháp luật bảo vệ môi trường về kiểm định khí thải xe mô tô, xe gắn máy."
+    },
+    {
+      "kind": "transition",
+      "document_number": "168/2024/NĐ-CP",
+      "locator": "Điều 54 khoản 1–2; signed PDF, trang in 110",
+      "source_url": "https://datafiles.chinhphu.vn/cpp/files/vbpq/2025/01/168-nd-cp.signed.pdf",
+      "attachment_sha256": "7bb11b939d162499ab404aa41a940cce05dbf071d9cbae7a8898b00d4b4a48bd",
+      "quote": "1. Trường hợp hành vi vi phạm hành chính về trật tự, an toàn giao thông trong lĩnh vực giao thông đường bộ xảy ra và kết thúc trước ngày Nghị định này có hiệu lực thi hành sau đó mới bị phát hiện hoặc đang xem xét giải quyết thì áp dụng nghị định đang có hiệu lực tại thời điểm thực hiện hành vi vi phạm để xử phạt. 2. Trường hợp hành vi vi phạm hành chính đang được thực hiện, thì áp dụng nghị định đang có hiệu lực tại thời điểm phát hiện hành vi vi phạm để xử phạt."
+    }
+  ]
+}
