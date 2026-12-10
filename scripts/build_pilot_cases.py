@@ -46,8 +46,7 @@ EXPECTATIONS: dict[str, dict[str, dict[str, Any]]] = {
                     "kind": "amount",
                     "document_number": "100/2019/NĐ-CP",
                     "locator": (
-                        "Điều 6 khoản 4; Công báo số 21+22, trang in 22 "
-                        "(PDF trang 21)"
+                        "Điều 6 khoản 4; Công báo số 21+22, trang in 22 (PDF trang 21)"
                     ),
                 },
                 {
@@ -88,8 +87,7 @@ EXPECTATIONS: dict[str, dict[str, dict[str, Any]]] = {
                     "kind": "amount",
                     "document_number": "100/2019/NĐ-CP",
                     "locator": (
-                        "Điều 6 khoản 3; Công báo số 21+22, trang in 21 "
-                        "(PDF trang 20)"
+                        "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)"
                     ),
                 },
                 {
@@ -98,6 +96,14 @@ EXPECTATIONS: dict[str, dict[str, dict[str, Any]]] = {
                     "locator": (
                         "Điều 2 khoản 4 điểm b, điểm n được bổ sung vào Điều 6 "
                         "khoản 3 Nghị định 100/2019/NĐ-CP; signed PDF, trang in 48"
+                    ),
+                },
+                {
+                    "kind": "transition",
+                    "document_number": "123/2021/NĐ-CP",
+                    "locator": (
+                        "Điều 2 khoản 36 điểm b (đoạn bãi bỏ điểm i, điểm k "
+                        "khoản 2); signed PDF, trang in 83"
                     ),
                 },
             ),
@@ -130,8 +136,7 @@ EXPECTATIONS: dict[str, dict[str, dict[str, Any]]] = {
                     "kind": "amount",
                     "document_number": "100/2019/NĐ-CP",
                     "locator": (
-                        "Điều 6 khoản 3; Công báo số 21+22, trang in 21 "
-                        "(PDF trang 20)"
+                        "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)"
                     ),
                 },
                 {
@@ -237,6 +242,8 @@ def _validate_pinned_corpus(corpus: ReviewedCorpus) -> None:
                 pinned["fine_max_vnd"],
             ):
                 raise ValueError(f"fine mismatch for {version.id}")
+            # Compare the complete evidence list, including any row-level
+            # transition excerpt (the historical helmet amendment).
             evidence = [
                 {
                     "kind": str(item.kind),
@@ -244,7 +251,6 @@ def _validate_pinned_corpus(corpus: ReviewedCorpus) -> None:
                     "locator": item.locator,
                 }
                 for item in version.evidence
-                if item.kind in {"conduct", "amount"}
             ]
             if evidence != [dict(item) for item in pinned["citations"]]:
                 raise ValueError(f"evidence mismatch for {version.id}")

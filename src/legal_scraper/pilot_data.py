@@ -9,6 +9,7 @@ window only; it is not a finding of current nationwide validity.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import date, datetime
@@ -200,7 +201,9 @@ class ReviewedCorpus(_Contract):
             )
 
         ids = [version.id for version in self.versions]
-        duplicates = sorted({version_id for version_id in ids if ids.count(version_id) > 1})
+        duplicates = sorted(
+            {version_id for version_id in ids if ids.count(version_id) > 1}
+        )
         if duplicates:
             raise ValueError(f"duplicate version id: {duplicates[0]}")
 
@@ -255,7 +258,18 @@ def load_corpus(path: Path) -> ReviewedCorpus:
             subclasses, so callers may catch either.
     """
 
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    payload, _digest = load_corpus_bytes(Path(path).read_bytes())
+    return payload
+
+
+def load_corpus_bytes(raw: bytes) -> tuple[ReviewedCorpus, str]:
+    """Parse and hash the same corpus byte snapshot."""
+
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("pilot corpus is not valid UTF-8 JSON") from exc
     if not isinstance(payload, dict):
         raise ValueError("pilot corpus must be a JSON object")
-    return ReviewedCorpus.model_validate(payload)
+    return ReviewedCorpus.model_validate(payload), digest

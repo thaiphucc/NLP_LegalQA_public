@@ -210,6 +210,36 @@ def test_load_aliases_rejects_semantically_same_reformatted_corpus(
         load_aliases(alias_path, reformatted)
 
 
+def test_load_aliases_uses_supplied_corpus_byte_snapshot(tmp_path: Path) -> None:
+    corpus_bytes = CORPUS_PATH.read_bytes()
+    corpus_hash = corpus_sha256(CORPUS_PATH)
+    alias_path = tmp_path / "aliases.json"
+    write_alias_payload(alias_path, _payload())
+
+    loaded = load_aliases(
+        alias_path,
+        tmp_path / "missing.json",
+        corpus_bytes=corpus_bytes,
+        corpus_bytes_sha256=corpus_hash,
+    )
+
+    assert loaded.corpus_sha256 == corpus_hash
+
+
+def test_load_aliases_rejects_mismatched_supplied_corpus_bytes(tmp_path: Path) -> None:
+    corpus_bytes = CORPUS_PATH.read_bytes() + b"\n"
+    alias_path = tmp_path / "aliases.json"
+    write_alias_payload(alias_path, _payload())
+
+    with pytest.raises(ValueError, match="supplied hash"):
+        load_aliases(
+            alias_path,
+            CORPUS_PATH,
+            corpus_bytes=corpus_bytes,
+            corpus_bytes_sha256=corpus_sha256(CORPUS_PATH),
+        )
+
+
 def test_none_alias_path_disables_enrichment(tmp_path: Path) -> None:
     assert load_aliases_or_none(None, CORPUS_PATH) is None
     assert load_aliases_or_none(None, tmp_path / "absent-corpus.json") is None

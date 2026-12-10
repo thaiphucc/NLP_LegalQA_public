@@ -57,7 +57,10 @@ _PROFILE_QUESTIONS: dict[str, str] = {
     "ordinary_motorcycle": (
         "Phương tiện có phải là xe mô tô, xe gắn máy thông thường không?"
     ),
-    "public_road_vn": "Hành vi có xảy ra trên đường bộ tại Việt Nam không?",
+    "public_road_vn": (
+        "Hành vi có xảy ra trên đường công cộng ở Việt Nam, "
+        "không phải đường nội bộ hoặc khu vực hạn chế không?"
+    ),
     "completed": "Hành vi vi phạm đã xảy ra và kết thúc chưa?",
     "no_collision": "Vụ việc có không xảy ra tai nạn hoặc va chạm không?",
     "one_offense": "Vụ việc có chỉ liên quan đến một hành vi vi phạm không?",
@@ -126,7 +129,7 @@ class PilotRequest(_Contract):
     written back into this field.
     """
 
-    query: str
+    query: str = Field(min_length=1, max_length=500)
     incident_date: date | None = None
     offense: Offense | None = None
     profile: PilotProfile = Field(default_factory=PilotProfile)
@@ -137,10 +140,7 @@ class PilotRequest(_Contract):
     def _strip_query(cls, value: object) -> object:
         if not isinstance(value, str):
             raise ValueError("query must be a string")
-        value = value.strip()
-        if not 1 <= len(value) <= 500:
-            raise ValueError("query must contain 1 to 500 characters")
-        return value
+        return value.strip()
 
     @field_validator("incident_date", mode="before")
     @classmethod

@@ -166,13 +166,31 @@ def corpus_sha256(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def load_aliases(path: Path, corpus_path: Path) -> PilotAliases:
-    """Load a configured alias file and require an exact corpus-byte match."""
+def load_aliases(
+    path: Path,
+    corpus_path: Path,
+    *,
+    corpus_bytes: bytes | None = None,
+    corpus_bytes_sha256: str | None = None,
+) -> PilotAliases:
+    """Load aliases and require an exact corpus-byte match.
+
+    Callers that already read the corpus can pass the same bytes/hash so the
+    alias check and parsed corpus cannot come from different file versions.
+    """
 
     path = Path(path)
     if not path.is_file():
         raise ValueError(f"configured pilot alias file does not exist: {path}")
-    expected_hash = corpus_sha256(corpus_path)
+    if (corpus_bytes is None) != (corpus_bytes_sha256 is None):
+        raise ValueError("corpus bytes and hash must be supplied together")
+    if corpus_bytes is not None:
+        actual_hash = hashlib.sha256(corpus_bytes).hexdigest()
+        if actual_hash != corpus_bytes_sha256:
+            raise ValueError("corpus bytes do not match the supplied hash")
+        expected_hash = actual_hash
+    else:
+        expected_hash = corpus_sha256(corpus_path)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:

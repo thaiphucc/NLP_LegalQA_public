@@ -38,6 +38,8 @@ NLP-LegalQA is a project for Vietnamese legal question answering. It converts hi
 
 The above GIF shows query decomposition, amendment-aware source metadata, and per-stage timings.
 
+A separate [bounded legal evidence pilot](docs/pilot-case-study.md) demonstrates versioned motorcycle-fine answers with a deterministic evidence gate, an optional read-only agent, and measured raw fixed results.
+
 ## System Snapshot
 
 | Area | Current public runtime |

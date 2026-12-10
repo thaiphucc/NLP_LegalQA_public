@@ -9,6 +9,7 @@ so the authoritative file stays immutable.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from datetime import date
 from pathlib import Path
@@ -27,6 +28,7 @@ from legal_scraper.pilot_data import (
     ProvisionVersion,
     ReviewedCorpus,
     load_corpus,
+    load_corpus_bytes,
 )
 
 
@@ -47,67 +49,103 @@ EXPECTED = {
         "offense": Offense.RED_LIGHT,
         "fines": (600000, 1000000),
         "supersedes": None,
-        "amount": ("100/2019/NĐ-CP", SHA_100,
-                   "Điều 6 khoản 4; Công báo số 21+22, trang in 22 (PDF trang 21)",
-                   "4. Phạt tiền từ 600.000 đồng đến 1.000.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"),
-        "conduct": ("100/2019/NĐ-CP", SHA_100,
-                    "Điều 6 khoản 4 điểm e; Công báo số 21+22, trang in 23 (PDF trang 22)",
-                    "e) Không chấp hành hiệu lệnh của đèn tín hiệu giao thông;"),
+        "amount": (
+            "100/2019/NĐ-CP",
+            SHA_100,
+            "Điều 6 khoản 4; Công báo số 21+22, trang in 22 (PDF trang 21)",
+            "4. Phạt tiền từ 600.000 đồng đến 1.000.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:",
+        ),
+        "conduct": (
+            "100/2019/NĐ-CP",
+            SHA_100,
+            "Điều 6 khoản 4 điểm e; Công báo số 21+22, trang in 23 (PDF trang 22)",
+            "e) Không chấp hành hiệu lệnh của đèn tín hiệu giao thông;",
+        ),
     },
     "red_light@2025-01-01": {
         "offense": Offense.RED_LIGHT,
         "fines": (4000000, 6000000),
         "supersedes": "red_light@2024-12-01",
-        "amount": ("168/2024/NĐ-CP", SHA_168,
-                   "Điều 7 khoản 7; signed PDF, trang in 19",
-                   "7. Phạt tiền từ 4.000.000 đồng đến 6.000.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"),
-        "conduct": ("168/2024/NĐ-CP", SHA_168,
-                    "Điều 7 khoản 7 điểm c; signed PDF, trang in 20",
-                    "c) Không chấp hành hiệu lệnh của đèn tín hiệu giao thông;"),
+        "amount": (
+            "168/2024/NĐ-CP",
+            SHA_168,
+            "Điều 7 khoản 7; signed PDF, trang in 19",
+            "7. Phạt tiền từ 4.000.000 đồng đến 6.000.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:",
+        ),
+        "conduct": (
+            "168/2024/NĐ-CP",
+            SHA_168,
+            "Điều 7 khoản 7 điểm c; signed PDF, trang in 20",
+            "c) Không chấp hành hiệu lệnh của đèn tín hiệu giao thông;",
+        ),
     },
     "rider_helmet@2024-12-01": {
         "offense": Offense.RIDER_HELMET,
         "fines": (400000, 600000),
         "supersedes": None,
-        "amount": ("100/2019/NĐ-CP", SHA_100,
-                   "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)",
-                   "3. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"),
-        "conduct": ("123/2021/NĐ-CP", SHA_123,
-                    "Điều 2 khoản 4 điểm b, điểm n được bổ sung vào Điều 6 khoản 3 Nghị định 100/2019/NĐ-CP; signed PDF, trang in 48",
-                    "n) Không đội “mũ bảo hiểm cho người đi mô tô, xe máy” hoặc đội “mũ bảo hiểm cho người đi mô tô, xe máy” không cài quai đúng quy cách khi điều khiển xe tham gia giao thông trên đường bộ;"),
+        "amount": (
+            "100/2019/NĐ-CP",
+            SHA_100,
+            "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)",
+            "3. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:",
+        ),
+        "conduct": (
+            "123/2021/NĐ-CP",
+            SHA_123,
+            "Điều 2 khoản 4 điểm b, điểm n được bổ sung vào Điều 6 khoản 3 Nghị định 100/2019/NĐ-CP; signed PDF, trang in 48",
+            "n) Không đội “mũ bảo hiểm cho người đi mô tô, xe máy” hoặc đội “mũ bảo hiểm cho người đi mô tô, xe máy” không cài quai đúng quy cách khi điều khiển xe tham gia giao thông trên đường bộ;",
+        ),
     },
     "rider_helmet@2025-01-01": {
         "offense": Offense.RIDER_HELMET,
         "fines": (400000, 600000),
         "supersedes": "rider_helmet@2024-12-01",
-        "amount": ("168/2024/NĐ-CP", SHA_168,
-                   "Điều 7 khoản 2; signed PDF, trang in 17",
-                   "2. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"),
-        "conduct": ("168/2024/NĐ-CP", SHA_168,
-                    "Điều 7 khoản 2 điểm h; signed PDF, trang in 17",
-                    "h) Không đội “mũ bảo hiểm cho người đi mô tô, xe máy” hoặc đội “mũ bảo hiểm cho người đi mô tô, xe máy” không cài quai đúng quy cách khi điều khiển xe tham gia giao thông trên đường bộ;"),
+        "amount": (
+            "168/2024/NĐ-CP",
+            SHA_168,
+            "Điều 7 khoản 2; signed PDF, trang in 17",
+            "2. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:",
+        ),
+        "conduct": (
+            "168/2024/NĐ-CP",
+            SHA_168,
+            "Điều 7 khoản 2 điểm h; signed PDF, trang in 17",
+            "h) Không đội “mũ bảo hiểm cho người đi mô tô, xe máy” hoặc đội “mũ bảo hiểm cho người đi mô tô, xe máy” không cài quai đúng quy cách khi điều khiển xe tham gia giao thông trên đường bộ;",
+        ),
     },
     "wrong_lane@2024-12-01": {
         "offense": Offense.WRONG_LANE,
         "fines": (400000, 600000),
         "supersedes": None,
-        "amount": ("100/2019/NĐ-CP", SHA_100,
-                   "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)",
-                   "3. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"),
-        "conduct": ("100/2019/NĐ-CP", SHA_100,
-                    "Điều 6 khoản 3 điểm g; Công báo số 21+22, trang in 22 (PDF trang 21)",
-                    "g) Điều khiển xe không đi bên phải theo chiều đi của mình; đi không đúng phần đường, làn đường quy định (làn cùng chiều hoặc làn ngược chiều); điều khiển xe đi qua dải phân cách cố định ở giữa hai phần đường xe chạy; điều khiển xe đi trên hè phố, trừ trường hợp điều khiển xe đi qua hè phố để vào nhà;"),
+        "amount": (
+            "100/2019/NĐ-CP",
+            SHA_100,
+            "Điều 6 khoản 3; Công báo số 21+22, trang in 21 (PDF trang 20)",
+            "3. Phạt tiền từ 400.000 đồng đến 600.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:",
+        ),
+        "conduct": (
+            "100/2019/NĐ-CP",
+            SHA_100,
+            "Điều 6 khoản 3 điểm g; Công báo số 21+22, trang in 22 (PDF trang 21)",
+            "g) Điều khiển xe không đi bên phải theo chiều đi của mình; đi không đúng phần đường, làn đường quy định (làn cùng chiều hoặc làn ngược chiều); điều khiển xe đi qua dải phân cách cố định ở giữa hai phần đường xe chạy; điều khiển xe đi trên hè phố, trừ trường hợp điều khiển xe đi qua hè phố để vào nhà;",
+        ),
     },
     "wrong_lane@2025-01-01": {
         "offense": Offense.WRONG_LANE,
         "fines": (600000, 800000),
         "supersedes": "wrong_lane@2024-12-01",
-        "amount": ("168/2024/NĐ-CP", SHA_168,
-                   "Điều 7 khoản 3; signed PDF, trang in 17",
-                   "3. Phạt tiền từ 600.000 đồng đến 800.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:"),
-        "conduct": ("168/2024/NĐ-CP", SHA_168,
-                    "Điều 7 khoản 3 điểm d; signed PDF, trang in 18",
-                    "d) Điều khiển xe không đi bên phải theo chiều đi của mình; đi không đúng phần đường, làn đường quy định (làn cùng chiều hoặc làn ngược chiều); điều khiển xe đi qua dải phân cách cố định ở giữa hai phần đường xe chạy;"),
+        "amount": (
+            "168/2024/NĐ-CP",
+            SHA_168,
+            "Điều 7 khoản 3; signed PDF, trang in 17",
+            "3. Phạt tiền từ 600.000 đồng đến 800.000 đồng đối với người điều khiển xe thực hiện một trong các hành vi vi phạm sau đây:",
+        ),
+        "conduct": (
+            "168/2024/NĐ-CP",
+            SHA_168,
+            "Điều 7 khoản 3 điểm d; signed PDF, trang in 18",
+            "d) Điều khiển xe không đi bên phải theo chiều đi của mình; đi không đúng phần đường, làn đường quy định (làn cùng chiều hoặc làn ngược chiều); điều khiển xe đi qua dải phân cách cố định ở giữa hai phần đường xe chạy;",
+        ),
     },
 }
 
@@ -186,7 +224,10 @@ def test_exact_amounts_locators_quotes_and_lineage(version_id):
     assert version.valid_from == date.fromisoformat(version_id.split("@")[1])
     assert version.valid_until > version.valid_from
 
-    for kind, key in ((CitationKind.AMOUNT, "amount"), (CitationKind.CONDUCT, "conduct")):
+    for kind, key in (
+        (CitationKind.AMOUNT, "amount"),
+        (CitationKind.CONDUCT, "conduct"),
+    ):
         citation = _citation(version, kind)
         document_number, sha, locator, quote = spec[key]
         assert citation.document_number == document_number
@@ -334,9 +375,7 @@ def test_wrong_second_supersedes_is_rejected(tmp_path):
 
 def test_id_must_match_offense_and_valid_from(tmp_path):
     def mutate(payload):
-        _version_payload(payload, "red_light@2024-12-01")["id"] = (
-            "red_light@2024-12-02"
-        )
+        _version_payload(payload, "red_light@2024-12-01")["id"] = "red_light@2024-12-02"
 
     with pytest.raises(ValueError, match="id"):
         _load_variant(tmp_path, mutate)
@@ -345,9 +384,7 @@ def test_id_must_match_offense_and_valid_from(tmp_path):
 def test_missing_amount_evidence_is_rejected(tmp_path):
     def mutate(payload):
         version = _version_payload(payload, "red_light@2024-12-01")
-        version["evidence"] = [
-            c for c in version["evidence"] if c["kind"] != "amount"
-        ]
+        version["evidence"] = [c for c in version["evidence"] if c["kind"] != "amount"]
 
     with pytest.raises(ValueError, match="conduct.*amount|amount.*conduct"):
         _load_variant(tmp_path, mutate)
@@ -464,9 +501,7 @@ def test_non_iso_date_strings_are_rejected(tmp_path, value):
 
 def test_valid_until_must_follow_valid_from(tmp_path):
     def mutate(payload):
-        _version_payload(payload, "red_light@2024-12-01")["valid_until"] = (
-            "2024-12-01"
-        )
+        _version_payload(payload, "red_light@2024-12-01")["valid_until"] = "2024-12-01"
 
     with pytest.raises(ValueError, match="valid_until"):
         _load_variant(tmp_path, mutate)
@@ -486,3 +521,21 @@ def test_load_corpus_rejects_non_object_json(tmp_path):
 
     with pytest.raises(ValueError, match="object"):
         load_corpus(path)
+
+
+def test_load_corpus_bytes_parses_and_hashes_same_snapshot(tmp_path):
+    raw = CORPUS_PATH.read_bytes()
+
+    corpus, digest = load_corpus_bytes(raw)
+
+    assert corpus.snapshot_id == "vn-motorcycle-pilot-2024-12-01_2025-01-31-v1"
+    assert digest == hashlib.sha256(raw).hexdigest()
+
+    path = tmp_path / "corpus.json"
+    path.write_bytes(raw)
+    assert load_corpus(path) == corpus
+
+
+def test_load_corpus_bytes_rejects_invalid_utf8():
+    with pytest.raises(ValueError, match="UTF-8 JSON"):
+        load_corpus_bytes(b"\xff")

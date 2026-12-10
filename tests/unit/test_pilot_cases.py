@@ -118,9 +118,7 @@ def test_answered_boundary_cases_equal_literal_expectations(
             assert expected["version_id"] == pinned["version_id"]
             assert expected["fine_min_vnd"] == pinned["fine_min_vnd"]
             assert expected["fine_max_vnd"] == pinned["fine_max_vnd"]
-            assert expected["citations"] == [
-                dict(item) for item in pinned["citations"]
-            ]
+            assert expected["citations"] == [dict(item) for item in pinned["citations"]]
             assert expected["transition_citations"] == [
                 dict(item) for item in TRANSITION_CITATIONS
             ]
@@ -141,13 +139,12 @@ def test_answered_boundary_cases_equal_literal_expectations(
                     "locator": item.locator,
                 }
                 for item in version.evidence
-                if item.kind in {"conduct", "amount"}
             ]
             assert expected["citations"] == corpus_coords
-            assert [item["kind"] for item in expected["citations"]] == [
-                "amount",
-                "conduct",
-            ]
+            expected_kinds = ["amount", "conduct"]
+            if offense == "rider_helmet" and epoch == "pre":
+                expected_kinds.append("transition")
+            assert [item["kind"] for item in expected["citations"]] == expected_kinds
 
 
 def test_transition_and_outer_window_dates(cases: list[dict]) -> None:
@@ -225,6 +222,7 @@ def test_builder_does_not_import_or_call_engine() -> None:
     assert "legal_scraper.pilot.answer_pilot" not in imported
     assert "answer_pilot" not in BUILDER_PATH.read_text(encoding="utf-8")
 
+
 def test_out_of_window_dates_have_no_answer_or_sources(cases: list[dict]) -> None:
     by_id = _by_id(cases)
     for offense in OFFENSE_ORDER:
@@ -235,9 +233,7 @@ def test_out_of_window_dates_have_no_answer_or_sources(cases: list[dict]) -> Non
 
         for case in (below, above):
             assert case["request"]["offense"] == offense
-            assert all(
-                value is True for value in case["request"]["profile"].values()
-            )
+            assert all(value is True for value in case["request"]["profile"].values())
             assert case["expected"] == {
                 "status": "insufficient_evidence",
                 "reason": "out_of_window",
