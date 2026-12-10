@@ -35,7 +35,11 @@ PROFILE_FIELDS = {
 
 
 def _rows() -> list[dict]:
-    return [json.loads(line) for line in HOLDOUT.read_text(encoding="utf-8").splitlines() if line]
+    return [
+        json.loads(line)
+        for line in HOLDOUT.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
 
 
 def _citation_refs(citations) -> list[dict]:
@@ -58,7 +62,9 @@ def _assert_answered_expectation(expected: dict, version, corpus) -> None:
         version.fine_max_vnd,
     )
     assert expected["citations"] == _citation_refs(version.evidence)
-    assert expected["transition_citations"] == _citation_refs(corpus.transition_evidence)
+    assert expected["transition_citations"] == _citation_refs(
+        corpus.transition_evidence
+    )
     assert expected["eligible_version_ids"] == [version.id]
 
 
@@ -144,7 +150,10 @@ def test_near_misses_and_coverage_cases_never_return_fines_or_citations():
         assert expected["citations"] == []
         assert expected["transition_citations"] == []
         assert expected["eligible_version_ids"] == []
-        assert not (row["stratum"] == "coverage_or_fact" and "expected_after_continuation" in row)
+        assert not (
+            row["stratum"] == "coverage_or_fact"
+            and "expected_after_continuation" in row
+        )
 
 
 def test_near_miss_profiles_cover_all_explicit_out_of_scope_fact_shapes():
@@ -163,7 +172,9 @@ def test_near_miss_profiles_cover_all_explicit_out_of_scope_fact_shapes():
 
 
 def test_coverage_cases_pin_boundaries_missing_fields_and_unknown_offense():
-    coverage = {row["id"]: row for row in _rows() if row["stratum"] == "coverage_or_fact"}
+    coverage = {
+        row["id"]: row for row in _rows() if row["stratum"] == "coverage_or_fact"
+    }
     assert set(coverage) == {
         "coverage-below-window",
         "coverage-above-window",
