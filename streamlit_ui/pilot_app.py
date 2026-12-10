@@ -1,0 +1,329 @@
+"""Standalone Streamlit UI for the reviewed LegalQA pilot.
+
+The UI talks only to the pilot API. It never imports the legacy app, stores
+case details outside ``st.session_state``, or treats a model suggestion as a
+confirmed offense.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date
+from typing import Any
+from urllib.parse import urlsplit
+
+import requests
+import streamlit as st
+
+
+API_BASE = os.getenv("PILOT_API_BASE", "http://127.0.0.1:8001").rstrip("/")
+INFO_TIMEOUT_SECONDS = 5
+ANSWER_TIMEOUT_SECONDS = 30
+
+OFFENSE_OPTIONS: dict[str, str | None] = {
+    "Chưa xác nhận": None,
+    "Vượt đèn tín hiệu": "red_light",
+    "Người lái không đội mũ bảo hiểm": "rider_helmet",
+    "Đi sai làn/phần đường": "wrong_lane",
+}
+OFFENSE_LABELS = {
+    "red_light": "Vượt đèn tín hiệu",
+    "rider_helmet": "Người lái không đội mũ bảo hiểm",
+    "wrong_lane": "Đi sai làn/phần đường",
+}
+
+PROFILE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("adult_driver", "Người điều khiển xe đã đủ tuổi thành niên chưa?"),
+    (
+        "ordinary_motorcycle",
+        "Phương tiện có phải xe mô tô, xe gắn máy thông thường không?",
+    ),
+    (
+        "public_road_vn",
+        "Hành vi có xảy ra trên đường công cộng ở Việt Nam, "
+        "không phải đường nội bộ hoặc khu vực hạn chế không?",
+    ),
+    ("completed", "Hành vi vi phạm đã xảy ra và kết thúc chưa?"),
+    ("no_collision", "Vụ việc có không xảy ra tai nạn hoặc va chạm không?"),
+    ("one_offense", "Vụ việc có chỉ liên quan đến một hành vi vi phạm không?"),
+    (
+        "no_special_instructions",
+        "Vụ việc có không có hướng dẫn hoặc tình tiết đặc biệt nào khác không?",
+    ),
+    (
+        "ordinary_conduct",
+        "Hành vi có đúng trường hợp thông thường đã nêu không: vượt đèn đỏ "
+        "là đi thẳng qua khi không có giấy phép riêng; không đội mũ là "
+        "chính người lái không đội mũ bảo hiểm của mình; đi sai làn là đi "
+        "sai làn cùng chiều trên phần đường xe chạy, không phải đi trên hè "
+        "phố, đi vào làn ngược chiều hoặc đi qua dải phân cách cố định? "
+        "Nếu chưa chắc chắn, hãy hỏi thay vì suy đoán.",
+    ),
+)
+TRISTATE_OPTIONS = ("Chưa xác nhận", "Có", "Không")
+TRISTATE_VALUES = {"Chưa xác nhận": None, "Có": True, "Không": False}
+
+MISSING_FIELD_LABELS = {
+    "incident_date": "ngày xảy ra hành vi",
+    "offense": "xác nhận hành vi",
+    **{field: label for field, label in PROFILE_FIELDS},
+}
+
+
+def api_url(path: str) -> str:
+    return f"{API_BASE}{path}"
+
+
+def build_payload(
+    *,
+    query: str,
+    date_known: bool,
+    incident_date: date | None,
+    offense_label: str,
+    profile_labels: dict[str, str],
+    agent_mode: bool,
+) -> dict[str, Any]:
+    """Translate the nullable controls into the exact pilot request contract."""
+    return {
+        "query": query,
+        "incident_date": incident_date.isoformat()
+        if date_known and incident_date
+        else None,
+        "offense": OFFENSE_OPTIONS[offense_label],
+        "profile": {
+            field: TRISTATE_VALUES[profile_labels[field]]
+            for field, _label in PROFILE_FIELDS
+        },
+        "mode": "agent" if agent_mode else "fixed",
+    }
+
+
+def group_sources(sources: list[dict[str, Any]]) -> tuple[list[dict], list[dict]]:
+    """Keep transitional evidence separate from conduct/amount evidence."""
+    evidence = [source for source in sources if source.get("kind") != "transition"]
+    transition = [source for source in sources if source.get("kind") == "transition"]
+    return evidence, transition
+
+
+def missing_field_label(field: str | None) -> str:
+    return MISSING_FIELD_LABELS.get(field or "", field or "")
+
+
+def _set_fixed_mode() -> None:
+    st.session_state["agent_mode"] = False
+    st.session_state["agent_unavailable"] = False
+    st.rerun()
+
+
+def _render_source(source: dict[str, Any]) -> None:
+    st.write(source["quote"])
+    st.caption(f"{source['document_number']} · {source['locator']}")
+    source_url = source["source_url"]
+    parsed = urlsplit(source_url)
+    if parsed.scheme == "https":
+        st.link_button("Mở nguồn chính thức", source_url)
+
+
+def _render_result(result: dict[str, Any]) -> None:
+    st.write(result["answer"])
+    st.caption(f"Trạng thái: {result['status']} · Lý do: {result['reason']}")
+
+    missing_field = result.get("missing_field")
+    if result["status"] == "needs_clarification" and missing_field:
+        st.warning(f"Vui lòng bổ sung: {missing_field_label(missing_field)}")
+
+    suggested = result.get("suggested_offense")
+    if suggested:
+        st.info(
+            "Gợi ý hành vi: "
+            f"{OFFENSE_LABELS.get(suggested, suggested)}. "
+            "Bạn cần tự chọn hành vi này ở ô bên trên rồi gửi lại; "
+            "gợi ý chưa phải là xác nhận."
+        )
+
+    if result["status"] == "answered":
+        evidence, transition = group_sources(result.get("sources", []))
+        st.subheader("Căn cứ hành vi và mức phạt")
+        for source in evidence:
+            _render_source(source)
+        if transition:
+            st.subheader("Căn cứ chuyển tiếp")
+            for source in transition:
+                _render_source(source)
+
+    tool_calls = result.get("tool_calls", [])
+    observed = result.get("observed_version_ids", [])
+    if tool_calls or observed:
+        with st.expander("Dấu vết thao tác"):
+            if observed:
+                st.write("Phiên bản đã quan sát:", ", ".join(observed))
+            for call in tool_calls:
+                st.write(f"{call['action']}: {call['outcome']}")
+
+
+def _load_info() -> dict[str, Any] | None:
+    try:
+        response = requests.get(api_url("/pilot/info"), timeout=INFO_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _submit(payload: dict[str, Any]) -> None:
+    st.session_state["agent_unavailable"] = False
+    try:
+        response = requests.post(
+            api_url("/pilot/answers"),
+            json=payload,
+            timeout=ANSWER_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException:
+        st.session_state["result"] = None
+        st.session_state["request_error"] = True
+        return
+
+    if response.status_code == 503:
+        st.session_state["result"] = None
+        st.session_state["agent_unavailable"] = True
+        return
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if response.status_code != 200 or not isinstance(body, dict):
+        st.session_state["result"] = None
+        st.session_state["request_error"] = True
+        return
+
+    st.session_state["request_error"] = False
+    st.session_state["result"] = body
+
+
+st.set_page_config(page_title="LegalQA Pilot", page_icon="⚖️")
+st.title("LegalQA Pilot")
+st.warning("Bản thử nghiệm, không tư vấn pháp lý")
+st.caption(
+    "Chỉ nhập tình huống giả định, không nhập thông tin cá nhân hoặc vụ việc thật."
+)
+
+if "result" not in st.session_state:
+    st.session_state["result"] = None
+if "agent_mode" not in st.session_state:
+    st.session_state["agent_mode"] = False
+if "agent_unavailable" not in st.session_state:
+    st.session_state["agent_unavailable"] = False
+if "request_error" not in st.session_state:
+    st.session_state["request_error"] = False
+if "submitted_payload" not in st.session_state:
+    st.session_state["submitted_payload"] = None
+if "stale_result" not in st.session_state:
+    st.session_state["stale_result"] = False
+
+info = _load_info()
+if info is None:
+    st.error("Không thể kết nối LegalQA Pilot API. Vui lòng kiểm tra dịch vụ cục bộ.")
+    st.stop()
+
+coverage_from = date.fromisoformat(info["coverage_from"])
+coverage_through = date.fromisoformat(info["coverage_through"])
+st.info(
+    "Phạm vi ngày xảy ra hành vi: "
+    f"{coverage_from:%d/%m/%Y} đến {coverage_through:%d/%m/%Y} "
+    f"(snapshot {info['snapshot_id']}, rà soát {info['reviewed_on']})."
+)
+
+query = st.text_area(
+    "Mô tả ngắn hành vi giả định",
+    max_chars=500,
+    placeholder="Ví dụ: Một người lái xe máy đi thẳng qua khi đèn đỏ.",
+)
+
+date_known = st.checkbox("Đã biết ngày xảy ra", value=False)
+incident_date = (
+    st.date_input(
+        "Ngày xảy ra hành vi",
+        value=None,
+        min_value=date(2020, 1, 1),
+        max_value=date(2030, 12, 31),
+        format="YYYY-MM-DD",
+    )
+    if date_known
+    else None
+)
+
+profile_labels: dict[str, str] = {}
+for field, label in PROFILE_FIELDS:
+    profile_labels[field] = st.selectbox(
+        label,
+        TRISTATE_OPTIONS,
+        index=0,
+        key=f"profile_{field}",
+    )
+    if (
+        st.session_state.get("result")
+        and st.session_state["result"].get("missing_field") == field
+    ):
+        st.caption("← Vui lòng xác nhận nội dung này.")
+
+offense_label = st.selectbox(
+    "Xác nhận hành vi",
+    tuple(OFFENSE_OPTIONS),
+    index=0,
+    key="offense_confirmation",
+)
+if (
+    st.session_state.get("result")
+    and st.session_state["result"].get("missing_field") == "offense"
+):
+    st.caption("← Vui lòng tự chọn một hành vi nếu bạn xác nhận.")
+
+agent_mode = st.checkbox(
+    "Thử nghiệm tác tử đọc bằng chứng",
+    key="agent_mode",
+    help="Tác tử chỉ hỗ trợ gợi ý hành vi; câu trả lời vẫn qua cổng bằng chứng cố định.",
+)
+
+current_payload = build_payload(
+    query=query,
+    date_known=date_known,
+    incident_date=incident_date,
+    offense_label=offense_label,
+    profile_labels=profile_labels,
+    agent_mode=agent_mode,
+)
+if st.session_state["submitted_payload"] is not None:
+    if current_payload != st.session_state["submitted_payload"]:
+        st.session_state["result"] = None
+        st.session_state["agent_unavailable"] = False
+        st.session_state["request_error"] = False
+        st.session_state["stale_result"] = True
+
+if st.button("Kiểm tra mức phạt", type="primary"):
+    st.session_state["submitted_payload"] = current_payload
+    st.session_state["stale_result"] = False
+    _submit(current_payload)
+
+if st.session_state["stale_result"]:
+    st.info("Thông tin đã thay đổi. Vui lòng gửi lại để xem kết quả mới.")
+
+if st.session_state["agent_unavailable"]:
+    st.error(
+        "Tác tử không khả dụng (HTTP 503). Không có câu trả lời nào được thay thế ngầm."
+    )
+    st.button(
+        "Chuyển sang chế độ cố định",
+        on_click=_set_fixed_mode,
+        key="switch_fixed",
+    )
+
+if st.session_state["request_error"]:
+    st.error(
+        "Yêu cầu không hợp lệ hoặc không thể gửi đến LegalQA Pilot API. "
+        "Vui lòng kiểm tra mô tả và các trường bắt buộc."
+    )
+
+if st.session_state["result"] is not None:
+    _render_result(st.session_state["result"])
