@@ -329,6 +329,9 @@ def test_late_update_on_old_document_is_detected_and_unchanged_passage_keeps_vec
     assert second.revision_id != first.revision_id
     assert store.get_legal_revision(first.revision_id) is not None
     assert store.get_legal_revision(second.revision_id) is not None
+    assert store.corpus_coverage_counts()["total_spans"] == len(
+        store.list_spans(second.revision_id)
+    )
 
     repeat_batch = sync_documents(store, [corrected], now=now + timedelta(hours=2))
     assert repeat_batch.changed == 0

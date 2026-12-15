@@ -4106,6 +4106,7 @@ class NationalStore:
                         JOIN spans s ON s.revision_id = pr.revision_id
                         WHERE pr.document_id = d.document_id
                           AND pr.is_current = 1
+                          AND COALESCE(pr.legal_revision_id, pr.revision_id) = d.current_revision_id
                     )
                     """
                 ).fetchone()["total"]
@@ -4116,8 +4117,10 @@ class NationalStore:
                     SELECT COUNT(DISTINCT pr.document_id) AS total
                     FROM parsed_revisions pr
                     JOIN spans s ON s.revision_id = pr.revision_id
+                    JOIN documents d ON d.document_id = pr.document_id
                     WHERE pr.document_id IS NOT NULL
                       AND pr.is_current = 1
+                      AND COALESCE(pr.legal_revision_id, pr.revision_id) = d.current_revision_id
                       AND COALESCE(s.review_required, 0) = 0
                     """
                 ).fetchone()["total"]
@@ -4175,7 +4178,9 @@ class NationalStore:
                     SELECT COUNT(*) AS total
                     FROM spans s
                     JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
+                    JOIN documents d ON d.document_id = pr.document_id
                     WHERE pr.is_current = 1
+                      AND COALESCE(pr.legal_revision_id, pr.revision_id) = d.current_revision_id
                       AND COALESCE(s.review_required, 0) = 0
                     """
                 ).fetchone()["total"]
@@ -4186,7 +4191,9 @@ class NationalStore:
                     SELECT COUNT(*) AS total
                     FROM spans s
                     JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
+                    JOIN documents d ON d.document_id = pr.document_id
                     WHERE pr.is_current = 1
+                      AND COALESCE(pr.legal_revision_id, pr.revision_id) = d.current_revision_id
                     """
                 ).fetchone()["total"]
             )
@@ -4206,8 +4213,10 @@ class NationalStore:
                     SELECT COUNT(DISTINCT vc.document_id) AS total
                     FROM vector_chunks vc
                     JOIN parsed_revisions pr ON pr.revision_id = vc.revision_id
+                    JOIN documents d ON d.document_id = vc.document_id
                     WHERE vc.document_id IS NOT NULL
                       AND pr.is_current = 1
+                      AND COALESCE(pr.legal_revision_id, pr.revision_id) = d.current_revision_id
                     """
                 ).fetchone()["total"]
             )
@@ -4258,7 +4267,10 @@ class NationalStore:
                     SELECT s.kind, COUNT(*) AS total
                     FROM spans s
                     JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
-                    WHERE pr.is_current = 1 AND COALESCE(s.review_required, 0) = 1
+                    JOIN documents d ON d.document_id = pr.document_id
+                    WHERE pr.is_current = 1
+                      AND COALESCE(pr.legal_revision_id, pr.revision_id) = d.current_revision_id
+                      AND COALESCE(s.review_required, 0) = 1
                     GROUP BY s.kind
                     """
                 ).fetchall()
@@ -4270,7 +4282,9 @@ class NationalStore:
                     SELECT s.kind, COUNT(*) AS total
                     FROM spans s
                     JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
+                    JOIN documents d ON d.document_id = pr.document_id
                     WHERE pr.is_current = 1
+                      AND COALESCE(pr.legal_revision_id, pr.revision_id) = d.current_revision_id
                     GROUP BY s.kind
                     """
                 ).fetchall()
