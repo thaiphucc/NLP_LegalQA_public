@@ -428,7 +428,7 @@ def render_agent_message(message: dict) -> None:
                 render_source_card(source)
 
     missing = message.get("missing") or []
-    content_folded = " ".join(str(content).casefold().split())
+    content_folded = " ".join(str(message["content"]).casefold().split())
     undisclosed_missing = [
         str(item)
         for item in missing
