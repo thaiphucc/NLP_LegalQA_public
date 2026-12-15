@@ -2386,6 +2386,28 @@ def test_question_context_keeps_dated_original_across_multiple_clarifications() 
     assert len(question_context) <= 4000
 
 
+def test_question_context_preserves_temporal_fact_at_end_of_current_question() -> None:
+    from legal_scraper.research_agent.loop import _build_question_context
+
+    temporal_fact = (
+        "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "
+        "thì xử lý thế nào?"
+    )
+    current_question = ("a" * (4000 - len(temporal_fact))) + temporal_fact
+    assert len(current_question) == 4000
+    history = [
+        {"role": "user", "content": "Xe mô tô"},
+        {"role": "assistant", "content": "Bạn mô tả hành vi?"},
+    ]
+
+    context = _build_question_context(history, current_question)
+
+    assert len(context) <= 4000
+    assert temporal_fact in context
+    assert current_question[:50] in context
+    assert "Bạn mô tả hành vi?" not in context
+
+
 def test_agent_result_missing_field_is_optional_stripped_and_nonblank() -> None:
     base = {
         "status": "abstained",

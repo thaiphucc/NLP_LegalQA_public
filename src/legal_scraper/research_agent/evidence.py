@@ -152,6 +152,7 @@ _CONTEXT_SNIPPET_RE = re.compile(
 )
 _NEGATED_AMENDMENT_PREFIX_RE = re.compile(
     r"(?:^|[\s,;:])(?:không\s+phải|không|chưa|chẳng)\s+"
+    r"(?:\w+\s+){0,3}"
     r"(?:(?:bị|được)\s+)?$",
     re.IGNORECASE | re.UNICODE,
 )

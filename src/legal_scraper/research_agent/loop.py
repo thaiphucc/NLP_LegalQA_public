@@ -379,7 +379,10 @@ def _build_question_context(history: list[dict[str, str]], question: str) -> str
     prefix = first[:earliest_cap]
     snippets = [
         snippet
-        for snippet in _prior_temporal_snippets(prior_messages)
+        for snippet in [
+            *temporal_snippets(current),
+            *_prior_temporal_snippets(prior_messages),
+        ]
         if snippet not in prefix
     ]
     snippets_text = "\n".join(dict.fromkeys(snippets))
