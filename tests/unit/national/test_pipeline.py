@@ -23,9 +23,11 @@ from legal_scraper.national.sync import (
     SyncPlan,
     SyncTask,
     fetch_documents,
+    parse_pending_documents,
     run_sync_daemon,
     run_sync_pipeline,
     scan_sitemap_supplements,
+    sync_documents,
 )
 
 
@@ -257,7 +259,10 @@ def test_end_to_end_pipeline_fetches_publishes_and_skips_unchanged_republish(
     assert published == [report.snapshot_id]
     assert len(store.run_source_ids(report.tasks[0]["run_id"])) == 2
     assert store.get_source_record("phapluat.gov.vn", "doc-1")["publish_status"] == "published"
-    assert store.get_snapshot(report.snapshot_id)["status"] == "ready"
+    snapshot_row = store.get_snapshot(report.snapshot_id)
+    assert snapshot_row["status"] == "ready"
+    assert snapshot_row["coverage_path"]
+    assert (store.data_dir / snapshot_row["coverage_path"]).is_file()
     assert store.get_sync_state("pending_fetch") == []
 
     second = run_sync_pipeline(
@@ -333,6 +338,7 @@ def test_publish_failure_leaves_snapshot_pending_and_next_round_retries(
     assert retried.status == "completed"
     assert retried.publish is not None and retried.publish["status"] == "ready"
     assert len(calls) == 2
+    assert calls[0] == calls[1]
     assert store.get_snapshot(retried.snapshot_id)["status"] == "ready"
 
 
@@ -454,6 +460,7 @@ def test_max_fetch_prioritizes_recent_document_over_queued_history_backlog(
         now=now,
     )
     assert report.status == "completed"
+    assert report.tasks[0]["kind"] == "recent"
     recent_record = store.get_source_record("phapluat.gov.vn", "recent-1")
     old_record = store.get_source_record("phapluat.gov.vn", "old-1")
     assert recent_record is not None and recent_record["parse_status"] == "parsed"
@@ -497,3 +504,94 @@ def test_run_sync_daemon_executes_bounded_rounds_and_stops_when_blocked(
     )
     assert len(reports) == 2
     assert all(report.status == "completed" for report in reports)
+
+
+def test_run_sync_daemon_with_publish_enabled_publishes_ready_snapshot(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    portal = DetailPortal({"doc-1": _source_document("doc-1")})
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    ingest_supplemental_ids(
+        store,
+        source="phapluat.gov.vn",
+        ids=["doc-1"],
+        discovery_kind="search",
+        now=now,
+    )
+    fetch_documents(store, portal, ["doc-1"], now=now)
+    published: list[str] = []
+
+    def fake_inventory(start, end, *, resume, portal, store, now=None):
+        run_id = store.create_run(
+            portal.config.name,
+            start,
+            end,
+            {},
+            now=now,
+        )
+        return {
+            "status": "completed",
+            "run_id": run_id,
+            "inventory": {"unique_source_ids": 0},
+        }
+
+    def fake_publish(snapshot_id: str, *, store, profile, now=None):
+        published.append(snapshot_id)
+        return {"snapshot_id": snapshot_id, "status": "ready", "profile": profile}
+
+    reports = run_sync_daemon(
+        store,
+        portal=portal,
+        interval_seconds=0,
+        history_start=date(2024, 6, 27),
+        history_end=date(2024, 6, 27),
+        recent_days=1,
+        overlap_days=0,
+        max_runs=1,
+        inventory_runner=fake_inventory,
+        publish_runner=fake_publish,
+        publish_enabled=True,
+        now_fn=lambda: now,
+    )
+    assert len(reports) == 1
+    assert reports[0].status == "completed"
+    assert reports[0].publish is not None
+    assert reports[0].publish["status"] == "ready"
+    assert published == [reports[0].snapshot_id]
+
+
+def test_empty_document_parse_status_stays_empty_on_retry(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    document = SourceDocument(
+        source="phapluat.gov.vn",
+        source_id="metadata-only-1",
+        document_number="285/2024/NQ-HĐND",
+        title="Nghị quyết chỉ metadata",
+        issue_date=date(2024, 6, 27),
+        doc_type="Nghị quyết",
+        doc_group="Văn bản pháp quy",
+        organs=("Hội đồng nhân dân",),
+        fields=("Giao thông",),
+        content_html=None,
+        content_text=None,
+        source_url="https://phapluat.gov.vn/api/legal-documents/detail?docGUId=metadata-only-1&tabName=noidung",
+        readable_url="https://phapluat.gov.vn/legal-documents/metadata-only-1",
+        fetched_at=now,
+    )
+    first = sync_documents(store, [document], now=now)
+    assert first.errors == ()
+    record = store.get_source_record("phapluat.gov.vn", "metadata-only-1")
+    assert record is not None and record["parse_status"] == "empty"
+    store.update_stage_status(
+        "phapluat.gov.vn",
+        "metadata-only-1",
+        stage="parse",
+        status="failed",
+        now=now,
+    )
+    retry = parse_pending_documents(store, source="phapluat.gov.vn", now=now)
+    assert retry["errors"] == []
+    record = store.get_source_record("phapluat.gov.vn", "metadata-only-1")
+    assert record is not None and record["parse_status"] == "empty"

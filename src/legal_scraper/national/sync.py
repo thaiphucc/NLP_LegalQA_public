@@ -762,7 +762,12 @@ def parse_pending_documents(
         source_id = str(record["source_id"])
         if allowed_ids is not None and source_id not in allowed_ids:
             continue
-        if str(record.get("fetch_status") or "") != "fetched":
+        if str(record.get("fetch_status") or "") not in {
+            "fetched",
+            "metadata_only",
+            "ocr_review",
+            "no_content",
+        }:
             skipped += 1
             continue
         if str(record.get("parse_status") or "") in {"parsed", "empty"}:
@@ -1003,7 +1008,11 @@ def run_sync_plan(
         )
         heartbeat_thread.start()
     try:
-        for task in plan.tasks:
+        ordered_tasks = sorted(
+            enumerate(plan.tasks),
+            key=lambda pair: (0 if pair[1].kind == "recent" else 1, pair[0]),
+        )
+        for _, task in ordered_tasks:
             if lease_errors:
                 raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
             store.renew_sync_writer(
@@ -1245,11 +1254,31 @@ def run_sync_plan(
                             "profile": profile,
                         }
                     else:
-                        resolved_snapshot_id, _ = create_snapshot_from_store(
-                            store,
-                            coverage_path=latest_coverage_path,
-                            now=now,
-                        )
+                        reusable: list[dict[str, Any]] = []
+                        for candidate in store.list_snapshots():
+                            if candidate.get("status") not in {"pending", "publishing"}:
+                                continue
+                            candidate_id = str(candidate["snapshot_id"])
+                            if (
+                                set(store.list_snapshot_revisions(candidate_id))
+                                == set(current_ids)
+                            ):
+                                reusable.append(candidate)
+                        if reusable:
+                            resolved_snapshot_id = str(reusable[-1]["snapshot_id"])
+                            if latest_coverage_path:
+                                store.update_snapshot_status(
+                                    resolved_snapshot_id,
+                                    "pending",
+                                    coverage_path=latest_coverage_path,
+                                    now=now,
+                                )
+                        else:
+                            resolved_snapshot_id, _ = create_snapshot_from_store(
+                                store,
+                                coverage_path=latest_coverage_path,
+                                now=now,
+                            )
                         vector_summary: dict[str, Any] | None = None
                         if profile == "hybrid":
                             if index_runner is None:
