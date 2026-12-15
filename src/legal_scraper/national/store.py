@@ -1886,7 +1886,7 @@ class NationalStore:
             connection.execute(
                 """
                 UPDATE documents
-                SET jurisdiction = COALESCE(?, jurisdiction),
+                SET jurisdiction = ?,
                     level = COALESCE(?, level),
                     updated_at = ?
                 WHERE document_id = ?
@@ -1896,7 +1896,7 @@ class NationalStore:
             connection.execute(
                 """
                 UPDATE legal_revisions
-                SET jurisdiction = COALESCE(?, jurisdiction),
+                SET jurisdiction = ?,
                     level = COALESCE(?, level),
                     regions_json = ?
                 WHERE document_id = ?

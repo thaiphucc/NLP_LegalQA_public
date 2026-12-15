@@ -221,6 +221,8 @@ def test_update_scope_local_to_central_clears_regions_and_manifest(tmp_path: Pat
         now=now,
     )
     assert store.get_document(stored.document_id)["level"] == "central"
+    assert store.get_document(stored.document_id)["jurisdiction"] is None
+    assert store.get_legal_revision(stored.revision_id)["jurisdiction"] is None
     assert store.get_document_regions(stored.document_id) == []
     assert store.get_legal_revision(stored.revision_id)["regions_json"] == "[]"
     after = build_manifest(store, "scope-snap")
