@@ -564,6 +564,7 @@ def test_complete_sends_auto_tool_choice_and_returns_usage() -> None:
     assert request["json"]["model"] == TEST_MODEL
     assert request["json"]["tool_choice"] == "auto"
     assert request["json"]["tool_choice"] != "required"
+    assert request["json"]["parallel_tool_calls"] is False
     assert request["json"]["tools"] == function_tools()
     assert request["json"]["max_tokens"] == 256
     assert request["json"]["temperature"] == 0
@@ -781,6 +782,7 @@ def test_semantic_completion_returns_content_without_executing_tools() -> None:
     assert turn.arguments is None
     assert "tools" not in session.calls[0]["json"]
     assert "tool_choice" not in session.calls[0]["json"]
+    assert "parallel_tool_calls" not in session.calls[0]["json"]
 
 
 def test_truncated_completion_has_typed_error() -> None:

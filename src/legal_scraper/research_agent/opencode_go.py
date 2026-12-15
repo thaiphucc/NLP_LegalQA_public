@@ -396,6 +396,7 @@ class OpenCodeGoProvider:
         if tools is not None:
             body["tools"] = tools
             body["tool_choice"] = "auto"
+            body["parallel_tool_calls"] = False
         headers = self._auth_headers()
         headers["x-opencode-session"] = session_id.strip()
         try:
