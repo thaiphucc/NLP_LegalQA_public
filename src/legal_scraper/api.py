@@ -12,7 +12,7 @@ import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from legal_scraper.config import ConfigurationError, RuntimeConfig
 from legal_scraper.research_agent.contracts import Claim, TraceEvent
@@ -29,16 +29,23 @@ except ModuleNotFoundError:  # pragma: no cover
 load_dotenv()
 
 
+_MAX_CHAT_MESSAGE_CHARS = 20000
+_MAX_CHAT_HISTORY_MESSAGES = 100
+_MAX_CHAT_HISTORY_TOTAL_CHARS = 40000
+
+
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     role: str = Field(..., pattern="^(user|assistant)$")
-    content: str
+    content: str = Field(..., max_length=_MAX_CHAT_MESSAGE_CHARS)
 
 
 class ChatRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
-    chat_history: list[ChatMessage] = Field(default_factory=list)
+    chat_history: list[ChatMessage] = Field(
+        default_factory=list, max_length=_MAX_CHAT_HISTORY_MESSAGES
+    )
     conversation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,128}$")
 
     @field_validator("query")
@@ -47,6 +54,13 @@ class ChatRequest(BaseModel):
         if not value.strip():
             raise ValueError("query must not be blank")
         return value
+    @model_validator(mode="after")
+    def _bounded_history_total(self) -> "ChatRequest":
+        total = sum(len(message.content) for message in self.chat_history)
+        if total > _MAX_CHAT_HISTORY_TOTAL_CHARS:
+            raise ValueError("chat_history total content is too long")
+        return self
+
     decompose: bool = True
     hybrid: bool = True
     aggregate: str = Field(default="rrf", pattern="^(rrf|mean_score|max)$")
@@ -733,9 +747,10 @@ def chat(req: ChatRequest):
 def main():
     import uvicorn
 
+    host = os.getenv("LEGALQA_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
     uvicorn.run(
         "legal_scraper.api:app",
-        host="0.0.0.0",
+        host=host,
         port=int(os.getenv("PORT", "8000")),
         reload=False,
     )

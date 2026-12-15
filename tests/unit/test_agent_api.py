@@ -709,6 +709,66 @@ def test_agent_chat_missing_model_component_returns_503_without_pipeline_fallbac
     assert called == []
 
 
+def test_agent_chat_rejects_oversized_history_bounds(monkeypatch, agent_components):
+    set_agent_env(monkeypatch)
+    api = agent_components
+    calls = patch_agent_run(monkeypatch, make_result())
+    oversized_message = {
+        "query": "Câu hỏi",
+        "chat_history": [{"role": "user", "content": "x" * 20001}],
+    }
+    oversized_list = {
+        "query": "Câu hỏi",
+        "chat_history": [{"role": "user", "content": "x"} for _ in range(101)],
+    }
+    oversized_total = {
+        "query": "Câu hỏi",
+        "chat_history": [{"role": "user", "content": "x" * 15000} for _ in range(3)],
+    }
+
+    with TestClient(api.app) as client:
+        responses = [
+            client.post("/chat", json=payload)
+            for payload in (oversized_message, oversized_list, oversized_total)
+        ]
+
+    assert [response.status_code for response in responses] == [422, 422, 422]
+    assert calls == []
+    assert FakeToolbox.instances == []
+
+
+def test_api_main_defaults_to_loopback_and_honors_host_override(monkeypatch):
+    import uvicorn
+
+    from legal_scraper import api
+
+    calls = []
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    monkeypatch.delenv("LEGALQA_API_HOST", raising=False)
+    monkeypatch.setenv("PORT", "8123")
+
+    api.main()
+
+    assert calls[-1][0] == ("legal_scraper.api:app",)
+    assert calls[-1][1] == {
+        "host": "127.0.0.1",
+        "port": 8123,
+        "reload": False,
+    }
+
+    monkeypatch.setenv("LEGALQA_API_HOST", "0.0.0.0")
+    api.main()
+    assert calls[-1][1]["host"] == "0.0.0.0"
+
+    monkeypatch.setenv("LEGALQA_API_HOST", "  ")
+    api.main()
+    assert calls[-1][1]["host"] == "127.0.0.1"
+
+
 def test_agent_chat_rejects_extra_history_metadata_before_run(
     monkeypatch, agent_components
 ):
