@@ -104,18 +104,9 @@ def _load_cases(path: Path) -> tuple[list[_Case], str]:
     return cases, digest
 
 
-def _uid_related(observed: str, required: str) -> bool:
-    """Compare ``::``-separated locator segments, never raw substrings."""
-    observed_parts = observed.split("::")
-    required_parts = required.split("::")
-    shared = min(len(observed_parts), len(required_parts))
-    return shared > 0 and observed_parts[:shared] == required_parts[:shared]
-
-
 def _coverage(required: tuple[str, ...], observed: list[str]) -> tuple[int, int]:
-    covered = sum(
-        1 for uid in required if any(_uid_related(item, uid) for item in observed)
-    )
+    observed_set = {item.strip() for item in observed}
+    covered = sum(1 for uid in required if uid.strip() in observed_set)
     return covered, len(required)
 
 
@@ -472,6 +463,12 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated arm names",
     )
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument(
+        "--case-id",
+        action="append",
+        default=[],
+        help="Run only the named case id (repeatable)",
+    )
     return parser.parse_args()
 
 
@@ -481,6 +478,11 @@ def main() -> None:
     cases, dataset_sha = _load_cases(args.dataset)
     if args.limit > 0:
         cases = cases[: args.limit]
+    if args.case_id:
+        selected_ids = set(args.case_id)
+        cases = [case for case in cases if case.case_id in selected_ids]
+        if not cases:
+            raise SystemExit("No matching --case-id")
     arms = [item.strip() for item in args.arms.split(",") if item.strip()]
     allowed_arms = {
         "legacy_pipeline",
@@ -537,9 +539,7 @@ def main() -> None:
                         session_id=session_id,
                     )
                 records.append(record)
-                observed = record.pop("_observed_evidence", None)
-                if observed is None and record["status"] == "answered":
-                    record["_observed_evidence"] = []
+                record.pop("_observed_evidence", None)
                 print(
                     f"[eval] {case.case_id:24} {arm:19} "
                     f"status={record['status']:13} "
