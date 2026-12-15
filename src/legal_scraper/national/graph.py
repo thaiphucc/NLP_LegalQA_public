@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -16,13 +17,15 @@ from urllib.parse import urlsplit
 from neo4j import GraphDatabase
 
 from legal_scraper.national.source import NationalError
+from legal_scraper.national.vectors import VECTOR_INDEX_NAME as HYBRID_VECTOR_INDEX_NAME
 
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
-ALLOWED_PROFILES = ("fulltext",)
+ALLOWED_PROFILES = ("fulltext", "hybrid")
 FULLTEXT_INDEX_NAME = "national_passage_fulltext"
+VECTOR_INDEX_NAME = HYBRID_VECTOR_INDEX_NAME
 
 
 class GraphConfigError(NationalError):
@@ -303,6 +306,16 @@ class GraphPublisher:
         session.execute_write(
             lambda tx: tx.run(
                 """
+                MATCH (r:Revision {revision_id: $revision_id})-[:HAS_PROVISION]->(:Provision)
+                      -[:HAS_PASSAGE]->(:Passage)-[:HAS_CHUNK]->(c:PassageChunk)
+                DETACH DELETE c
+                """,
+                revision_id=revision_id,
+            ).consume()
+        )
+        session.execute_write(
+            lambda tx: tx.run(
+                """
                 MATCH (r:Revision {revision_id: $revision_id})-[:HAS_PROVISION]->(p:Provision)
                 MATCH (p)-[:HAS_PASSAGE]->(pa:Passage)
                 DETACH DELETE pa
@@ -320,29 +333,88 @@ class GraphPublisher:
             ).consume()
         )
 
-    def _ensure_and_verify_indexes(self, session: Any, profile: str) -> dict[str, str]:
+    def _ensure_and_verify_indexes(
+        self,
+        session: Any,
+        profile: str,
+        vector_index: Mapping[str, Any] | None = None,
+    ) -> dict[str, str]:
         if profile not in ALLOWED_PROFILES:
             raise ValueError(f"unsupported national publish profile: {profile}")
+        expected_vector: tuple[str, int] | None = None
+        if profile == "hybrid":
+            if not isinstance(vector_index, Mapping):
+                raise ImportVerificationError(
+                    "hybrid profile requires vector index metadata in the manifest"
+                )
+            index_name = str(vector_index.get("index_name") or "").strip()
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", index_name):
+                raise ImportVerificationError("invalid hybrid vector index name")
+            try:
+                dimensions = int(vector_index.get("dimensions") or 0)
+            except (TypeError, ValueError) as exc:
+                raise ImportVerificationError("invalid hybrid vector dimensions") from exc
+            if dimensions < 1 or dimensions > 4096:
+                raise ImportVerificationError("hybrid vector dimensions are out of range")
+            expected_vector = (index_name, dimensions)
         session.run(
             """
             CREATE FULLTEXT INDEX national_passage_fulltext IF NOT EXISTS
             FOR (p:Passage) ON EACH [p.text, p.heading, p.structural_path, p.table_title]
             """
         ).consume()
+        if expected_vector is not None:
+            index_name, dimensions = expected_vector
+            session.run(
+                f"""
+                CREATE VECTOR INDEX {index_name} IF NOT EXISTS
+                FOR (c:PassageChunk) ON (c.embedding)
+                OPTIONS {{indexConfig: {{
+                    `vector.dimensions`: {dimensions},
+                    `vector.similarity_function`: 'cosine'
+                }}}}
+                """
+            ).consume()
+        required = {FULLTEXT_INDEX_NAME}
+        if expected_vector is not None:
+            required.add(expected_vector[0])
         deadline = time.monotonic() + 30.0
         while True:
+            rows = session.run(
+                "SHOW INDEXES YIELD name, state, options"
+            ).data()
+            by_name = {str(row["name"]): row for row in rows}
+            if expected_vector is not None:
+                index_name, dimensions = expected_vector
+                row = by_name.get(index_name)
+                options = row.get("options") if row is not None else None
+                if isinstance(options, Mapping):
+                    config = options.get("indexConfig")
+                    if isinstance(config, Mapping):
+                        actual_dimensions = config.get("vector.dimensions")
+                        if (
+                            actual_dimensions is not None
+                            and int(actual_dimensions) != dimensions
+                        ):
+                            raise ImportVerificationError(
+                                f"vector index {index_name} has dimensions "
+                                f"{actual_dimensions}, expected {dimensions}"
+                            )
             states = {
-                str(row["name"]): str(row["state"])
-                for row in session.run("SHOW INDEXES YIELD name, state").data()
+                name: str(row.get("state"))
+                for name, row in by_name.items()
             }
-            state = states.get(FULLTEXT_INDEX_NAME)
-            if state == "ONLINE":
-                return {FULLTEXT_INDEX_NAME: state}
-            if state == "FAILED":
-                raise ImportVerificationError(f"index {FULLTEXT_INDEX_NAME} is FAILED")
+            if all(states.get(name) == "ONLINE" for name in required):
+                return {name: states[name] for name in sorted(required)}
+            failed = [name for name in sorted(required) if states.get(name) == "FAILED"]
+            if failed:
+                raise ImportVerificationError(
+                    f"index {', '.join(failed)} is FAILED"
+                )
             if time.monotonic() > deadline:
                 raise ImportVerificationError(
-                    f"index {FULLTEXT_INDEX_NAME} did not become ONLINE; state={state}"
+                    "indexes did not become ONLINE; "
+                    f"states={{{', '.join(f'{name}: {states.get(name)}' for name in sorted(required))}}}"
                 )
             time.sleep(0.2)
 
@@ -371,6 +443,17 @@ class GraphPublisher:
                 MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
                       -[:HAS_PROVISION]->(:Provision)-[:HAS_PASSAGE]->(pa:Passage)
                 RETURN count(DISTINCT pa) AS total
+            """,
+            "passage_chunks": """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
+                      -[:HAS_PROVISION]->(:Provision)                      -[:HAS_PASSAGE]->(:Passage)
+                      -[:HAS_CHUNK]->(c:PassageChunk)
+                WHERE s.profile = 'hybrid'
+                  AND c.model_version = s.vector_model_version
+                  AND c.preprocessing = s.vector_preprocessing
+                  AND c.dimensions = s.vector_dimensions
+                  AND c.chunking_version = s.vector_chunking_version
+                RETURN count(DISTINCT c) AS total
             """,
             "source_documents": """
                 MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
@@ -421,6 +504,17 @@ class GraphPublisher:
             "provision_passage": """
                 MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
                       -[:HAS_PROVISION]->(:Provision)-[r:HAS_PASSAGE]->(:Passage)
+                RETURN count(r) AS total
+            """,
+            "passage_chunk": """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
+                      -[:HAS_PROVISION]->(:Provision)                      -[:HAS_PASSAGE]->(:Passage)
+                      -[r:HAS_CHUNK]->(c:PassageChunk)
+                WHERE s.profile = 'hybrid'
+                  AND c.model_version = s.vector_model_version
+                  AND c.preprocessing = s.vector_preprocessing
+                  AND c.dimensions = s.vector_dimensions
+                  AND c.chunking_version = s.vector_chunking_version
                 RETURN count(r) AS total
             """,
             "source_document_map": """
@@ -509,6 +603,34 @@ class GraphPublisher:
     ) -> ImportReport:
         if profile not in ALLOWED_PROFILES:
             raise ValueError(f"unsupported national publish profile: {profile}")
+        vector_index = (
+            dict(manifest.get("vector_index") or {})
+            if profile == "hybrid"
+            else None
+        )
+        if profile == "hybrid" and not vector_index:
+            raise ImportVerificationError(
+                "hybrid profile requires vector index metadata in the manifest"
+            )
+        vector_props = {
+            "vector_index_name": None,
+            "vector_model_version": None,
+            "vector_preprocessing": None,
+            "vector_dimensions": None,
+            "vector_chunking_version": None,
+        }
+        if vector_index is not None:
+            vector_props = {
+                "vector_index_name": str(
+                    vector_index.get("index_name") or VECTOR_INDEX_NAME
+                ),
+                "vector_model_version": str(vector_index.get("model_version") or ""),
+                "vector_preprocessing": str(vector_index.get("preprocessing") or ""),
+                "vector_dimensions": int(vector_index.get("dimensions") or 0),
+                "vector_chunking_version": str(
+                    vector_index.get("chunking_version") or ""
+                ),
+            }
         self.verify_store_identity()
         self._ensure_constraints()
         snapshot_id = str(manifest["snapshot_id"])
@@ -537,7 +659,9 @@ class GraphPublisher:
                             "ready snapshot already has a different manifest hash"
                         )
                     counts_actual, rel_actual = self._verify_snapshot_counts(session, snapshot_id, expected)
-                    index_states = self._ensure_and_verify_indexes(session, profile)
+                    index_states = self._ensure_and_verify_indexes(
+                        session, profile, vector_index
+                    )
                     self.verify_store_identity()
                     finished_at = _now_iso(now)
                     return ImportReport(
@@ -573,12 +697,20 @@ class GraphPublisher:
                             SET s.status = 'publishing',
                                 s.publish_run_id = $publish_run_id,
                                 s.manifest_hash = $manifest_hash,
-                                s.resumed_at = $resumed_at
+                                s.resumed_at = $resumed_at,
+                                s.profile = $profile,
+                                s.vector_index_name = $vector_index_name,
+                                s.vector_model_version = $vector_model_version,
+                                s.vector_preprocessing = $vector_preprocessing,
+                                s.vector_dimensions = $vector_dimensions,
+                                s.vector_chunking_version = $vector_chunking_version
                             """,
                             snapshot_id=snapshot_id,
                             publish_run_id=publish_run_id,
                             manifest_hash=manifest_hash,
                             resumed_at=_now_iso(now),
+                            profile=profile,
+                            **vector_props,
                         ).consume()
                     )
                 else:
@@ -592,13 +724,19 @@ class GraphPublisher:
                             s.publish_run_id = $publish_run_id,
                             s.manifest_hash = $manifest_hash,
                             s.profile = $profile,
-                            s.created_at = $created_at
+                            s.created_at = $created_at,
+                            s.vector_index_name = $vector_index_name,
+                            s.vector_model_version = $vector_model_version,
+                            s.vector_preprocessing = $vector_preprocessing,
+                            s.vector_dimensions = $vector_dimensions,
+                            s.vector_chunking_version = $vector_chunking_version
                         """,
                         snapshot_id=snapshot_id,
                         publish_run_id=publish_run_id,
                         manifest_hash=manifest_hash,
                         profile=profile,
                         created_at=_now_iso(now),
+                        **vector_props,
                     ).consume()
                 )
 
@@ -658,9 +796,15 @@ class GraphPublisher:
             changed_passages = [
                 row for row in graph.get("passages", []) if str(row["revision_id"]) in changed_ids
             ]
+            changed_chunks = [
+                row
+                for row in graph.get("passage_chunks", [])
+                if str(row["revision_id"]) in changed_ids
+            ]
             self._write_nodes(session, "Revision", "revision_id", changed_revisions)
             self._write_nodes(session, "Provision", "provision_id", changed_provisions)
             self._write_nodes(session, "Passage", "passage_id", changed_passages)
+            self._write_nodes(session, "PassageChunk", "chunk_id", changed_chunks)
             self._write_nodes(
                 session,
                 "UnresolvedReference",
@@ -730,6 +874,13 @@ class GraphPublisher:
                     MATCH (p:Provision {provision_id: row.provision_id})
                     MATCH (pa:Passage {passage_id: row.passage_id})
                     MERGE (p)-[:HAS_PASSAGE]->(pa)
+                    RETURN count(*) AS matched
+                """,
+                "passage_chunk": """
+                    UNWIND $rows AS row
+                    MATCH (pa:Passage {passage_id: row.passage_id})
+                    MATCH (c:PassageChunk {chunk_id: row.chunk_id})
+                    MERGE (pa)-[:HAS_CHUNK]->(c)
                     RETURN count(*) AS matched
                 """,
                 "source_document_map": """
@@ -863,7 +1014,9 @@ class GraphPublisher:
                     ).consume()
                 )
 
-            index_states = self._ensure_and_verify_indexes(session, profile)
+            index_states = self._ensure_and_verify_indexes(
+                session, profile, vector_index
+            )
             counts_actual, relationship_actual = self._verify_snapshot_counts(
                 session,
                 snapshot_id,

@@ -1,0 +1,539 @@
+"""Acceptance tests for change-driven sync, planning, and coverage extension."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Sequence
+
+import pytest
+
+from legal_scraper.national.applicability import approve_rule, register_rule
+from legal_scraper.national.coverage import build_coverage
+from legal_scraper.national.documents import SourceDocument
+from legal_scraper.national.source import SourceBlockedError, SourceNotFoundError
+from legal_scraper.national.store import NationalStore, SyncWriterBusyError
+from legal_scraper.national.sync import (
+    SyncBatchReport,
+    plan_sync_round,
+    recent_update_window,
+    recheck_documents,
+    run_sync_plan,
+    scan_sitemap_supplements,
+    sync_documents,
+)
+from legal_scraper.national.vectors import EmbeddingSpec, build_vector_index
+
+
+SPEC = EmbeddingSpec(
+    model_name="local/test-embedding",
+    model_version="sync-model-v1",
+    preprocessing="test-preprocess-v1",
+    dimensions=4,
+    index_name="national_passage_embedding",
+    max_chunk_chars=120,
+    chunking_version="test-chunk-v1",
+)
+
+
+class FakeProvider:
+    def __init__(self, spec: EmbeddingSpec = SPEC) -> None:
+        self.spec = spec
+        self.calls: list[list[str]] = []
+
+    def _vector(self, text: str) -> list[float]:
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        return [digest[index] / 255.0 for index in range(self.spec.dimensions)]
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        return [self._vector(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
+
+
+def _document(
+    content: str,
+    *,
+    source_id: str,
+    issue_date: date = date(2020, 1, 1),
+    fields: tuple[str, ...] = ("Giao thông",),
+    regions: tuple[str, ...] = (),
+    organs: tuple[str, ...] = ("Quốc hội",),
+    title: str = "Luật thử nghiệm",
+) -> SourceDocument:
+    return SourceDocument(
+        source="phapluat.gov.vn",
+        source_id=source_id,
+        document_number=f"TEST/{source_id}",
+        title=title,
+        issue_date=issue_date,
+        effect_date=issue_date + timedelta(days=30),
+        doc_group="Văn bản pháp quy",
+        doc_type="Luật" if not regions else "Quyết định",
+        effect_status="Còn hiệu lực",
+        organs=organs,
+        fields=fields,
+        regions=regions,
+        content_html=content,
+        raw_metadata={"docGUId": source_id},
+        source_url=f"https://phapluat.gov.vn/api/legal-documents/detail?docGUId={source_id}&tabName=noidung",
+        readable_url=f"https://phapluat.gov.vn/legal-documents/{source_id}",
+        fetched_at=datetime(2026, 12, 15, tzinfo=timezone.utc),
+    )
+
+
+def test_plan_interleaves_history_with_overlapping_recent_and_rotated_rechecks(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    old = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung cũ.</p>",
+        source_id="old-2024",
+        issue_date=date(2024, 6, 1),
+    )
+    newer = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung mới.</p>",
+        source_id="new-2025",
+        issue_date=date(2025, 6, 1),
+    )
+    sync_documents(store, [old, newer], now=now)
+
+    plan = plan_sync_round(
+        store,
+        now=now,
+        history_start=date(2024, 1, 1),
+        history_end=date(2025, 12, 31),
+        recent_days=7,
+        overlap_days=3,
+        recheck_window_days=180,
+    )
+    kinds = [task.kind for task in plan.tasks]
+    assert {"history", "recent", "recheck"} <= set(kinds)
+    assert all(
+        plan.tasks[index].kind != "history" or plan.tasks[index + 1].kind != "history"
+        for index in range(len(plan.tasks) - 1)
+        if "recent" in kinds or "recheck" in kinds
+    )
+    recent = next(task for task in plan.tasks if task.kind == "recent")
+    assert (recent.end - recent.start).days == 10
+    shorter_start, shorter_end = recent_update_window(now, lookback_days=7, overlap_days=0)
+    overlap_start = max(recent.start, shorter_start)
+    overlap_end = min(recent.end, shorter_end)
+    assert (overlap_end - overlap_start).days >= 3
+    recheck = next(task for task in plan.tasks if task.kind == "recheck")
+    assert recheck.source_ids
+    assert "old-2024" in recheck.source_ids
+
+    store.set_sync_state("rotation_index", 1, now=now)
+    rotated = plan_sync_round(
+        store,
+        now=now,
+        history_start=date(2024, 1, 1),
+        history_end=date(2025, 12, 31),
+        recent_days=7,
+        overlap_days=3,
+        recheck_window_days=180,
+    )
+    rotated_recheck = next(task for task in rotated.tasks if task.kind == "recheck")
+    assert rotated_recheck.start != recheck.start
+
+    store.set_sync_state("history_cursor", date(2026, 1, 1).isoformat(), now=now)
+    done = plan_sync_round(
+        store,
+        now=now,
+        history_start=date(2024, 1, 1),
+        history_end=date(2025, 12, 31),
+    )
+    assert all(task.kind != "history" for task in done.tasks)
+
+
+def test_single_writer_lease_blocks_concurrent_sync(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    store.acquire_sync_writer("writer-a", now=now, lease_seconds=60)
+    with pytest.raises(SyncWriterBusyError):
+        store.acquire_sync_writer(
+            "writer-b",
+            now=now + timedelta(seconds=30),
+            lease_seconds=60,
+        )
+    store.release_sync_writer("writer-a")
+    store.acquire_sync_writer("writer-b", now=now, lease_seconds=60)
+    store.release_sync_writer("writer-b")
+
+
+def test_late_update_on_old_document_is_detected_and_unchanged_passage_keeps_vector(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    original = _document(
+        """
+        <p>Điều 1. Phạm vi</p>
+        <p>1. Nội dung cũ giữ nguyên.</p>
+        <p>2. Nội dung sẽ được cập nhật.</p>
+        """,
+        source_id="late-old",
+        issue_date=date(2020, 1, 1),
+    )
+    first_batch = sync_documents(store, [original], now=now)
+    assert first_batch.changed == 1
+    assert first_batch.parsed == 1
+    first = first_batch.results[0]
+    store.create_snapshot("snap-1", [first.revision_id])
+    first_provider = FakeProvider()
+    build_vector_index(
+        store,
+        "snap-1",
+        mode="hybrid",
+        spec=SPEC,
+        provider=first_provider,
+    )
+    first_chunks = store.list_vector_chunks_for_snapshot(
+        "snap-1",
+        model_version=SPEC.model_version,
+        preprocessing=SPEC.preprocessing,
+        dimensions=SPEC.dimensions,
+        chunking_version=SPEC.chunking_signature,
+    )
+    first_vectors_by_text = {chunk["text"]: chunk["vector"] for chunk in first_chunks}
+
+    corrected = replace(
+        original,
+        content_html=(
+            "<p>Điều 1. Phạm vi</p>"
+            "<p>1. Nội dung cũ giữ nguyên.</p>"
+            "<p>2. Nội dung đã được cập nhật.</p>"
+        ),
+        content_text=None,
+    )
+    second_batch = sync_documents(store, [corrected], now=now + timedelta(hours=1))
+    assert second_batch.changed == 1
+    assert second_batch.parsed == 1
+    second = second_batch.results[0]
+    assert second.previous_revision_id == first.revision_id
+    assert second.revision_id != first.revision_id
+    assert store.get_legal_revision(first.revision_id) is not None
+    assert store.get_legal_revision(second.revision_id) is not None
+
+    repeat_batch = sync_documents(store, [corrected], now=now + timedelta(hours=2))
+    assert repeat_batch.changed == 0
+    assert repeat_batch.parsed == 0
+    assert repeat_batch.unchanged == 1
+    assert repeat_batch.results[0].revision_id == second.revision_id
+    assert store.count_legal_revisions() == 2
+
+    store.create_snapshot("snap-2", [second.revision_id])
+    second_provider = FakeProvider()
+    vector_report = build_vector_index(
+        store,
+        "snap-2",
+        mode="hybrid",
+        spec=SPEC,
+        provider=second_provider,
+    )
+    assert 0 < vector_report.computed_vectors < vector_report.chunks_total
+    assert vector_report.reused_vectors >= 1
+    second_chunks = store.list_vector_chunks_for_snapshot(
+        "snap-2",
+        model_version=SPEC.model_version,
+        preprocessing=SPEC.preprocessing,
+        dimensions=SPEC.dimensions,
+        chunking_version=SPEC.chunking_signature,
+    )
+    unchanged_chunks = [
+        chunk for chunk in second_chunks if "Nội dung cũ giữ nguyên" in chunk["text"]
+    ]
+    assert unchanged_chunks
+    for chunk in unchanged_chunks:
+        assert chunk["vector"] == first_vectors_by_text[chunk["text"]]
+
+
+class FakePortal:
+    def __init__(
+        self,
+        documents: dict[str, SourceDocument],
+        *,
+        missing: tuple[str, ...] = (),
+    ) -> None:
+        self.documents = documents
+        self.missing = set(missing)
+        self.config = SimpleNamespace(name="phapluat.gov.vn")
+        self.requests_made = 0
+
+    def detail(self, source_id: str) -> SourceDocument:
+        self.requests_made += 1
+        if source_id in self.missing:
+            raise SourceNotFoundError(source_id, None, None)
+        return self.documents[source_id]
+
+
+def test_recheck_documents_detects_late_correction_and_reports_missing_links(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    original = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung ban đầu.</p>",
+        source_id="recheck-old",
+    )
+    sync_documents(store, [original], now=now)
+    corrected = replace(
+        original,
+        content_html="<p>Điều 1. Phạm vi</p><p>Nội dung đính chính.</p>",
+        content_text=None,
+    )
+    portal = FakePortal({"recheck-old": corrected, "missing-id": corrected}, missing=("missing-id",))
+
+    batch = recheck_documents(
+        store,
+        portal,
+        ["recheck-old", "missing-id"],
+        now=now + timedelta(hours=1),
+    )
+
+    assert batch.checked == 2
+    assert batch.changed == 1
+    assert batch.parsed == 1
+    assert batch.requests_used == 2
+    assert any(error["error"] == "source_not_found" for error in batch.errors)
+    assert store.get_link_losses("phapluat.gov.vn", "missing-id")
+    unchanged = recheck_documents(
+        store,
+        FakePortal({"recheck-old": corrected}),
+        ["recheck-old"],
+        now=now + timedelta(hours=2),
+    )
+    assert unchanged.changed == 0
+    assert unchanged.parsed == 0
+
+
+def test_run_sync_plan_shares_one_portal_and_records_state(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    seed = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung cũ.</p>",
+        source_id="plan-doc",
+        issue_date=date(2024, 6, 1),
+    )
+    sync_documents(store, [seed], now=now)
+    plan = plan_sync_round(
+        store,
+        now=now,
+        history_start=date(2024, 1, 1),
+        history_end=date(2025, 12, 31),
+        recheck_window_days=180,
+    )
+    portal = FakePortal({})
+    inventory_portals: list[int] = []
+    recheck_portals: list[int] = []
+
+    def fake_inventory(start, end, *, resume, portal, store, now=None):
+        inventory_portals.append(id(portal))
+        portal.requests_made += 1
+        return {
+            "status": "completed",
+            "run_id": f"run-{start.isoformat()}",
+            "inventory": {"unique_source_ids": 1},
+        }
+
+    def fake_recheck(store_arg, portal_arg, source_ids, *, now=None):
+        recheck_portals.append(id(portal_arg))
+        portal_arg.requests_made += len(source_ids)
+        return SyncBatchReport(
+            checked=len(source_ids),
+            changed=0,
+            unchanged=len(source_ids),
+            parsed=0,
+            requests_used=len(source_ids),
+        )
+
+    report = run_sync_plan(
+        store,
+        plan,
+        portal=portal,
+        writer_id="sync-test",
+        now=now,
+        inventory_runner=fake_inventory,
+        recheck_runner=fake_recheck,
+    )
+
+    assert report.status == "completed"
+    assert len(report.tasks) == len(plan.tasks)
+    assert inventory_portals and all(item == id(portal) for item in inventory_portals)
+    assert recheck_portals and all(item == id(portal) for item in recheck_portals)
+    assert report.requests_used == portal.requests_made
+    assert report.last_successful_sync is not None
+    stored_run = store.get_sync_run(report.sync_id)
+    assert stored_run is not None and stored_run["status"] == "completed"
+    assert store.get_sync_state("history_cursor") is not None
+    assert int(store.get_sync_state("rotation_index") or 0) == 1
+    store.acquire_sync_writer("after-run", now=now, lease_seconds=60)
+    store.release_sync_writer("after-run")
+
+
+def test_coverage_counts_multifield_documents_once_and_reports_reviewed_and_sync(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    run_id = store.create_run(
+        "phapluat.gov.vn",
+        date(2024, 1, 1),
+        date(2024, 12, 31),
+        {},
+        now=now,
+    )
+    central_doc = _document(
+        """
+        <p>Điều 1. Phạm vi</p>
+        <p>1. Nội dung liên quan giao thông và lao động.</p>
+        """,
+        source_id="cov-central",
+        issue_date=date(2024, 6, 1),
+        fields=("Giao thông", "Lao động"),
+        organs=("Quốc hội",),
+    )
+    local_doc = _document(
+        """
+        <p>Điều 1. Phạm vi</p>
+        <p>1. Nội dung liên quan lao động tại địa phương.</p>
+        """,
+        source_id="cov-local",
+        issue_date=date(2024, 7, 1),
+        fields=("Lao động",),
+        regions=("Vĩnh Long",),
+        organs=("UBND tỉnh Vĩnh Long",),
+    )
+    batch = sync_documents(store, [central_doc, local_doc], now=now)
+    assert batch.changed == 2
+    assert batch.parsed == 2
+    store.create_snapshot("snap-1", [item.revision_id for item in batch.results])
+    build_vector_index(
+        store,
+        "snap-1",
+        mode="hybrid",
+        spec=SPEC,
+        provider=FakeProvider(),
+    )
+    central = batch.results[0]
+    spans = store.list_spans(central.revision_id)
+    article = next(span for span in spans if span["kind"] == "article")
+    rule_id = register_rule(
+        store,
+        document_id=central.document_id,
+        revision_id=central.revision_id,
+        span_id=article["span_id"],
+        rule_kind="base",
+        target_scope="document",
+        valid_from=date(2024, 1, 1),
+        verified_until=date(2027, 12, 31),
+        now=now,
+    )
+    approve_rule(store, rule_id, now=now)
+    sync_id = store.record_sync_run(
+        writer_id="coverage-test",
+        status="completed",
+        started_at=now - timedelta(minutes=5),
+        finished_at=now,
+        summary={"tasks": []},
+        now=now,
+    )
+
+    coverage = build_coverage(run_id, store)
+
+    assert coverage.national_completeness == "unknown"
+    assert coverage.last_successful_sync == now.isoformat()
+    assert any(item["sync_id"] == sync_id for item in coverage.sync_rounds)
+    assert coverage.corpus is not None
+    assert coverage.corpus.source_ids == 2
+    assert coverage.corpus.resolved_documents == 2
+    assert coverage.corpus.documents_with_fulltext == 2
+    assert coverage.corpus.documents_with_searchable_passages == 2
+    assert coverage.corpus.documents_with_reviewed_applicability == 1
+    assert coverage.corpus.approved_rules == 1
+    assert coverage.corpus.total_rules == 1
+    assert coverage.corpus.documents_with_vectors == 2
+    assert coverage.corpus.embedding_vectors >= 1
+    assert coverage.corpus.vector_bytes == coverage.corpus.embedding_vectors * SPEC.dimensions * 4
+    field_counts = coverage.breakdowns["corpus"]["by_field"]["counts"]
+    assert field_counts["Lao động"] == 2
+    assert field_counts["Giao thông"] == 1
+    assert sum(field_counts.values()) == 3
+    assert coverage.breakdowns["corpus"]["by_field"]["unique_resolved_documents"] == 2
+    assert coverage.breakdowns["corpus"]["by_level"]["central"] == 1
+    assert coverage.breakdowns["corpus"]["by_level"]["local"] == 1
+    assert coverage.breakdowns["corpus"]["by_source"]["phapluat.gov.vn"] == 2
+    assert coverage.breakdowns["corpus"]["by_year"]["2024"] == 2
+    ratio = coverage.ratios["fulltext_over_resolved"]
+    assert ratio["status"] == "available"
+    assert ratio["numerator"] == 2
+    assert ratio["denominator"] == 2
+    assert ratio["scope"] == "whole_store"
+    assert ratio["method"] == "documents_with_fulltext / resolved_documents"
+    assert ratio["value"] == 1.0
+
+
+class BlockedPortal(FakePortal):
+    def detail(self, source_id: str) -> SourceDocument:
+        self.requests_made += 1
+        raise SourceBlockedError("http_403", status_code=403)
+
+
+def test_recheck_stops_without_extra_requests_when_source_is_blocked(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    portal = BlockedPortal({})
+    with pytest.raises(SourceBlockedError):
+        recheck_documents(
+            store,
+            portal,
+            ["first-id", "second-id"],
+            now=datetime(2026, 12, 15, tzinfo=timezone.utc),
+        )
+    assert portal.requests_made == 1
+
+
+def test_sitemap_supplements_record_late_posted_ids_separately(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    run_id = store.create_run(
+        "phapluat.gov.vn",
+        date(2026, 12, 10),
+        date(2026, 12, 15),
+        {},
+        now=now,
+    )
+    portal = FakePortal({})
+    portal.sitemap_ids = lambda: ["late-posted-old-date", "late-posted-old-date"]
+    count = scan_sitemap_supplements(store, portal, run_id=run_id, now=now)
+    assert count == 1
+    record = store.get_source_record("phapluat.gov.vn", "late-posted-old-date")
+    assert record is not None
+    assert record["date_bucket"] == "undated"
+    assert record["field_bucket"] == "unclassified"
+    assert store.run_discovery_counts(run_id)["sitemap"] == 1
+    assert store.run_source_ids(run_id) == []
+
+
+def test_coverage_without_documents_marks_ratios_unavailable(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    run_id = store.create_run(
+        "phapluat.gov.vn",
+        date(2024, 1, 1),
+        date(2024, 12, 31),
+        {},
+    )
+    coverage = build_coverage(run_id, store)
+    assert coverage.national_completeness == "unknown"
+    assert coverage.corpus is not None
+    assert coverage.corpus.resolved_documents == 0
+    ratio = coverage.ratios["fulltext_over_resolved"]
+    assert ratio["status"] == "unavailable"
+    assert ratio["denominator"] == 0
+    assert "value" not in ratio

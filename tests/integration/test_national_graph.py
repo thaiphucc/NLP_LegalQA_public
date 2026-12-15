@@ -9,6 +9,7 @@ repository instance.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 import uuid
 from datetime import date, datetime, timezone
@@ -36,7 +37,9 @@ from legal_scraper.national.graph import (
 )
 from legal_scraper.national.parse import parse_document, store_parsed_document
 from legal_scraper.national.release import publish
+from legal_scraper.national.search import Neo4jSearchBackend, search
 from legal_scraper.national.store import NationalStore
+from legal_scraper.national.vectors import EmbeddingSpec, build_vector_index
 
 
 pytestmark = pytest.mark.integration
@@ -283,3 +286,95 @@ def test_publish_is_idempotent_replaces_passage_handles_missing_target_and_recov
     assert repeated.status == "ready"
     assert repeated.updated_revisions == 0
     assert repeated.counts_actual["passages"] == resumed.counts_actual["passages"]
+
+
+class _IntegrationEmbeddingProvider:
+    def __init__(self, spec: EmbeddingSpec) -> None:
+        self.spec = spec
+
+    def _vector(self, text: str) -> list[float]:
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        return [digest[index] / 255.0 for index in range(self.spec.dimensions)]
+
+    def embed_documents(self, texts):
+        return [self._vector(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._vector(text)
+
+
+def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
+    tmp_path: Path,
+    graph_connection: object,
+) -> None:
+    driver, _ = graph_connection
+    store = NationalStore(tmp_path / "store")
+    _, document_id, revision_id = _prepare_document(
+        store,
+        content=(
+            "<p>Điều 1. Phạm vi</p>"
+            "<p>1. Alpha alpha nội dung về người lao động.</p>"
+            "<p>2. Beta beta nội dung về huấn luyện viên.</p>"
+        ),
+    )
+    snapshot_id = f"snap-{uuid.uuid4().hex}"
+    store.create_snapshot(snapshot_id, [revision_id])
+    spec = EmbeddingSpec(
+        model_name="integration/test-embedding",
+        model_version="integration-v1",
+        preprocessing="integration-pre-v1",
+        dimensions=4,
+        index_name="national_passage_embedding",
+        max_chunk_chars=120,
+        chunking_version="integration-chunk-v1",
+    )
+    provider = _IntegrationEmbeddingProvider(spec)
+    vector_report = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=spec,
+        provider=provider,
+    )
+    report = publish(
+        snapshot_id,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="hybrid",
+    )
+
+    assert report.status == "ready"
+    assert report.profile == "hybrid"
+    assert report.indexes["national_passage_fulltext"] == "ONLINE"
+    assert report.indexes["national_passage_embedding"] == "ONLINE"
+    assert report.counts_actual["passages"] == report.counts_expected["passages"]
+    assert report.counts_actual["passage_chunks"] == vector_report.chunks_total
+    assert report.counts_expected["passage_chunks"] == vector_report.chunks_total
+    assert report.relationships_actual["passage_chunk"] == vector_report.chunks_total
+    assert get_document_current_revision(driver, document_id) == revision_id
+
+    backend = Neo4jSearchBackend(driver)
+    results = search(
+        "Alpha alpha",
+        snapshot_id=snapshot_id,
+        backend=backend,
+        store=store,
+        search_mode="hybrid",
+        embedding_provider=provider,
+    )
+    assert results
+    assert all(item.snapshot_id == snapshot_id for item in results)
+    assert any("Alpha alpha" in item.text for item in results)
+    assert any(item.match_reason == "hybrid" for item in results)
+    # A second publish must remain idempotent with the same vector metadata.
+    repeated = publish(
+        snapshot_id,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="hybrid",
+    )
+    assert repeated.status == "ready"
+    assert repeated.indexes["national_passage_embedding"] == "ONLINE"
+    assert repeated.counts_actual["passage_chunks"] == report.counts_actual["passage_chunks"]

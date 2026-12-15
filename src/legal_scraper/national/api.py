@@ -39,6 +39,7 @@ class QuestionRequest(BaseModel):
     as_of: date | None = None
     jurisdiction: str | None = Field(default=None, max_length=200)
     document_id: str | None = Field(default=None, max_length=200)
+    retrieval_mode: Literal["fulltext", "hybrid"] = "fulltext"
 
     @field_validator("query")
     @classmethod
@@ -146,6 +147,7 @@ def create_app(
             as_of=request.as_of,
             jurisdiction=request.jurisdiction,
             document_id=request.document_id,
+            retrieval_mode=request.retrieval_mode,
         )
         try:
             result: Answer = answer(

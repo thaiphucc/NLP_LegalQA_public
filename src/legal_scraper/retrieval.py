@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from legal_scraper.embedder import Neo4jEmbedder, SearchResult
-from legal_scraper.reranker import VietnameseReranker
+
+if TYPE_CHECKING:
+    from legal_scraper.reranker import VietnameseReranker
 
 
 # ---------------------------------------------------------------------------

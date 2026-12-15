@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Protocol, Sequence
 
 from legal_scraper.national.evidence import Citation, citation_for
 from legal_scraper.national.graph import SnapshotNotReadyError, load_national_config
@@ -19,7 +20,11 @@ from legal_scraper.national.search import (
     parse_coordinate,
     search,
 )
+from legal_scraper.national.source import NationalError
 from legal_scraper.national.store import NationalStore
+
+
+logger = logging.getLogger(__name__)
 
 
 _APPLICABILITY_MARKERS = (
@@ -73,6 +78,37 @@ class AnswerError(ValueError):
     """Invalid question input."""
 
 
+class SynthesisError(NationalError):
+    """The configured local synthesis model failed."""
+
+
+@dataclass(frozen=True)
+class SynthesisPoint:
+    evidence_ids: tuple[str, ...]
+    label: str | None = None
+
+
+@dataclass(frozen=True)
+class SynthesisProposal:
+    points: tuple[SynthesisPoint, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "points": [
+                {"evidence_ids": list(point.evidence_ids), "label": point.label}
+                for point in self.points
+            ]
+        }
+
+
+class SynthesisModel(Protocol):
+    def propose(
+        self,
+        query: str,
+        evidence: Sequence[dict[str, Any]],
+    ) -> Any: ...
+
+
 @dataclass(frozen=True)
 class Question:
     query: str
@@ -81,6 +117,7 @@ class Question:
     jurisdiction: str | None = None
     document_id: str | None = None
     snapshot_id: str | None = None
+    retrieval_mode: str = "fulltext"
 
 
 @dataclass(frozen=True)
@@ -223,6 +260,158 @@ def _usable_evidence(evidence: list[Evidence]) -> list[Evidence]:
     ]
 
 
+def _parse_synthesis_proposal(proposal: Any) -> list[SynthesisPoint] | None:
+    if isinstance(proposal, SynthesisProposal):
+        raw_points: Any = proposal.points
+    elif isinstance(proposal, Mapping):
+        raw_points = proposal.get("points")
+    elif isinstance(proposal, (list, tuple)):
+        raw_points = proposal
+    else:
+        return None
+    if not isinstance(raw_points, (list, tuple)):
+        return None
+    points: list[SynthesisPoint] = []
+    for item in raw_points:
+        if isinstance(item, SynthesisPoint):
+            ids: Any = item.evidence_ids
+            label = item.label
+        elif isinstance(item, Mapping):
+            ids = (
+                item.get("evidence_ids")
+                if item.get("evidence_ids") is not None
+                else item.get("ids")
+                if item.get("ids") is not None
+                else item.get("passage_ids")
+                if item.get("passage_ids") is not None
+                else item.get("span_ids")
+                if item.get("span_ids") is not None
+                else []
+            )
+            label = item.get("label")
+        else:
+            return None
+        if isinstance(ids, str):
+            ids = [ids]
+        if not isinstance(ids, (list, tuple, set)):
+            return None
+        cleaned = tuple(str(ident).strip() for ident in ids if str(ident).strip())
+        points.append(
+            SynthesisPoint(
+                evidence_ids=cleaned,
+                label=str(label) if label is not None else None,
+            )
+        )
+    return points
+
+
+def _synthesize_lookup_answer(
+    question: Question,
+    evidence: list[Evidence],
+    *,
+    store: NationalStore,
+    snapshot_id: str,
+    coverage: dict[str, Any],
+    synthesis_model: SynthesisModel,
+) -> Answer:
+    context = [
+        {
+            "passage_id": item.passage_id,
+            "span_id": item.span_id,
+            "document_id": item.document_id,
+            "title": item.title,
+            "text": item.text,
+        }
+        for item in evidence
+    ]
+    try:
+        proposal = synthesis_model.propose(question.query, context)
+    except Exception as exc:
+        logger.warning(
+            "national_synthesis_model_failed",
+            extra={"error_type": type(exc).__name__},
+        )
+        raise SynthesisError("local synthesis model failed") from exc
+    points = _parse_synthesis_proposal(proposal)
+    if points is None:
+        return _reply(
+            snapshot_id=snapshot_id,
+            mode="lookup",
+            status="insufficient_evidence",
+            reason="synthesis_proposal_invalid",
+            coverage=coverage,
+        )
+    lookup: dict[str, Evidence] = {}
+    for item in evidence:
+        lookup.setdefault(item.passage_id, item)
+        lookup.setdefault(item.span_id, item)
+    groups: list[list[Evidence]] = []
+    rejected = 0
+    for point in points:
+        group: list[Evidence] = []
+        seen_in_group: set[str] = set()
+        for ident in point.evidence_ids:
+            item = lookup.get(ident)
+            if item is None:
+                rejected += 1
+                continue
+            if item.passage_id in seen_in_group:
+                continue
+            seen_in_group.add(item.passage_id)
+            group.append(item)
+        if group:
+            groups.append(group)
+    if rejected:
+        logger.warning(
+            "national_synthesis_rejected_evidence_ids",
+            extra={"rejected_count": rejected},
+        )
+    if not groups:
+        return _reply(
+            snapshot_id=snapshot_id,
+            mode="lookup",
+            status="insufficient_evidence",
+            reason="synthesis_no_valid_evidence_ids",
+            coverage=coverage,
+        )
+    citations: list[Citation] = []
+    cited_passages: set[str] = set()
+    answer_groups: list[str] = []
+    used_passages: set[str] = set()
+    for group in groups:
+        group_lines: list[str] = []
+        for item in group:
+            if item.passage_id in used_passages:
+                continue
+            citation = citation_for(item.span_id, snapshot_id, store=store)
+            if citation.status != "valid":
+                continue
+            used_passages.add(item.passage_id)
+            group_lines.append(_build_answer_text(item, citation.quote or ""))
+            if item.passage_id not in cited_passages:
+                cited_passages.add(item.passage_id)
+                citations.append(citation)
+        if group_lines:
+            answer_groups.append("\n".join(group_lines))
+    if not citations:
+        return _reply(
+            snapshot_id=snapshot_id,
+            mode="lookup",
+            status="insufficient_evidence",
+            reason="citation_verification_failed",
+            coverage=coverage,
+        )
+    return _reply(
+        snapshot_id=snapshot_id,
+        mode="lookup",
+        status="quoted",
+        reason=None,
+        coverage=coverage,
+        answer="\n\n".join(answer_groups),
+        citations=tuple(citations),
+    )
+
+
 def _reply(
     *,
     snapshot_id: str,
@@ -259,6 +448,9 @@ def _duplicate_documents(
     jurisdiction: str | None,
     coverage: dict[str, Any],
     mode: str = "lookup",
+    retrieval_mode: str = "fulltext",
+    embedding_provider: Any = None,
+    embedding_spec: Any = None,
 ) -> tuple[list[Evidence] | None, Answer | None]:
     if document_id:
         return evidence, None
@@ -332,6 +524,9 @@ def _duplicate_documents(
                     backend=backend,
                     store=store,
                     document_id=chosen_id,
+                    search_mode=retrieval_mode,
+                    embedding_provider=embedding_provider,
+                    embedding_spec=embedding_spec,
                 )
             return filtered, None
     return None, _reply(
@@ -356,6 +551,9 @@ def _answer_lookup(
     backend: SearchBackend,
     snapshot_id: str,
     coverage: dict[str, Any],
+    embedding_provider: Any = None,
+    embedding_spec: Any = None,
+    synthesis_model: SynthesisModel | None = None,
 ) -> Answer:
     query = question.query.strip()
     evidence = search(
@@ -366,6 +564,9 @@ def _answer_lookup(
         backend=backend,
         store=store,
         document_id=question.document_id,
+        search_mode=question.retrieval_mode,
+        embedding_provider=embedding_provider,
+        embedding_spec=embedding_spec,
     )
     filtered, clarification = _duplicate_documents(
         store=store,
@@ -376,6 +577,10 @@ def _answer_lookup(
         document_id=question.document_id,
         jurisdiction=question.jurisdiction,
         coverage=coverage,
+        mode="lookup",
+        retrieval_mode=question.retrieval_mode,
+        embedding_provider=embedding_provider,
+        embedding_spec=embedding_spec,
     )
     if clarification is not None:
         return clarification
@@ -396,6 +601,15 @@ def _answer_lookup(
             status="out_of_coverage",
             reason="no_evidence_in_snapshot",
             coverage=coverage,
+        )
+    if synthesis_model is not None:
+        return _synthesize_lookup_answer(
+            question,
+            usable,
+            store=store,
+            snapshot_id=snapshot_id,
+            coverage=coverage,
+            synthesis_model=synthesis_model,
         )
 
     citations: list[Citation] = []
@@ -438,6 +652,8 @@ def _answer_applicability(
     backend: SearchBackend,
     snapshot_id: str,
     coverage: dict[str, Any],
+    embedding_provider: Any = None,
+    embedding_spec: Any = None,
 ) -> Answer:
     query = question.query.strip()
     if question.as_of is None:
@@ -458,6 +674,9 @@ def _answer_applicability(
         backend=backend,
         store=store,
         document_id=question.document_id,
+        search_mode=question.retrieval_mode,
+        embedding_provider=embedding_provider,
+        embedding_spec=embedding_spec,
     )
     filtered, clarification = _duplicate_documents(
         store=store,
@@ -469,6 +688,9 @@ def _answer_applicability(
         jurisdiction=question.jurisdiction,
         coverage=coverage,
         mode="applicability",
+        retrieval_mode=question.retrieval_mode,
+        embedding_provider=embedding_provider,
+        embedding_spec=embedding_spec,
     )
     if clarification is not None:
         return clarification
@@ -536,12 +758,17 @@ def _answer_impl(
     store: NationalStore,
     backend: SearchBackend,
     snapshot_id: str,
+    embedding_provider: Any = None,
+    embedding_spec: Any = None,
+    synthesis_model: SynthesisModel | None = None,
 ) -> Answer:
     query = question.query.strip()
     if not query:
         raise AnswerError("query must be non-empty")
     if question.mode not in {"lookup", "applicability"}:
         raise AnswerError("mode must be lookup or applicability")
+    if question.retrieval_mode not in {"fulltext", "hybrid"}:
+        raise AnswerError("retrieval_mode must be fulltext or hybrid")
     coverage = _coverage_limits(store, snapshot_id)
     intent = classify_intent(query)
     if question.mode == "lookup":
@@ -576,13 +803,19 @@ def _answer_impl(
             backend=backend,
             snapshot_id=snapshot_id,
             coverage=coverage,
+            embedding_provider=embedding_provider,
+            embedding_spec=embedding_spec,
+            synthesis_model=synthesis_model,
         )
+    # Applicability conclusions always stay with the reviewed rule resolver.
     return _answer_applicability(
         question,
         store=store,
         backend=backend,
         snapshot_id=snapshot_id,
         coverage=coverage,
+        embedding_provider=embedding_provider,
+        embedding_spec=embedding_spec,
     )
 
 
@@ -592,6 +825,9 @@ def answer(
     store: NationalStore | None = None,
     backend: SearchBackend | None = None,
     snapshot_id: str | None = None,
+    embedding_provider: Any = None,
+    embedding_spec: Any = None,
+    synthesis_model: SynthesisModel | None = None,
 ) -> Answer:
     store = store or NationalStore()
     owned_driver = False
@@ -609,6 +845,9 @@ def answer(
             store=store,
             backend=backend,
             snapshot_id=effective_snapshot,
+            embedding_provider=embedding_provider,
+            embedding_spec=embedding_spec,
+            synthesis_model=synthesis_model,
         )
     finally:
         if owned_driver:

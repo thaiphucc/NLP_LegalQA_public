@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,22 @@ class InventoryCoverage:
 
 
 @dataclass(frozen=True)
+class CorpusCoverage:
+    source_ids: int
+    resolved_documents: int
+    documents_with_fulltext: int
+    documents_with_searchable_passages: int
+    documents_with_reviewed_applicability: int
+    approved_rules: int
+    total_rules: int
+    searchable_passages: int
+    total_spans: int
+    embedding_vectors: int
+    vector_bytes: int
+    documents_with_vectors: int
+
+
+@dataclass(frozen=True)
 class CoverageBuckets:
     in_range: int
     undated: int
@@ -62,6 +78,9 @@ class Coverage:
     breakdowns: dict[str, Any]
     errors: list[dict[str, Any]]
     last_successful_sync: str | None = None
+    corpus: CorpusCoverage | None = None
+    sync_rounds: list[dict[str, Any]] = field(default_factory=list)
+    ratios: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -117,6 +136,49 @@ def _increment(mapping: dict[str, int], key: str) -> None:
     mapping[key] = mapping.get(key, 0) + 1
 
 
+def _classify_record_level(record: dict[str, Any]) -> str:
+    regions = _loads_list(record.get("regions_json"))
+    if regions:
+        return "local"
+    organs = " ".join(_loads_list(record.get("organs_json"))).casefold()
+    markers = (
+        "ubnd",
+        "ủy ban nhân dân",
+        "uy ban nhan dan",
+        "hội đồng nhân dân",
+        "hoi dong nhan dan",
+        "tỉnh",
+        "tinh",
+        "thành phố",
+        "thanh pho",
+        "quận",
+        "huyện",
+        "xã",
+        "phường",
+    )
+    if any(marker in organs for marker in markers):
+        return "local"
+    if organs:
+        return "central"
+    return "unknown"
+
+
+def _ratio_entry(numerator: int, denominator: int, method: str) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "scope": "whole_store",
+        "method": method,
+        "numerator": int(numerator),
+        "denominator": int(denominator),
+    }
+    if denominator > 0:
+        entry["status"] = "available"
+        entry["value"] = round(numerator / denominator, 6)
+    else:
+        entry["status"] = "unavailable"
+        entry["reason"] = "denominator_zero"
+    return entry
+
+
 def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
     store = store or NationalStore()
     run = store.get_run(run_id)
@@ -136,6 +198,7 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
     by_effect_status: dict[str, int] = {}
     by_field: dict[str, int] = {}
     by_level: dict[str, int] = {}
+    by_round: dict[str, int] = {}
 
     for record in records:
         issue_date = _parse_iso_date(record.get("issue_date"))
@@ -162,7 +225,8 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
         else:
             for field_name in known_fields:
                 _increment(by_field, field_name)
-        _increment(by_level, "unknown")
+        _increment(by_level, _classify_record_level(record))
+        _increment(by_round, str(record.get("first_run_id") or run_id))
 
     partition_true_counts = {
         "complete": sum(1 for p in partitions if p["status"] == "complete"),
@@ -249,19 +313,80 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
                 }
             )
 
+    corpus_counts = store.corpus_coverage_counts()
+    corpus_breakdowns = store.corpus_breakdown_counts()
+    corpus = CorpusCoverage(
+        source_ids=int(corpus_counts["source_ids"]),
+        resolved_documents=int(corpus_counts["resolved_documents"]),
+        documents_with_fulltext=int(corpus_counts["documents_with_fulltext"]),
+        documents_with_searchable_passages=int(
+            corpus_counts["documents_with_searchable_passages"]
+        ),
+        documents_with_reviewed_applicability=int(
+            corpus_counts["documents_with_reviewed_applicability"]
+        ),
+        approved_rules=int(corpus_counts["approved_rules"]),
+        total_rules=int(corpus_counts["total_rules"]),
+        searchable_passages=int(corpus_counts["searchable_passages"]),
+        total_spans=int(corpus_counts["total_spans"]),
+        embedding_vectors=int(corpus_counts["embedding_vectors"]),
+        vector_bytes=int(corpus_counts["vector_bytes"]),
+        documents_with_vectors=int(corpus_counts["documents_with_vectors"]),
+    )
     breakdowns = {
         "by_source": by_source,
         "by_year": by_year,
         "by_level": by_level,
         "by_doc_type": by_doc_type,
         "by_effect_status": by_effect_status,
+        "by_round": by_round,
         "by_field": {
             "counts": by_field,
             "multi_label": True,
             "unique_source_ids": len(records),
+            "unique_resolved_documents": corpus.resolved_documents,
             "note": "field counts overlap; do not sum as a document total",
         },
+        "corpus": {
+            "by_source": corpus_breakdowns["by_source"],
+            "by_year": corpus_breakdowns["by_year"],
+            "by_level": corpus_breakdowns["by_level"],
+            "by_doc_type": corpus_breakdowns["by_doc_type"],
+            "by_effect_status": corpus_breakdowns["by_effect_status"],
+            "by_field": {
+                "counts": corpus_breakdowns["by_field"],
+                "multi_label": True,
+                "unique_resolved_documents": corpus.resolved_documents,
+                "note": "field counts overlap; do not sum as a document total",
+            },
+        },
     }
+    ratios = {
+        "fulltext_over_resolved": _ratio_entry(
+            corpus.documents_with_fulltext,
+            corpus.resolved_documents,
+            "documents_with_fulltext / resolved_documents",
+        ),
+        "searchable_over_resolved": _ratio_entry(
+            corpus.documents_with_searchable_passages,
+            corpus.resolved_documents,
+            "documents_with_searchable_passages / resolved_documents",
+        ),
+        "reviewed_applicability_over_resolved": _ratio_entry(
+            corpus.documents_with_reviewed_applicability,
+            corpus.resolved_documents,
+            "documents_with_reviewed_applicability / resolved_documents",
+        ),
+    }
+    last_successful_sync = store.latest_successful_sync()
+    sync_rounds = [
+        {
+            key: value
+            for key, value in run.items()
+            if key != "plan"
+        }
+        for run in store.list_sync_runs(limit=20)
+    ]
 
     return Coverage(
         run_id=run_id,
@@ -285,7 +410,10 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
         partitions=partitions,
         breakdowns=breakdowns,
         errors=errors,
-        last_successful_sync=None,
+        last_successful_sync=last_successful_sync,
+        corpus=corpus,
+        sync_rounds=sync_rounds,
+        ratios=ratios,
     )
 
 

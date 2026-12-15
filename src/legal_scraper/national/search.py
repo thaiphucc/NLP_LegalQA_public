@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any, Protocol, Sequence
 
@@ -19,6 +20,16 @@ from legal_scraper.national.graph import (
 )
 from legal_scraper.national.identity import normalize_document_number
 from legal_scraper.national.source import NationalError
+from legal_scraper.national.vectors import (
+    EmbeddingProvider,
+    EmbeddingSpec,
+    VectorIndexError,
+    VectorIndexNotReadyError,
+    create_local_embedding_provider,
+    embedding_spec_from_env,
+    embedding_spec_from_index_record,
+    rrf_fuse_rankings,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -155,6 +166,25 @@ class SearchBackend(Protocol):
         terms: Sequence[str],
         *,
         limit: int = 10,
+    ) -> list[PassageRecord]: ...
+
+    def assert_hybrid_ready(
+        self,
+        snapshot_id: str,
+        spec: EmbeddingSpec | None = None,
+    ) -> None: ...
+
+    def vector_search(
+        self,
+        snapshot_id: str,
+        query_vector: Sequence[float],
+        *,
+        limit: int = 20,
+        document_ids: Sequence[str] | None = None,
+        index_name: str = "national_passage_embedding",
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
     ) -> list[PassageRecord]: ...
 
 
@@ -334,7 +364,7 @@ class Neo4jSearchBackend:
         params.setdefault("snapshot_id", snapshot_id)
         return self._run(
             snapshot_id,
-            lambda transaction: transaction.run(cypher, **params).data(),
+            lambda transaction: transaction.run(cypher, params).data(),
         )
 
     def find_documents_by_number(
@@ -529,6 +559,117 @@ class Neo4jSearchBackend:
         )
         return [_passage_from_row(row, snapshot_id) for row in rows]
 
+    def assert_hybrid_ready(
+        self,
+        snapshot_id: str,
+        spec: EmbeddingSpec | None = None,
+    ) -> None:
+        rows = self._query(
+            snapshot_id,
+            """
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+            RETURN s.profile AS profile,
+                   s.vector_index_name AS index_name,
+                   s.vector_model_version AS model_version,
+                   s.vector_preprocessing AS preprocessing,
+                   s.vector_dimensions AS dimensions
+            """,
+        )
+        if not rows:
+            raise VectorIndexNotReadyError(f"snapshot is not ready: {snapshot_id}")
+        state = rows[0]
+        if state.get("profile") != "hybrid":
+            raise VectorIndexNotReadyError(
+                f"snapshot {snapshot_id} was not published with the hybrid profile"
+            )
+        expected = {
+            "index_name": state.get("index_name"),
+            "model_version": state.get("model_version"),
+            "preprocessing": state.get("preprocessing"),
+            "dimensions": state.get("dimensions"),
+        }
+        if any(value in (None, "") for value in expected.values()):
+            raise VectorIndexNotReadyError(
+                f"snapshot {snapshot_id} lacks hybrid vector index metadata"
+            )
+        if spec is not None:
+            if (
+                str(expected["index_name"]) != spec.index_name
+                or str(expected["model_version"]) != spec.model_version
+                or str(expected["preprocessing"]) != spec.preprocessing
+                or int(expected["dimensions"]) != int(spec.dimensions)
+            ):
+                raise VectorIndexNotReadyError(
+                    "hybrid embedding spec does not match the published snapshot"
+                )
+        index_rows = self._run(
+            snapshot_id,
+            lambda transaction: transaction.run(
+                "SHOW INDEXES YIELD name, state"
+            ).data(),
+        )
+        states = {str(row["name"]): str(row["state"]) for row in index_rows}
+        index_name = str(expected["index_name"])
+        if states.get(index_name) != "ONLINE":
+            raise VectorIndexNotReadyError(
+                f"hybrid vector index {index_name} is not ONLINE"
+            )
+
+    def vector_search(
+        self,
+        snapshot_id: str,
+        query_vector: Sequence[float],
+        *,
+        limit: int = 20,
+        document_ids: Sequence[str] | None = None,
+        index_name: str = "national_passage_embedding",
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+    ) -> list[PassageRecord]:
+        if not query_vector or limit < 1:
+            return []
+        query = (
+            """
+            CALL db.index.vector.queryNodes($index_name, $k, $vector)
+            YIELD node AS c, score
+            MATCH (c)<-[:HAS_CHUNK]-(p:Passage)
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(r:Revision)
+            MATCH (r)<-[:HAS_REVISION]-(d:Document)
+            MATCH (r)-[:HAS_PROVISION]->(pr:Provision)-[:HAS_PASSAGE]->(p)
+            WHERE p.revision_id = c.revision_id
+              AND s.profile = 'hybrid'
+              AND (
+                $model_version IS NULL
+                OR (
+                  c.model_version = $model_version
+                  AND c.preprocessing = $preprocessing
+                  AND c.dimensions = $dimensions
+                )
+              )
+              AND ($document_ids IS NULL OR r.document_id IN $document_ids)
+            """
+            + self._PASSAGE_RETURN
+            + """,
+                   score AS score
+            ORDER BY score DESC, p.passage_id
+            LIMIT $limit
+            """
+        )
+        rows = self._query(
+            snapshot_id,
+            query,
+            index_name=index_name,
+            k=max(int(limit) * 3, int(limit)),
+            vector=[float(item) for item in query_vector],
+            model_version=model_version,
+            preprocessing=preprocessing,
+            dimensions=dimensions,
+            document_ids=list(document_ids) if document_ids is not None else None,
+            limit=int(limit),
+        )
+        return [_passage_from_row(row, snapshot_id) for row in rows]
+
 
 def _specificity_bonus(record: PassageRecord) -> float:
     return {
@@ -612,6 +753,147 @@ def _to_evidence(record: PassageRecord, *, score: float, match_reason: str) -> E
     )
 
 
+def _validate_hybrid_records(
+    snapshot_id: str,
+    records: Sequence[PassageRecord],
+    backend: SearchBackend,
+) -> list[PassageRecord]:
+    if not records:
+        return []
+    best_score: dict[str, float] = {}
+    originals: dict[str, PassageRecord] = {}
+    for record in records:
+        if record.snapshot_id != snapshot_id or not record.passage_id:
+            continue
+        if record.passage_id not in originals or record.score > best_score[record.passage_id]:
+            originals[record.passage_id] = record
+            best_score[record.passage_id] = record.score
+    if not originals:
+        return []
+    fetched = backend.fetch_passages(snapshot_id, list(originals.keys()))
+    authoritative = {
+        record.passage_id: record
+        for record in fetched
+        if record.snapshot_id == snapshot_id
+    }
+    validated: list[PassageRecord] = []
+    for passage_id, original in originals.items():
+        current = authoritative.get(passage_id)
+        if current is None:
+            continue
+        if original.revision_id and current.revision_id != original.revision_id:
+            continue
+        if (
+            original.legal_content_hash
+            and current.legal_content_hash
+            and original.legal_content_hash != current.legal_content_hash
+        ):
+            continue
+        validated.append(replace(current, score=original.score))
+    return validated
+
+
+def _hybrid_candidates(
+    query_text: str,
+    *,
+    snapshot_id: str,
+    backend: SearchBackend,
+    limit: int,
+    document_ids: Sequence[str],
+    provider: EmbeddingProvider,
+    spec: EmbeddingSpec,
+) -> list[tuple[PassageRecord, float, str]]:
+    escaped = escape_lucene_query(query_text)
+    fulltext_hits = backend.fulltext_search(
+        snapshot_id,
+        escaped,
+        limit=max(limit * 3, 20),
+        document_ids=list(document_ids) if document_ids else None,
+    )
+    query_vector = provider.embed_query(query_text)
+    if len(query_vector) != int(spec.dimensions) or any(
+        not math.isfinite(float(item)) for item in query_vector
+    ):
+        raise VectorIndexError("query embedding does not match the indexed vector dimensions")
+    vector_hits = backend.vector_search(
+        snapshot_id,
+        query_vector,
+        limit=max(limit * 3, 20),
+        document_ids=list(document_ids) if document_ids else None,
+        index_name=spec.index_name,
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=int(spec.dimensions),
+    )
+    fulltext_valid = _validate_hybrid_records(snapshot_id, fulltext_hits, backend)
+    vector_valid = _validate_hybrid_records(snapshot_id, vector_hits, backend)
+    records_by_id: dict[str, PassageRecord] = {}
+    for record in [*fulltext_valid, *vector_valid]:
+        records_by_id.setdefault(record.passage_id, record)
+    fused = rrf_fuse_rankings(
+        fulltext_valid,
+        vector_valid,
+        top_k=max(limit * 2, 20),
+    )
+    results: list[tuple[PassageRecord, float, str]] = []
+    for item in fused:
+        record = records_by_id.get(str(item.uid))
+        if record is None:
+            continue
+        results.append(
+            (
+                record,
+                20.0 + float(item.score) * 1000.0 + _specificity_bonus(record),
+                "hybrid",
+            )
+        )
+    return results
+
+
+def _resolve_hybrid_runtime(
+    *,
+    snapshot_id: str,
+    backend: SearchBackend,
+    store: Any,
+    provider: EmbeddingProvider | None,
+    spec: EmbeddingSpec | None,
+) -> tuple[EmbeddingProvider, EmbeddingSpec]:
+    if not hasattr(backend, "vector_search"):
+        raise VectorIndexNotReadyError(
+            f"hybrid search is not ready for snapshot {snapshot_id}: backend lacks vector search"
+        )
+    record = None
+    if store is not None and hasattr(store, "get_snapshot_vector_index"):
+        record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+    provider_spec = getattr(provider, "spec", None) if provider is not None else None
+    effective_spec = spec or provider_spec
+    if effective_spec is None and record is not None:
+        effective_spec = embedding_spec_from_index_record(record)
+    if effective_spec is None:
+        effective_spec = embedding_spec_from_env()
+    if store is not None and hasattr(store, "get_snapshot_vector_index") and record is None:
+        raise VectorIndexNotReadyError(
+            f"hybrid index is not ready for snapshot {snapshot_id}: missing vector metadata"
+        )
+    if record is not None:
+        recorded = embedding_spec_from_index_record(record)
+        if (
+            recorded.model_version != effective_spec.model_version
+            or recorded.preprocessing != effective_spec.preprocessing
+            or int(recorded.dimensions) != int(effective_spec.dimensions)
+            or recorded.index_name != effective_spec.index_name
+        ):
+            raise VectorIndexNotReadyError(
+                "hybrid embedding spec does not match the snapshot vector index"
+            )
+    assert_ready = getattr(backend, "assert_hybrid_ready", None)
+    if callable(assert_ready):
+        assert_ready(snapshot_id, spec=effective_spec)
+    if provider is None:
+        provider = create_local_embedding_provider(effective_spec)
+    return provider, effective_spec
+
+
 def _search_impl(
     query: str,
     *,
@@ -621,12 +903,28 @@ def _search_impl(
     backend: SearchBackend,
     limit: int,
     document_id: str | None,
+    search_mode: str = "fulltext",
+    embedding_provider: EmbeddingProvider | None = None,
+    embedding_spec: EmbeddingSpec | None = None,
+    store: Any = None,
 ) -> list[Evidence]:
     del as_of  # Lookup search returns content evidence without legal-effect conclusions.
+    if search_mode not in {"fulltext", "hybrid"}:
+        raise ValueError("search_mode must be fulltext or hybrid")
     query_text = (query or "").strip()
     if not query_text:
         return []
     backend.ensure_ready(snapshot_id)
+    hybrid_provider: EmbeddingProvider | None = None
+    hybrid_spec: EmbeddingSpec | None = None
+    if search_mode == "hybrid":
+        hybrid_provider, hybrid_spec = _resolve_hybrid_runtime(
+            snapshot_id=snapshot_id,
+            backend=backend,
+            store=store,
+            provider=embedding_provider,
+            spec=embedding_spec,
+        )
     query_tokens = _tokens(query_text)
     numbers = extract_document_numbers(query_text)
     normalized_numbers = {
@@ -698,7 +996,28 @@ def _search_impl(
 
     fulltext_hits: list[PassageRecord] = []
     if not coordinate_hits:
-        if document_ids:
+        if search_mode == "hybrid":
+            assert hybrid_provider is not None and hybrid_spec is not None
+            for record, base, reason in _hybrid_candidates(
+                query_text,
+                snapshot_id=snapshot_id,
+                backend=backend,
+                limit=limit,
+                document_ids=document_ids,
+                provider=hybrid_provider,
+                spec=hybrid_spec,
+            ):
+                add(record, base, reason)
+            if not candidates and document_ids:
+                for target_doc_id in document_ids:
+                    per_doc = backend.passages_for_documents(
+                        snapshot_id,
+                        [target_doc_id],
+                        limit=max(2, min(limit, 5)),
+                    )
+                    for record in per_doc:
+                        add(record, 10.0, "document_number")
+        elif document_ids:
             escaped = escape_lucene_query(query_text)
             fulltext_hits = backend.fulltext_search(
                 snapshot_id,
@@ -807,8 +1126,10 @@ def search(
     store: Any = None,
     document_id: str | None = None,
     limit: int = 10,
+    search_mode: str = "fulltext",
+    embedding_provider: EmbeddingProvider | None = None,
+    embedding_spec: EmbeddingSpec | None = None,
 ) -> list[Evidence]:
-    del store
     owns_driver = False
     if backend is None:
         config = load_national_config()
@@ -824,6 +1145,10 @@ def search(
             backend=backend,
             limit=limit,
             document_id=document_id,
+            search_mode=search_mode,
+            embedding_provider=embedding_provider,
+            embedding_spec=embedding_spec,
+            store=store,
         )
     finally:
         if owns_driver:

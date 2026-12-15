@@ -11,13 +11,15 @@ import json
 import logging
 import os
 import sqlite3
+import struct
 import uuid
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from legal_scraper.national.source import (
+    NationalError,
     SearchPage,
     SourceRecord,
     classify_date_bucket,
@@ -29,7 +31,11 @@ from legal_scraper.national.source import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+
+
+class SyncWriterBusyError(NationalError):
+    """Another process currently owns the single sync writer lease."""
 
 
 def default_data_dir() -> Path:
@@ -554,6 +560,88 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             "CREATE INDEX idx_review_items_status ON review_items(status, kind)",
             "CREATE INDEX idx_review_decisions_rule ON review_decisions(rule_id, status)",
             "CREATE INDEX idx_applicability_rules_document ON applicability_rules(document_id, target_document_number)",
+        ),
+    ),
+    (
+        5,
+        (
+            """
+            CREATE TABLE embedding_vectors (
+                vector_key TEXT PRIMARY KEY,
+                input_hash TEXT NOT NULL,
+                preprocessing TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                vector_blob BLOB NOT NULL,
+                byte_size INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE vector_chunks (
+                chunk_id TEXT NOT NULL,
+                vector_key TEXT NOT NULL,
+                passage_id TEXT NOT NULL,
+                revision_id TEXT NOT NULL,
+                document_id TEXT,
+                chunk_index INTEGER NOT NULL,
+                structural_path TEXT NOT NULL,
+                start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                input_hash TEXT NOT NULL,
+                chunking_version TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (chunk_id, vector_key),
+                FOREIGN KEY (vector_key) REFERENCES embedding_vectors(vector_key)
+            )
+            """,
+            "CREATE INDEX idx_vector_chunks_revision ON vector_chunks(revision_id, vector_key)",
+            "CREATE INDEX idx_vector_chunks_passage ON vector_chunks(passage_id)",
+            """
+            CREATE TABLE snapshot_vector_indexes (
+                snapshot_id TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'hybrid',
+                model_name TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                preprocessing TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                chunking_version TEXT NOT NULL,
+                index_name TEXT NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                passage_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (
+                    snapshot_id,
+                    model_version,
+                    preprocessing,
+                    dimensions,
+                    chunking_version
+                )
+            )
+            """,
+            """
+            CREATE TABLE sync_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE sync_runs (
+                sync_id TEXT PRIMARY KEY,
+                writer_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'running',
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                plan_json TEXT NOT NULL DEFAULT '{}',
+                summary_json TEXT NOT NULL DEFAULT '{}',
+                error TEXT,
+                last_successful_sync TEXT
+            )
+            """,
+            "CREATE INDEX idx_sync_runs_status ON sync_runs(status, finished_at)",
         ),
     ),
 ]
@@ -3094,3 +3182,877 @@ class NationalStore:
                 (timestamp, *params),
             )
         return {"decision_ids": decision_ids, "rule_ids": sorted(rule_ids)}
+
+    # ── Vectors and hybrid indexing ───────────────────────────────────────
+
+    @staticmethod
+    def pack_vector(vector: Sequence[float], dimensions: int) -> bytes:
+        values = [float(item) for item in vector]
+        if dimensions < 1 or len(values) != dimensions:
+            raise ValueError(
+                f"vector must have exactly {dimensions} dimensions, got {len(values)}"
+            )
+        return struct.pack(f"<{dimensions}f", *values)
+
+    @staticmethod
+    def unpack_vector(blob: bytes, dimensions: int) -> list[float]:
+        if dimensions < 1:
+            raise ValueError("dimensions must be >= 1")
+        expected_size = dimensions * 4
+        if len(blob) != expected_size:
+            raise ValueError(
+                f"packed vector size mismatch: expected {expected_size}, got {len(blob)}"
+            )
+        return list(struct.unpack(f"<{dimensions}f", blob))
+
+    def save_embedding_vector(
+        self,
+        *,
+        vector_key: str,
+        input_hash: str,
+        preprocessing: str,
+        model_version: str,
+        dimensions: int,
+        vector: Sequence[float],
+        now: datetime | None = None,
+    ) -> bool:
+        packed = self.pack_vector(vector, int(dimensions))
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO embedding_vectors(
+                    vector_key, input_hash, preprocessing, model_version,
+                    dimensions, vector_blob, byte_size, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    vector_key,
+                    input_hash,
+                    preprocessing,
+                    model_version,
+                    int(dimensions),
+                    packed,
+                    len(packed),
+                    timestamp,
+                ),
+            )
+            if cursor.rowcount > 0:
+                return True
+            existing = connection.execute(
+                """
+                SELECT input_hash, preprocessing, model_version, dimensions, vector_blob
+                FROM embedding_vectors WHERE vector_key = ?
+                """,
+                (vector_key,),
+            ).fetchone()
+        if existing is None:
+            raise ValueError("embedding vector insert failed")
+        if (
+            existing["input_hash"] != input_hash
+            or existing["preprocessing"] != preprocessing
+            or existing["model_version"] != model_version
+            or int(existing["dimensions"]) != int(dimensions)
+            or bytes(existing["vector_blob"]) != packed
+        ):
+            raise ValueError(f"embedding vector conflict for key {vector_key}")
+        return False
+
+    def get_embedding_vector(self, vector_key: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM embedding_vectors WHERE vector_key = ?",
+                (vector_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = dict(row)
+        blob = bytes(payload.pop("vector_blob"))
+        payload["vector"] = self.unpack_vector(blob, int(payload["dimensions"]))
+        payload["vector_blob"] = blob
+        return payload
+
+    def count_embedding_vectors(
+        self,
+        *,
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+    ) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if model_version is not None:
+            clauses.append("model_version = ?")
+            params.append(model_version)
+        if preprocessing is not None:
+            clauses.append("preprocessing = ?")
+            params.append(preprocessing)
+        if dimensions is not None:
+            clauses.append("dimensions = ?")
+            params.append(int(dimensions))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._connect() as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) AS total FROM embedding_vectors{where}",
+                tuple(params),
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def vector_storage_bytes(self) -> int:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(SUM(byte_size), 0) AS total FROM embedding_vectors"
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def save_vector_chunk(
+        self,
+        *,
+        chunk_id: str,
+        vector_key: str,
+        passage_id: str,
+        revision_id: str,
+        document_id: str | None,
+        chunk_index: int,
+        structural_path: str,
+        start_offset: int,
+        end_offset: int,
+        text: str,
+        input_hash: str,
+        chunking_version: str = "",
+        now: datetime | None = None,
+    ) -> bool:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO vector_chunks(
+                    chunk_id, vector_key, passage_id, revision_id, document_id,
+                    chunk_index, structural_path, start_offset, end_offset,
+                    text, input_hash, chunking_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    chunk_id,
+                    vector_key,
+                    passage_id,
+                    revision_id,
+                    document_id,
+                    int(chunk_index),
+                    structural_path,
+                    int(start_offset),
+                    int(end_offset),
+                    text,
+                    input_hash,
+                    chunking_version,
+                    timestamp,
+                ),
+            )
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def _vector_filters(
+        *,
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+        chunking_version: str | None = None,
+    ) -> tuple[list[str], list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if model_version is not None:
+            clauses.append("ev.model_version = ?")
+            params.append(model_version)
+        if preprocessing is not None:
+            clauses.append("ev.preprocessing = ?")
+            params.append(preprocessing)
+        if dimensions is not None:
+            clauses.append("ev.dimensions = ?")
+            params.append(int(dimensions))
+        if chunking_version is not None:
+            clauses.append("vc.chunking_version = ?")
+            params.append(chunking_version)
+        return clauses, params
+
+    def _vector_chunk_rows(
+        self,
+        extra_clauses: Sequence[str],
+        extra_params: Sequence[Any],
+        *,
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+        chunking_version: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["ev.input_hash = vc.input_hash", *extra_clauses]
+        params = list(extra_params)
+        filter_clauses, filter_params = self._vector_filters(
+            model_version=model_version,
+            preprocessing=preprocessing,
+            dimensions=dimensions,
+            chunking_version=chunking_version,
+        )
+        clauses.extend(filter_clauses)
+        params.extend(filter_params)
+        query = f"""
+            SELECT vc.*, ev.model_version, ev.preprocessing, ev.dimensions,
+                   ev.vector_blob, ev.byte_size, ev.created_at AS vector_created_at
+            FROM vector_chunks vc
+            JOIN embedding_vectors ev ON ev.vector_key = vc.vector_key
+            WHERE {' AND '.join(clauses)}
+            ORDER BY vc.revision_id, vc.chunk_index, vc.chunk_id, ev.model_version
+        """
+        with self._connect() as connection:
+            rows = connection.execute(query, tuple(params)).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            payload = dict(row)
+            blob = bytes(payload.pop("vector_blob"))
+            payload["vector"] = self.unpack_vector(blob, int(payload["dimensions"]))
+            result.append(payload)
+        return result
+
+    def list_vector_chunks_for_revision(
+        self,
+        revision_id: str,
+        *,
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+        chunking_version: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._vector_chunk_rows(
+            ["vc.revision_id = ?"],
+            [revision_id],
+            model_version=model_version,
+            preprocessing=preprocessing,
+            dimensions=dimensions,
+            chunking_version=chunking_version,
+        )
+
+    def list_vector_chunks_for_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+        chunking_version: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._vector_chunk_rows(
+            [
+                "vc.revision_id IN ("
+                "SELECT revision_id FROM snapshot_revisions WHERE snapshot_id = ?"
+                ")"
+            ],
+            [snapshot_id],
+            model_version=model_version,
+            preprocessing=preprocessing,
+            dimensions=dimensions,
+            chunking_version=chunking_version,
+        )
+
+    def count_vector_chunks(self, revision_id: str | None = None) -> int:
+        with self._connect() as connection:
+            if revision_id is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM vector_chunks"
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM vector_chunks WHERE revision_id = ?",
+                    (revision_id,),
+                ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def save_snapshot_vector_index(
+        self,
+        snapshot_id: str,
+        *,
+        mode: str,
+        model_name: str,
+        model_version: str,
+        preprocessing: str,
+        dimensions: int,
+        chunking_version: str,
+        index_name: str,
+        chunk_count: int,
+        passage_count: int,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO snapshot_vector_indexes(
+                    snapshot_id, mode, model_name, model_version, preprocessing,
+                    dimensions, chunking_version, index_name, chunk_count,
+                    passage_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(
+                    snapshot_id, model_version, preprocessing, dimensions, chunking_version
+                ) DO UPDATE SET
+                    mode = excluded.mode,
+                    model_name = excluded.model_name,
+                    index_name = excluded.index_name,
+                    chunk_count = excluded.chunk_count,
+                    passage_count = excluded.passage_count,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    snapshot_id,
+                    mode,
+                    model_name,
+                    model_version,
+                    preprocessing,
+                    int(dimensions),
+                    chunking_version,
+                    index_name,
+                    int(chunk_count),
+                    int(passage_count),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+
+    def get_snapshot_vector_index(
+        self,
+        snapshot_id: str,
+        *,
+        mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            if mode is None:
+                row = connection.execute(
+                    """
+                    SELECT * FROM snapshot_vector_indexes
+                    WHERE snapshot_id = ?
+                    ORDER BY updated_at DESC, created_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (snapshot_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    SELECT * FROM snapshot_vector_indexes
+                    WHERE snapshot_id = ? AND mode = ?
+                    ORDER BY updated_at DESC, created_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (snapshot_id, mode),
+                ).fetchone()
+        return self._dict(row)
+
+    def list_snapshot_vector_indexes(self, snapshot_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM snapshot_vector_indexes
+                WHERE snapshot_id = ?
+                ORDER BY created_at, model_version, preprocessing, dimensions
+                """,
+                (snapshot_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ── Sync state, single-writer lease, and runs ──────────────────────────
+
+    def get_sync_state(self, key: str) -> Any | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT value_json FROM sync_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(str(row["value_json"]))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid sync state JSON for {key}") from exc
+
+    def set_sync_state(
+        self,
+        key: str,
+        value: Any,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO sync_state(key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False, sort_keys=True), timestamp),
+            )
+
+    def acquire_sync_writer(
+        self,
+        writer_id: str,
+        *,
+        now: datetime | None = None,
+        lease_seconds: int = 3600,
+    ) -> None:
+        cleaned = str(writer_id).strip()
+        if not cleaned:
+            raise ValueError("writer_id must be non-empty")
+        if lease_seconds < 1:
+            raise ValueError("lease_seconds must be >= 1")
+        base = now or datetime.now(timezone.utc)
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=timezone.utc)
+        base = base.astimezone(timezone.utc)
+        timestamp = base.isoformat()
+        expires_at = (base + timedelta(seconds=lease_seconds)).isoformat()
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT value_json FROM sync_state WHERE key = 'writer_lock'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    current = json.loads(str(row["value_json"]))
+                except json.JSONDecodeError as exc:
+                    raise ValueError("invalid sync writer lock state") from exc
+                current_expiry = str(current.get("expires_at") or "")
+                if current_expiry and current_expiry > timestamp:
+                    raise SyncWriterBusyError(
+                        f"sync writer lease is held by {current.get('writer_id')}"
+                    )
+            payload = {
+                "writer_id": cleaned,
+                "acquired_at": timestamp,
+                "expires_at": expires_at,
+            }
+            connection.execute(
+                """
+                INSERT INTO sync_state(key, value_json, updated_at)
+                VALUES ('writer_lock', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(payload, ensure_ascii=False, sort_keys=True), timestamp),
+            )
+
+    def release_sync_writer(self, writer_id: str, *, now: datetime | None = None) -> bool:
+        del now
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT value_json FROM sync_state WHERE key = 'writer_lock'"
+            ).fetchone()
+            if row is None:
+                return False
+            try:
+                current = json.loads(str(row["value_json"]))
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid sync writer lock state") from exc
+            if current.get("writer_id") != writer_id:
+                raise SyncWriterBusyError(
+                    f"sync writer lease is held by {current.get('writer_id')}"
+                )
+            connection.execute("DELETE FROM sync_state WHERE key = 'writer_lock'")
+            return True
+
+    def record_sync_run(
+        self,
+        *,
+        sync_id: str | None = None,
+        writer_id: str = "sync",
+        status: str = "completed",
+        started_at: datetime | str | None = None,
+        finished_at: datetime | str | None = None,
+        plan: Mapping[str, Any] | None = None,
+        summary: Mapping[str, Any] | None = None,
+        error: str | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        sid = sync_id or ("sync_" + uuid.uuid4().hex[:24])
+        if isinstance(started_at, str) and started_at:
+            start_iso = started_at
+        else:
+            start_iso = _utc_now(started_at if isinstance(started_at, datetime) else now)
+        if status == "running":
+            finish_iso = None
+        elif isinstance(finished_at, str) and finished_at:
+            finish_iso = finished_at
+        else:
+            finish_iso = _utc_now(finished_at if isinstance(finished_at, datetime) else now)
+        last_success = finish_iso if status == "completed" else None
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO sync_runs(
+                    sync_id, writer_id, status, started_at, finished_at,
+                    plan_json, summary_json, error, last_successful_sync
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sync_id) DO UPDATE SET
+                    writer_id = excluded.writer_id,
+                    status = excluded.status,
+                    started_at = excluded.started_at,
+                    finished_at = excluded.finished_at,
+                    plan_json = excluded.plan_json,
+                    summary_json = excluded.summary_json,
+                    error = excluded.error,
+                    last_successful_sync = CASE
+                        WHEN excluded.status = 'completed' THEN excluded.last_successful_sync
+                        ELSE sync_runs.last_successful_sync
+                    END
+                """,
+                (
+                    sid,
+                    writer_id,
+                    status,
+                    start_iso,
+                    finish_iso,
+                    json.dumps(dict(plan or {}), ensure_ascii=False, sort_keys=True),
+                    json.dumps(dict(summary or {}), ensure_ascii=False, sort_keys=True),
+                    error,
+                    last_success,
+                ),
+            )
+        return sid
+
+    def finish_sync_run(
+        self,
+        sync_id: str,
+        *,
+        status: str,
+        summary: Mapping[str, Any] | None = None,
+        error: str | None = None,
+        finished_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        finish_iso = _utc_now(finished_at or now)
+        last_success = finish_iso if status == "completed" else None
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE sync_runs
+                SET status = ?, finished_at = ?, summary_json = ?, error = ?,
+                    last_successful_sync = COALESCE(?, last_successful_sync)
+                WHERE sync_id = ?
+                """,
+                (
+                    status,
+                    finish_iso,
+                    json.dumps(dict(summary or {}), ensure_ascii=False, sort_keys=True),
+                    error,
+                    last_success,
+                    sync_id,
+                ),
+            )
+
+    def get_sync_run(self, sync_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM sync_runs WHERE sync_id = ?",
+                (sync_id,),
+            ).fetchone()
+        result = self._dict(row)
+        if result is not None:
+            result["plan"] = json.loads(result.pop("plan_json") or "{}")
+            result["summary"] = json.loads(result.pop("summary_json") or "{}")
+        return result
+
+    def list_sync_runs(
+        self,
+        *,
+        limit: int | None = 50,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT * FROM sync_runs{where} ORDER BY started_at DESC, sync_id DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        with self._connect() as connection:
+            rows = connection.execute(sql, tuple(params)).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            payload = dict(row)
+            payload["plan"] = json.loads(payload.pop("plan_json") or "{}")
+            payload["summary"] = json.loads(payload.pop("summary_json") or "{}")
+            results.append(payload)
+        return results
+
+    def latest_successful_sync(self) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT finished_at FROM sync_runs
+                WHERE status = 'completed' AND finished_at IS NOT NULL
+                ORDER BY finished_at DESC, sync_id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+        return str(row["finished_at"]) if row is not None else None
+
+    def source_ids_between(
+        self,
+        source: str,
+        start: date,
+        end: date,
+    ) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT source_id FROM source_records
+                WHERE source = ? AND issue_date IS NOT NULL
+                  AND issue_date >= ? AND issue_date <= ?
+                ORDER BY source_id
+                """,
+                (source, start.isoformat(), end.isoformat()),
+            ).fetchall()
+        return [str(row["source_id"]) for row in rows]
+
+    def list_source_records(self, source: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            if source is None:
+                rows = connection.execute(
+                    "SELECT * FROM source_records ORDER BY source, source_id"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM source_records
+                    WHERE source = ?
+                    ORDER BY source_id
+                    """,
+                    (source,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def corpus_coverage_counts(self) -> dict[str, Any]:
+        with self._connect() as connection:
+            source_ids = int(
+                connection.execute(
+                    "SELECT COUNT(*) AS total FROM source_documents"
+                ).fetchone()["total"]
+            )
+            resolved_documents = int(
+                connection.execute("SELECT COUNT(*) AS total FROM documents").fetchone()["total"]
+            )
+            documents_with_fulltext = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) AS total FROM documents d
+                    WHERE EXISTS (
+                        SELECT 1 FROM source_documents sd
+                        JOIN source_records sr
+                          ON sr.source = sd.source AND sr.source_id = sd.source_id
+                        WHERE sd.document_id = d.document_id
+                          AND sr.fetch_status = 'fetched'
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM parsed_revisions pr
+                        JOIN spans s ON s.revision_id = pr.revision_id
+                        WHERE pr.document_id = d.document_id
+                    )
+                    """
+                ).fetchone()["total"]
+            )
+            documents_with_searchable_passages = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(DISTINCT pr.document_id) AS total
+                    FROM parsed_revisions pr
+                    JOIN spans s ON s.revision_id = pr.revision_id
+                    WHERE pr.document_id IS NOT NULL
+                      AND COALESCE(s.review_required, 0) = 0
+                    """
+                ).fetchone()["total"]
+            )
+            total_rules = int(
+                connection.execute(
+                    "SELECT COUNT(*) AS total FROM applicability_rules"
+                ).fetchone()["total"]
+            )
+            approved_rules = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) AS total FROM applicability_rules ar
+                    WHERE ar.review_status = 'approved'
+                      AND EXISTS (
+                          SELECT 1 FROM review_decisions d
+                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
+                            AND d.decision = 'approved'
+                            AND d.decision_role = 'source_maintainer'
+                      )
+                      AND EXISTS (
+                          SELECT 1 FROM review_decisions d
+                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
+                            AND d.decision = 'approved'
+                            AND d.decision_role = 'legal_reviewer'
+                      )
+                    """
+                ).fetchone()["total"]
+            )
+            documents_with_reviewed_applicability = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(DISTINCT ar.document_id) AS total
+                    FROM applicability_rules ar
+                    WHERE ar.document_id IS NOT NULL
+                      AND ar.review_status = 'approved'
+                      AND EXISTS (
+                          SELECT 1 FROM review_decisions d
+                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
+                            AND d.decision = 'approved'
+                            AND d.decision_role = 'source_maintainer'
+                      )
+                      AND EXISTS (
+                          SELECT 1 FROM review_decisions d
+                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
+                            AND d.decision = 'approved'
+                            AND d.decision_role = 'legal_reviewer'
+                      )
+                    """
+                ).fetchone()["total"]
+            )
+            searchable_passages = int(
+                connection.execute(
+                    "SELECT COUNT(*) AS total FROM spans WHERE COALESCE(review_required, 0) = 0"
+                ).fetchone()["total"]
+            )
+            total_spans = int(
+                connection.execute("SELECT COUNT(*) AS total FROM spans").fetchone()["total"]
+            )
+            embedding_vectors = int(
+                connection.execute(
+                    "SELECT COUNT(*) AS total FROM embedding_vectors"
+                ).fetchone()["total"]
+            )
+            vector_bytes = int(
+                connection.execute(
+                    "SELECT COALESCE(SUM(byte_size), 0) AS total FROM embedding_vectors"
+                ).fetchone()["total"]
+            )
+            vector_documents = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(DISTINCT vc.document_id) AS total
+                    FROM vector_chunks vc
+                    WHERE vc.document_id IS NOT NULL
+                    """
+                ).fetchone()["total"]
+            )
+        return {
+            "source_ids": source_ids,
+            "resolved_documents": resolved_documents,
+            "documents_with_fulltext": documents_with_fulltext,
+            "documents_with_searchable_passages": documents_with_searchable_passages,
+            "documents_with_reviewed_applicability": documents_with_reviewed_applicability,
+            "approved_rules": approved_rules,
+            "total_rules": total_rules,
+            "searchable_passages": searchable_passages,
+            "total_spans": total_spans,
+            "embedding_vectors": embedding_vectors,
+            "vector_bytes": vector_bytes,
+            "documents_with_vectors": vector_documents,
+        }
+
+    def corpus_breakdown_counts(self) -> dict[str, Any]:
+        with self._connect() as connection:
+            by_year = {
+                str(row["bucket"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT COALESCE(substr(issue_date, 1, 4), 'unknown') AS bucket,
+                           COUNT(*) AS total
+                    FROM documents
+                    GROUP BY bucket
+                    """
+                ).fetchall()
+            }
+            by_doc_type = {
+                str(row["bucket"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT COALESCE(doc_type, 'unknown') AS bucket, COUNT(*) AS total
+                    FROM documents GROUP BY bucket
+                    """
+                ).fetchall()
+            }
+            by_effect_status = {
+                str(row["bucket"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT COALESCE(effect_status, 'unknown') AS bucket, COUNT(*) AS total
+                    FROM documents GROUP BY bucket
+                    """
+                ).fetchall()
+            }
+            by_level = {
+                str(row["bucket"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT
+                        CASE
+                            WHEN lower(COALESCE(d.level, '')) IN ('central', 'local')
+                                THEN lower(d.level)
+                            WHEN EXISTS (
+                                SELECT 1 FROM document_regions dr
+                                WHERE dr.document_id = d.document_id
+                            ) THEN 'local'
+                            WHEN EXISTS (
+                                SELECT 1 FROM document_organs o
+                                WHERE o.document_id = d.document_id
+                                  AND (
+                                    lower(o.organ_name) LIKE '%tỉnh%'
+                                    OR lower(o.organ_name) LIKE '%tinh%'
+                                    OR lower(o.organ_name) LIKE '%thành phố%'
+                                    OR lower(o.organ_name) LIKE '%thanh pho%'
+                                    OR lower(o.organ_name) LIKE '%ubnd%'
+                                    OR lower(o.organ_name) LIKE '%hội đồng nhân dân%'
+                                    OR lower(o.organ_name) LIKE '%hoi dong nhan dan%'
+                                  )
+                            ) THEN 'local'
+                            WHEN EXISTS (
+                                SELECT 1 FROM document_organs o
+                                WHERE o.document_id = d.document_id
+                            ) THEN 'central'
+                            ELSE 'unknown'
+                        END AS bucket,
+                        COUNT(DISTINCT d.document_id) AS total
+                    FROM documents d
+                    GROUP BY bucket
+                    """
+                ).fetchall()
+            }
+            by_source: dict[str, int] = {}
+            for row in connection.execute(
+                """
+                SELECT sd.source AS bucket, COUNT(DISTINCT sd.document_id) AS total
+                FROM source_documents sd
+                GROUP BY sd.source
+                """
+            ).fetchall():
+                by_source[str(row["bucket"])] = int(row["total"])
+            by_field = {
+                str(row["field_name"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT field_name, COUNT(DISTINCT document_id) AS total
+                    FROM document_fields
+                    GROUP BY field_name
+                    """
+                ).fetchall()
+            }
+        return {
+            "by_source": by_source,
+            "by_year": by_year,
+            "by_level": by_level,
+            "by_doc_type": by_doc_type,
+            "by_effect_status": by_effect_status,
+            "by_field": by_field,
+        }

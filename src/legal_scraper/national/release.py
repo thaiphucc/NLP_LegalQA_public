@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from legal_scraper.national.graph import (
+    ALLOWED_PROFILES,
     GraphConfigError,
     GraphPublisher,
     ImportReport,
@@ -25,6 +26,7 @@ from legal_scraper.national.graph import (
 )
 from legal_scraper.national.source import NationalError
 from legal_scraper.national.store import NationalStore
+from legal_scraper.national.vectors import snapshot_hybrid_manifest_data
 
 
 logger = logging.getLogger(__name__)
@@ -36,6 +38,7 @@ EDGE_NAMES = (
     "revision_provision",
     "provision_parent",
     "provision_passage",
+    "passage_chunk",
     "source_document_map",
     "source_document_revision",
     "document_organization",
@@ -144,6 +147,7 @@ def _finalize_edges(edges: dict[str, list[dict[str, Any]]]) -> dict[str, list[di
         "revision_provision": ("revision_id", "provision_id"),
         "provision_parent": ("parent_provision_id", "child_provision_id"),
         "provision_passage": ("provision_id", "passage_id"),
+        "passage_chunk": ("passage_id", "chunk_id"),
         "source_document_map": ("source_key", "document_id"),
         "source_document_revision": ("source_key", "revision_id"),
         "document_organization": ("document_id", "organ_key"),
@@ -164,7 +168,7 @@ def _expected_counts(graph: Mapping[str, Any]) -> dict[str, Any]:
     revision_organ_keys = {edge["organ_key"] for edge in edges["revision_organization"]}
     revision_field_keys = {edge["field_key"] for edge in edges["revision_field"]}
     revision_region_keys = {edge["region_key"] for edge in edges["revision_region"]}
-    return {
+    counts = {
         "documents": len(graph["documents"]),
         "revisions": len(graph["revisions"]),
         "provisions": len(graph["provisions"]),
@@ -176,6 +180,9 @@ def _expected_counts(graph: Mapping[str, Any]) -> dict[str, Any]:
         "unresolved_references": len(graph["unresolved_references"]),
         "relationships": {name: len(edges[name]) for name in EDGE_NAMES},
     }
+    if "passage_chunks" in graph:
+        counts["passage_chunks"] = len(graph["passage_chunks"])
+    return counts
 
 
 def build_manifest(
@@ -184,6 +191,8 @@ def build_manifest(
     *,
     profile: str = "fulltext",
 ) -> dict[str, Any]:
+    if profile not in ALLOWED_PROFILES:
+        raise ValueError(f"unsupported national publish profile: {profile}")
     snapshot = store.get_snapshot(snapshot_id)
     if snapshot is None:
         raise ReleaseManifestError(f"unknown snapshot: {snapshot_id}")
@@ -497,6 +506,56 @@ def build_manifest(
                     }
 
     ordered_revisions = [revisions[key] for key in sorted(revisions)]
+    vector_index: dict[str, Any] | None = None
+    chunk_rows: list[dict[str, Any]] = []
+    if profile == "hybrid":
+        vector_index, chunks = snapshot_hybrid_manifest_data(store, snapshot_id)
+        for chunk in sorted(
+            chunks,
+            key=lambda item: (
+                str(item["revision_id"]),
+                str(item["passage_id"]),
+                int(item["chunk_index"]),
+                str(item["chunk_id"]),
+            ),
+        ):
+            passage_id = str(chunk["passage_id"])
+            revision_id = str(chunk["revision_id"])
+            if passage_id not in passages:
+                raise ReleaseManifestError(
+                    f"vector chunk references unknown passage: {passage_id}"
+                )
+            if str(passages[passage_id]["revision_id"]) != revision_id:
+                raise ReleaseManifestError(
+                    f"vector chunk revision mismatch for passage: {passage_id}"
+                )
+            row = {
+                "chunk_id": str(chunk["chunk_id"]),
+                "passage_id": passage_id,
+                "revision_id": revision_id,
+                "document_id": chunk.get("document_id"),
+                "chunk_index": int(chunk["chunk_index"]),
+                "structural_path": str(chunk["structural_path"]),
+                "start_offset": int(chunk["start_offset"]),
+                "end_offset": int(chunk["end_offset"]),
+                "text": str(chunk["text"]),
+                "vector_key": str(chunk["vector_key"]),
+                "model_version": str(chunk["model_version"]),
+                "preprocessing": str(chunk["preprocessing"]),
+                "dimensions": int(chunk["dimensions"]),
+                "chunking_version": str(chunk["chunking_version"]),
+                "embedding": [float(value) for value in chunk["vector"]],
+            }
+            chunk_rows.append(row)
+            _edge(
+                edges,
+                "passage_chunk",
+                {
+                    "passage_id": passage_id,
+                    "chunk_id": row["chunk_id"],
+                    "revision_id": revision_id,
+                },
+            )
     graph = {
         "documents": [documents[key] for key in sorted(documents)],
         "source_documents": [source_documents[key] for key in sorted(source_documents)],
@@ -529,6 +588,8 @@ def build_manifest(
         "edges": _finalize_edges(edges),
         "unresolved_references": [unresolved[key] for key in sorted(unresolved)],
     }
+    if profile == "hybrid":
+        graph["passage_chunks"] = chunk_rows
     manifest = {
         "manifest_version": MANIFEST_VERSION,
         "snapshot_id": snapshot_id,
@@ -539,6 +600,8 @@ def build_manifest(
         "graph": graph,
         "expected_counts": _expected_counts(graph),
     }
+    if vector_index is not None:
+        manifest["vector_index"] = vector_index
     return manifest
 
 
@@ -591,6 +654,36 @@ def verify_manifest(store: NationalStore, manifest: Mapping[str, Any]) -> None:
             raise ReleaseManifestError(f"manifest provisions do not match catalog spans: {revision_id}")
         if passages_by_revision.get(revision_id, set()) != span_ids:
             raise ReleaseManifestError(f"manifest passages do not match catalog spans: {revision_id}")
+    profile = str(manifest.get("profile") or "fulltext")
+    chunks = graph.get("passage_chunks")
+    if profile == "hybrid":
+        vector_index = manifest.get("vector_index")
+        if not isinstance(vector_index, Mapping):
+            raise ReleaseManifestError("hybrid manifest missing vector_index metadata")
+        dimensions = int(vector_index.get("dimensions") or 0)
+        if dimensions < 1:
+            raise ReleaseManifestError("hybrid manifest has invalid vector dimensions")
+        if not isinstance(chunks, list) or not chunks:
+            raise ReleaseManifestError("hybrid manifest missing passage chunks")
+        seen_chunks: set[str] = set()
+        for chunk in chunks:
+            chunk_id = str(chunk.get("chunk_id") or "")
+            passage_id = str(chunk.get("passage_id") or "")
+            revision_id = str(chunk.get("revision_id") or "")
+            if not chunk_id or chunk_id in seen_chunks:
+                raise ReleaseManifestError("hybrid manifest has missing or duplicate chunk_id")
+            seen_chunks.add(chunk_id)
+            if passage_id not in passages_by_revision.get(revision_id, set()):
+                raise ReleaseManifestError(
+                    f"hybrid manifest chunk does not map to a passage: {chunk_id}"
+                )
+            embedding = chunk.get("embedding")
+            if not isinstance(embedding, list) or len(embedding) != dimensions:
+                raise ReleaseManifestError(
+                    f"hybrid manifest chunk has invalid embedding: {chunk_id}"
+                )
+    elif chunks:
+        raise ReleaseManifestError("fulltext manifest must not contain passage chunks")
     expected = _expected_counts(graph)
     if expected != manifest.get("expected_counts"):
         raise ReleaseManifestError("manifest expected counts do not match manifest rows")

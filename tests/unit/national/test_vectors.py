@@ -1,0 +1,770 @@
+"""Acceptance tests for vector indexing, hybrid RRF search, and synthesis guards."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+import pytest
+
+from _search_helpers import LocalSearchBackend
+from legal_scraper.national.__main__ import main
+from legal_scraper.national.answers import (
+    Question,
+    SynthesisProposal,
+    SynthesisPoint,
+    answer,
+)
+from legal_scraper.national.documents import SourceDocument, store_document
+from legal_scraper.national.parse import parse_document, store_parsed_document
+from legal_scraper.national.release import build_manifest, verify_manifest
+from legal_scraper.national.search import PassageRecord, search
+from legal_scraper.national.store import NationalStore
+from legal_scraper.national.vectors import (
+    EmbeddingSpec,
+    VectorIndexNotReadyError,
+    build_vector_index,
+    rrf_fuse_rankings,
+)
+
+
+class FakeEmbeddingProvider:
+    def __init__(self, spec: EmbeddingSpec, *, seed: float = 0.0) -> None:
+        self.spec = spec
+        self.seed = seed
+        self.document_calls: list[list[str]] = []
+        self.query_calls: list[str] = []
+
+    def _vector(self, text: str) -> list[float]:
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        values = []
+        for index in range(self.spec.dimensions):
+            base = (digest[index % len(digest)] / 255.0) * 2.0 - 1.0
+            values.append(base + self.seed + index * 0.001)
+        return values
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        self.document_calls.append(list(texts))
+        return [self._vector(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        self.query_calls.append(text)
+        return self._vector(text)
+
+
+def _spec(model_version: str = "test-model-v1", **overrides: Any) -> EmbeddingSpec:
+    values = {
+        "model_name": "local/test-embedding",
+        "model_version": model_version,
+        "preprocessing": "test-preprocess-v1",
+        "dimensions": 4,
+        "index_name": "national_passage_embedding",
+        "max_chunk_chars": 70,
+        "chunking_version": "test-chunk-v1",
+    }
+    values.update(overrides)
+    return EmbeddingSpec(**values)
+
+
+def _document(
+    content: str,
+    *,
+    source_id: str = "vec-doc-1",
+    document_number: str = "01/2024/QH15",
+    title: str = "Luật thử nghiệm",
+    issue_date: date = date(2020, 1, 1),
+    fields: tuple[str, ...] = ("Giao thông",),
+    regions: tuple[str, ...] = (),
+    organs: tuple[str, ...] = ("Quốc hội",),
+) -> SourceDocument:
+    return SourceDocument(
+        source="phapluat.gov.vn",
+        source_id=source_id,
+        document_number=document_number,
+        title=title,
+        issue_date=issue_date,
+        effect_date=date(2020, 2, 1),
+        doc_group="Văn bản pháp quy",
+        doc_type="Luật",
+        effect_status="Còn hiệu lực",
+        organs=organs,
+        fields=fields,
+        regions=regions,
+        content_html=content,
+        raw_metadata={"docGUId": source_id},
+        source_url=f"https://phapluat.gov.vn/api/legal-documents/detail?docGUId={source_id}&tabName=noidung",
+        readable_url=f"https://phapluat.gov.vn/legal-documents/{source_id}",
+        fetched_at=datetime(2026, 12, 15, tzinfo=timezone.utc),
+    )
+
+
+def _persist_document(store: NationalStore, document: SourceDocument):
+    stored = store_document(store, document)
+    parsed = parse_document(
+        document,
+        document_id=stored.document_id,
+        revision_id=stored.revision_id,
+    )
+    store_parsed_document(store, parsed)
+    return stored, parsed
+
+
+def _snapshot(store: NationalStore, snapshot_id: str, revision_ids: Sequence[str]) -> str:
+    store.create_snapshot(snapshot_id, list(revision_ids))
+    return snapshot_id
+
+
+def _doc_with_two_clauses(store: NationalStore) -> tuple[str, str, str]:
+    document = _document(
+        """
+        <p>Điều 1. Quy định chung</p>
+        <p>1. Alpha alpha nội dung thứ nhất kéo dài để tách đoạn. Câu thứ hai cũng dài thêm để vượt ngưỡng ký tự.</p>
+        <p>2. Beta beta nội dung thứ hai.</p>
+        """
+    )
+    stored, _ = _persist_document(store, document)
+    snapshot_id = _snapshot(store, "snap-1", [stored.revision_id])
+    return snapshot_id, stored.document_id, stored.revision_id
+
+
+def test_structural_chunking_preserves_offsets_and_skips_parent_passages(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    snapshot_id, document_id, revision_id = _doc_with_two_clauses(store)
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+
+    report = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=spec,
+        provider=provider,
+    )
+
+    assert report.mode == "hybrid"
+    assert report.revisions == 1
+    assert report.skipped_parent_passages >= 1
+    assert report.passages_embedded >= 2
+    assert report.computed_vectors >= 1
+    chunks = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=spec.dimensions,
+        chunking_version=spec.chunking_signature,
+    )
+    assert len(chunks) == report.chunks_total
+    long_clause = next(
+        span
+        for span in store.list_spans(revision_id)
+        if span["kind"] == "clause" and span["label"] == "1"
+    )
+    long_chunks = sorted(
+        (chunk for chunk in chunks if chunk["passage_id"] == long_clause["span_id"]),
+        key=lambda item: item["chunk_index"],
+    )
+    assert len(long_chunks) > 1
+    assert [chunk["chunk_index"] for chunk in long_chunks] == list(range(len(long_chunks)))
+    for chunk in long_chunks:
+        assert chunk["passage_id"] == long_clause["span_id"]
+        assert chunk["structural_path"] == long_clause["structural_path"]
+        assert chunk["text"] == long_clause["text"][chunk["start_offset"] : chunk["end_offset"]]
+    assert all(chunk["document_id"] == document_id for chunk in chunks)
+
+
+def test_vector_reuse_and_model_version_change_create_only_new_keys(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    snapshot_id, _, _ = _doc_with_two_clauses(store)
+    spec = _spec("model-v1")
+    provider = FakeEmbeddingProvider(spec)
+
+    first = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=spec,
+        provider=provider,
+    )
+    assert first.computed_vectors == first.unique_vector_keys
+    assert first.chunks_inserted == first.chunks_total
+    assert provider.document_calls
+    chunks_first = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=spec.dimensions,
+        chunking_version=spec.chunking_signature,
+    )
+    vectors_first = {chunk["vector_key"]: chunk["vector"] for chunk in chunks_first}
+
+    provider.document_calls.clear()
+    second = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=spec,
+        provider=provider,
+    )
+    assert second.computed_vectors == 0
+    assert second.reused_vectors == second.chunks_total
+    assert second.chunks_inserted == 0
+    assert provider.document_calls == []
+    chunks_second = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=spec.dimensions,
+        chunking_version=spec.chunking_signature,
+    )
+    assert {chunk["vector_key"] for chunk in chunks_second} == set(vectors_first)
+    assert {chunk["vector_key"]: chunk["vector"] for chunk in chunks_second} == vectors_first
+
+    spec_v2 = _spec("model-v2")
+    provider_v2 = FakeEmbeddingProvider(spec_v2, seed=0.25)
+    third = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=spec_v2,
+        provider=provider_v2,
+    )
+    assert third.computed_vectors == first.unique_vector_keys
+    assert third.unique_vector_keys == first.unique_vector_keys
+    chunks_v2 = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_version=spec_v2.model_version,
+        preprocessing=spec_v2.preprocessing,
+        dimensions=spec_v2.dimensions,
+        chunking_version=spec_v2.chunking_signature,
+    )
+    assert len(chunks_v2) == third.chunks_total
+    assert {chunk["vector_key"] for chunk in chunks_v2}.isdisjoint(vectors_first)
+    assert store.count_embedding_vectors() == first.unique_vector_keys * 2
+    # Old vectors remain available for unchanged snapshot/model combinations.
+    old_chunks = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=spec.dimensions,
+        chunking_version=spec.chunking_signature,
+    )
+    assert len(old_chunks) == len(chunks_first)
+
+    provider_v2.document_calls.clear()
+    fourth = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=spec_v2,
+        provider=provider_v2,
+    )
+    assert fourth.computed_vectors == 0
+    assert fourth.reused_vectors == fourth.chunks_total
+    assert provider_v2.document_calls == []
+
+
+def test_identical_leaf_passages_share_one_embedded_vector(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    document = _document(
+        """
+        <p>Điều 1. Sửa đổi khoản 1 Điều 3 như sau:</p>
+        <p>1. Sửa đổi khoản 1 Điều 3 như sau:</p>
+        <p>"Nội dung thay thế giống hệt."</p>
+        <p>Điều 2. Sửa đổi khoản 1 Điều 4 như sau:</p>
+        <p>1. Sửa đổi khoản 1 Điều 4 như sau:</p>
+        <p>"Nội dung thay thế giống hệt."</p>
+        """,
+        source_id="dup-doc",
+    )
+    stored, parsed = _persist_document(store, document)
+    snapshot_id = _snapshot(store, "snap-dup", [stored.revision_id])
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+
+    report = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=spec,
+        provider=provider,
+    )
+
+    assert report.chunks_total >= 2
+    assert report.unique_vector_keys == 1
+    assert report.computed_vectors == 1
+    assert report.reused_vectors == report.chunks_total - 1
+    chunks = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=spec.dimensions,
+        chunking_version=spec.chunking_signature,
+    )
+    assert {chunk["vector_key"] for chunk in chunks} == {
+        chunk["vector_key"] for chunk in chunks[:1]
+    }
+    assert len({chunk["passage_id"] for chunk in chunks}) >= 2
+
+
+def test_fulltext_mode_needs_no_model_and_hybrid_missing_model_is_not_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = NationalStore(tmp_path)
+    snapshot_id, _, _ = _doc_with_two_clauses(store)
+    spec = _spec()
+
+    fulltext = build_vector_index(store, snapshot_id, mode="fulltext")
+    assert fulltext.mode == "fulltext"
+    assert fulltext.computed_vectors == 0
+    assert store.get_snapshot_vector_index(snapshot_id) is None
+
+    missing_path = tmp_path / "missing-model"
+    monkeypatch.setenv("NATIONAL_VECTOR_MODEL_PATH", str(missing_path))
+    with pytest.raises(VectorIndexNotReadyError):
+        build_vector_index(store, snapshot_id, mode="hybrid", spec=spec)
+    with pytest.raises(VectorIndexNotReadyError):
+        build_manifest(store, snapshot_id, profile="hybrid")
+
+
+def test_hybrid_manifest_contains_reverse_mapped_chunks_and_vector_metadata(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    snapshot_id, _, _ = _doc_with_two_clauses(store)
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+    build_vector_index(store, snapshot_id, mode="hybrid", spec=spec, provider=provider)
+
+    manifest = build_manifest(store, snapshot_id, profile="hybrid")
+    verify_manifest(store, manifest)
+
+    assert manifest["profile"] == "hybrid"
+    assert manifest["vector_index"]["dimensions"] == spec.dimensions
+    assert manifest["vector_index"]["model_version"] == spec.model_version
+    chunks = manifest["graph"]["passage_chunks"]
+    assert chunks
+    assert manifest["expected_counts"]["passage_chunks"] == len(chunks)
+    assert manifest["expected_counts"]["relationships"]["passage_chunk"] == len(chunks)
+    for chunk in chunks:
+        assert len(chunk["embedding"]) == spec.dimensions
+        assert chunk["passage_id"] in {
+            passage["passage_id"] for passage in manifest["graph"]["passages"]
+        }
+    fulltext_manifest = build_manifest(store, snapshot_id, profile="fulltext")
+    assert "passage_chunks" not in fulltext_manifest["graph"]
+    assert "vector_index" not in fulltext_manifest
+
+
+def test_cli_index_requires_explicit_mode_and_reports_fulltext(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = NationalStore(tmp_path)
+    snapshot_id, _, _ = _doc_with_two_clauses(store)
+    exit_code = main(
+        [
+            "index",
+            "--snapshot-id",
+            snapshot_id,
+            "--mode",
+            "fulltext",
+            "--data-dir",
+            str(tmp_path),
+        ]
+    )
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["snapshot_id"] == snapshot_id
+    assert payload["mode"] == "fulltext"
+    assert payload["computed_vectors"] == 0
+    with pytest.raises(SystemExit):
+        main(["index", "--snapshot-id", snapshot_id, "--data-dir", str(tmp_path)])
+
+
+class HybridLocalBackend(LocalSearchBackend):
+    def __init__(
+        self,
+        store: NationalStore,
+        *,
+        vector_plan: dict[str, list[str]] | None = None,
+        extras: dict[str, list[PassageRecord]] | None = None,
+        fetch_overrides: dict[str, PassageRecord] | None = None,
+        hybrid_ready: bool = True,
+    ) -> None:
+        super().__init__(store)
+        self.vector_plan = vector_plan or {}
+        self.extras = extras or {}
+        self.fetch_overrides = fetch_overrides or {}
+        self.hybrid_ready = hybrid_ready
+        self.assert_calls: list[tuple[str, EmbeddingSpec | None]] = []
+        self.vector_calls: list[dict[str, Any]] = []
+
+    def assert_hybrid_ready(self, snapshot_id: str, spec: EmbeddingSpec | None = None) -> None:
+        self.ensure_ready(snapshot_id)
+        self.assert_calls.append((snapshot_id, spec))
+        if not self.hybrid_ready:
+            raise VectorIndexNotReadyError("simulated missing vector index")
+
+    def vector_search(
+        self,
+        snapshot_id: str,
+        query_vector: Sequence[float],
+        *,
+        limit: int = 20,
+        document_ids: Sequence[str] | None = None,
+        index_name: str = "national_passage_embedding",
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+    ) -> list[PassageRecord]:
+        self.ensure_ready(snapshot_id)
+        self.vector_calls.append(
+            {
+                "query_vector": list(query_vector),
+                "document_ids": list(document_ids) if document_ids is not None else None,
+                "index_name": index_name,
+                "model_version": model_version,
+                "preprocessing": preprocessing,
+                "dimensions": dimensions,
+            }
+        )
+        records = list(self._records.get(snapshot_id, []))
+        if document_ids is not None:
+            allowed = set(document_ids)
+            records = [record for record in records if record.document_id in allowed]
+        plan = self.vector_plan.get(snapshot_id)
+        if plan:
+            ranked: list[PassageRecord] = []
+            used: set[str] = set()
+            for marker in plan:
+                for record in records:
+                    if record.passage_id in used:
+                        continue
+                    if marker.casefold() in record.text.casefold():
+                        used.add(record.passage_id)
+                        ranked.append(record)
+            ranked.extend(record for record in records if record.passage_id not in used)
+        else:
+            ranked = sorted(records, key=lambda record: record.passage_id, reverse=True)
+        scored = [
+            replace(record, score=float(len(ranked) - index))
+            for index, record in enumerate(ranked)
+        ]
+        scored.extend(self.extras.get(snapshot_id, []))
+        return scored[:limit]
+
+    def fetch_passages(
+        self,
+        snapshot_id: str,
+        passage_ids: Sequence[str],
+    ) -> list[PassageRecord]:
+        records = super().fetch_passages(snapshot_id, passage_ids)
+        by_id = {record.passage_id: record for record in records}
+        for passage_id in passage_ids:
+            if passage_id in self.fetch_overrides and passage_id not in by_id:
+                by_id[passage_id] = self.fetch_overrides[passage_id]
+        return [by_id[item] for item in passage_ids if item in by_id]
+
+
+def _two_passage_store(tmp_path: Path) -> tuple[NationalStore, str, str]:
+    store = NationalStore(tmp_path)
+    document = _document(
+        """
+        <p>Điều 1. Quy định chung</p>
+        <p>1. Alpha alpha nội dung thứ nhất về người lao động.</p>
+        <p>2. Beta beta nội dung thứ hai về người lao động.</p>
+        """,
+        source_id="hybrid-doc",
+    )
+    stored, _ = _persist_document(store, document)
+    snapshot_id = _snapshot(store, "snap-1", [stored.revision_id])
+    return store, snapshot_id, stored.revision_id
+
+
+def test_hybrid_search_uses_rrf_with_passage_uids_and_explicit_mode(
+    tmp_path: Path,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+    build_vector_index(store, snapshot_id, mode="hybrid", spec=spec, provider=provider)
+    backend = HybridLocalBackend(
+        store,
+        vector_plan={snapshot_id: ["Beta beta", "Alpha alpha"]},
+    )
+
+    results = search(
+        "Alpha alpha",
+        snapshot_id=snapshot_id,
+        backend=backend,
+        store=store,
+        search_mode="hybrid",
+        embedding_provider=provider,
+    )
+
+    assert results
+    assert results[0].text.startswith("1. Alpha alpha")
+    assert any("Beta beta" in item.text for item in results)
+    assert all(item.match_reason == "hybrid" for item in results[:2])
+    assert provider.query_calls == ["Alpha alpha"]
+    assert backend.vector_calls
+    call = backend.vector_calls[0]
+    assert call["model_version"] == spec.model_version
+    assert call["preprocessing"] == spec.preprocessing
+    assert call["dimensions"] == spec.dimensions
+    assert call["index_name"] == spec.index_name
+    assert backend.assert_calls[0][1] == spec
+
+    from types import SimpleNamespace
+
+    fused = rrf_fuse_rankings(
+        [SimpleNamespace(passage_id=results[0].passage_id, kind="clause", score=2.0)],
+        [
+            SimpleNamespace(passage_id=results[1].passage_id, kind="clause", score=2.0),
+            SimpleNamespace(passage_id=results[0].passage_id, kind="clause", score=1.0),
+        ],
+    )
+    assert [item.uid for item in fused] == [results[0].passage_id, results[1].passage_id]
+
+
+def test_hybrid_search_drops_foreign_stale_and_unknown_candidates(
+    tmp_path: Path,
+) -> None:
+    store, snapshot_id, revision_id = _two_passage_store(tmp_path)
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+    build_vector_index(store, snapshot_id, mode="hybrid", spec=spec, provider=provider)
+    records = [
+        record
+        for record in LocalSearchBackend(store)._records[snapshot_id]
+        if record.kind == "clause"
+    ]
+    valid = records[0]
+    stale = replace(
+        valid,
+        passage_id="stale-id",
+        span_id="stale-id",
+        revision_id="old-revision",
+        legal_content_hash="old-hash",
+        text="STALE TEXT",
+        score=99.0,
+    )
+    foreign = replace(
+        valid,
+        passage_id="foreign-id",
+        span_id="foreign-id",
+        snapshot_id="other-snapshot",
+        text="FOREIGN TEXT",
+        score=98.0,
+    )
+    wrong_version = replace(
+        valid,
+        passage_id="wrong-version-id",
+        span_id="wrong-version-id",
+        revision_id="old-revision",
+        legal_content_hash="old-hash",
+        text="WRONG VERSION",
+        score=97.0,
+    )
+    authoritative_wrong = replace(
+        valid,
+        passage_id="wrong-version-id",
+        span_id="wrong-version-id",
+        revision_id=revision_id,
+        legal_content_hash=valid.legal_content_hash,
+        text="AUTHORITATIVE WRONG",
+        score=0.0,
+    )
+    missing = replace(
+        valid,
+        passage_id="missing-id",
+        span_id="missing-id",
+        text="MISSING TEXT",
+        score=96.0,
+    )
+    backend = HybridLocalBackend(
+        store,
+        extras={snapshot_id: [stale, foreign, wrong_version, missing]},
+        fetch_overrides={"wrong-version-id": authoritative_wrong},
+    )
+
+    results = search(
+        "zzz",
+        snapshot_id=snapshot_id,
+        backend=backend,
+        store=store,
+        search_mode="hybrid",
+        embedding_provider=provider,
+    )
+
+    texts = [item.text for item in results]
+    assert valid.text in texts
+    assert "STALE TEXT" not in texts
+    assert "FOREIGN TEXT" not in texts
+    assert "WRONG VERSION" not in texts
+    assert "AUTHORITATIVE WRONG" not in texts
+    assert "MISSING TEXT" not in texts
+    assert all(item.snapshot_id == snapshot_id for item in results)
+
+
+def test_hybrid_search_is_not_ready_when_index_or_model_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+    build_vector_index(store, snapshot_id, mode="hybrid", spec=spec, provider=provider)
+
+    not_ready = HybridLocalBackend(store, hybrid_ready=False)
+    with pytest.raises(VectorIndexNotReadyError):
+        search(
+            "Alpha alpha",
+            snapshot_id=snapshot_id,
+            backend=not_ready,
+            store=store,
+            search_mode="hybrid",
+            embedding_provider=provider,
+        )
+
+    wrong_spec_provider = FakeEmbeddingProvider(_spec("different-model"))
+    with pytest.raises(VectorIndexNotReadyError):
+        search(
+            "Alpha alpha",
+            snapshot_id=snapshot_id,
+            backend=HybridLocalBackend(store),
+            store=store,
+            search_mode="hybrid",
+            embedding_provider=wrong_spec_provider,
+        )
+
+    monkeypatch.setenv("NATIONAL_VECTOR_MODEL_PATH", str(tmp_path / "missing-model"))
+    with pytest.raises(VectorIndexNotReadyError):
+        search(
+            "Alpha alpha",
+            snapshot_id=snapshot_id,
+            backend=HybridLocalBackend(store),
+            store=store,
+            search_mode="hybrid",
+        )
+
+
+class FakeSynthesisModel:
+    def __init__(self, *, alien_only: bool = False, fail: bool = False) -> None:
+        self.alien_only = alien_only
+        self.fail = fail
+        self.calls: list[str] = []
+        self.contexts: list[list[dict[str, Any]]] = []
+
+    def propose(self, query: str, evidence: Sequence[dict[str, Any]]) -> Any:
+        self.calls.append(query)
+        self.contexts.append(list(evidence))
+        if self.fail:
+            raise RuntimeError("simulated model failure")
+        if self.alien_only:
+            return SynthesisProposal(
+                points=(SynthesisPoint(evidence_ids=("alien-id-999",), label="FAKE LABEL"),)
+            )
+        ids = [item["passage_id"] for item in evidence[:2]]
+        return {
+            "points": [
+                {"evidence_ids": [ids[0], "alien-id-999"], "label": "FAKE LABEL"},
+                {"evidence_ids": ids[1:], "label": "FAKE GROUP"},
+            ],
+            "summary": "FAKE GENERATED SOURCE TEXT",
+        }
+
+
+def test_synthesis_accepts_only_fetched_ids_and_quotes_warehouse_text(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    document = _document(
+        """
+        <p>Điều 1. Giải thích từ ngữ</p>
+        <p>1. Người lao động là người làm việc theo hợp đồng lao động.</p>
+        <p>2. Người lao động thể thao gồm huấn luyện viên và vận động viên.</p>
+        """,
+        source_id="synth-doc",
+    )
+    stored, _ = _persist_document(store, document)
+    snapshot_id = _snapshot(store, "snap-1", [stored.revision_id])
+    backend = LocalSearchBackend(store)
+    model = FakeSynthesisModel()
+
+    result = answer(
+        Question(
+            query="Luật 01/2024/QH15 quy định gì về người lao động?",
+            mode="lookup",
+        ),
+        store=store,
+        backend=backend,
+        snapshot_id=snapshot_id,
+        synthesis_model=model,
+    )
+
+    assert result.status == "quoted"
+    assert result.answer is not None
+    assert model.calls == ["Luật 01/2024/QH15 quy định gì về người lao động?"]
+    assert model.contexts and model.contexts[0]
+    assert "FAKE GENERATED SOURCE TEXT" not in result.answer
+    assert "FAKE LABEL" not in result.answer
+    assert "alien-id-999" not in result.answer
+    assert result.citations
+    for citation in result.citations:
+        assert citation.status == "valid"
+        assert citation.quote
+        assert citation.quote in result.answer
+
+    alien_only = FakeSynthesisModel(alien_only=True)
+    alien_result = answer(
+        Question(
+            query="Luật 01/2024/QH15 quy định gì về người lao động?",
+            mode="lookup",
+        ),
+        store=store,
+        backend=backend,
+        snapshot_id=snapshot_id,
+        synthesis_model=alien_only,
+    )
+    assert alien_result.status == "insufficient_evidence"
+    assert alien_result.reason == "synthesis_no_valid_evidence_ids"
+    assert alien_result.citations == ()
+    assert alien_result.answer is None
+
+
+def test_synthesis_model_cannot_decide_applicability(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    document = _document(
+        "<p>Điều 1. Phạm vi</p><p>Quy định này áp dụng cho tổ chức, cá nhân.</p>",
+        source_id="app-doc",
+    )
+    stored, _ = _persist_document(store, document)
+    snapshot_id = _snapshot(store, "snap-1", [stored.revision_id])
+    model = FakeSynthesisModel()
+
+    result = answer(
+        Question(
+            query="Luật 01/2024/QH15 còn áp dụng không?",
+            mode="applicability",
+            as_of=date(2026, 1, 1),
+        ),
+        store=store,
+        backend=LocalSearchBackend(store),
+        snapshot_id=snapshot_id,
+        synthesis_model=model,
+    )
+
+    assert result.status == "insufficient_evidence"
+    assert result.reason == "applicability_rules_not_reviewed"
+    assert result.citations == ()
+    assert model.calls == []

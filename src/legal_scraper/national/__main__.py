@@ -27,6 +27,11 @@ from legal_scraper.national.source import (
     SourceRequestError,
 )
 from legal_scraper.national.store import NationalStore
+from legal_scraper.national.vectors import (
+    EmbeddingSpec,
+    build_vector_index,
+    embedding_spec_from_env,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -69,6 +74,21 @@ def _build_parser() -> argparse.ArgumentParser:
     publish_parser.add_argument("--snapshot-id", required=True)
     publish_parser.add_argument("--profile", default="fulltext")
     publish_parser.add_argument("--data-dir", type=Path)
+
+    index_parser = subparsers.add_parser(
+        "index",
+        help="Build the explicitly selected fulltext or hybrid vector index",
+    )
+    index_parser.add_argument("--snapshot-id", required=True)
+    index_parser.add_argument("--mode", required=True, choices=["fulltext", "hybrid"])
+    index_parser.add_argument("--model-path", type=Path)
+    index_parser.add_argument("--model-name")
+    index_parser.add_argument("--model-version")
+    index_parser.add_argument("--preprocessing")
+    index_parser.add_argument("--dimensions", type=int)
+    index_parser.add_argument("--max-chunk-chars", type=int)
+    index_parser.add_argument("--index-name")
+    index_parser.add_argument("--data-dir", type=Path)
 
     backup_parser = subparsers.add_parser(
         "backup",
@@ -141,6 +161,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         _print_json({"status": "initialized", "store_id": store_id})
+        return 0
+
+    if args.command == "index":
+        try:
+            base_spec = embedding_spec_from_env()
+            spec = EmbeddingSpec(
+                model_name=args.model_name or base_spec.model_name,
+                model_version=args.model_version or base_spec.model_version,
+                preprocessing=args.preprocessing or base_spec.preprocessing,
+                dimensions=(
+                    args.dimensions
+                    if args.dimensions is not None
+                    else base_spec.dimensions
+                ),
+                index_name=args.index_name or base_spec.index_name,
+                max_chunk_chars=(
+                    args.max_chunk_chars
+                    if args.max_chunk_chars is not None
+                    else base_spec.max_chunk_chars
+                ),
+                chunking_version=base_spec.chunking_version,
+            )
+            report = build_vector_index(
+                NationalStore(args.data_dir),
+                args.snapshot_id,
+                mode=args.mode,
+                spec=spec,
+                model_path=args.model_path,
+            )
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(report.to_dict())
         return 0
 
     if args.command == "publish":
