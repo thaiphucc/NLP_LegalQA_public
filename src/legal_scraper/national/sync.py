@@ -162,6 +162,7 @@ class SyncRunReport:
     publish: dict[str, Any] | None = None
     parse: dict[str, Any] | None = None
     reparse: dict[str, Any] | None = None
+    warnings: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -171,6 +172,7 @@ class SyncRunReport:
             "requests_used": self.requests_used,
             "last_successful_sync": self.last_successful_sync,
             "errors": list(self.errors),
+            "warnings": list(self.warnings),
             "changed": self.changed,
             "parsed": self.parsed,
             "snapshot_id": self.snapshot_id,
@@ -1270,6 +1272,7 @@ def run_sync_plan(
     )
     task_reports: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     blocked = False
     changed_total = 0
     parsed_total = 0
@@ -1353,15 +1356,37 @@ def run_sync_plan(
                     fetched_total += batch.checked
                     changed_total += batch.changed
                     parsed_total += batch.parsed
-                    errors.extend(batch.errors)
-                    task_reports.append(
-                        {
-                            "task_id": "central_seed",
-                            "kind": "central_seed",
-                            "status": "completed" if not batch.errors else "failed",
-                            "fetch": _fetch_summary(batch),
-                        }
-                    )
+                    if batch.errors:
+                        # Seed failures are non-fatal: keep later discovery/ingestion running.
+                        warnings.append(
+                            {
+                                "kind": "central_seed",
+                                "errors": list(batch.errors),
+                            }
+                        )
+                    seed_task_report: dict[str, Any] = {
+                        "task_id": "central_seed",
+                        "kind": "central_seed",
+                        "status": (
+                            "completed"
+                            if not batch.errors
+                            else "completed_with_errors"
+                        ),
+                        "fetch": _fetch_summary(batch),
+                    }
+                    if batch.errors:
+                        seed_task_report["errors"] = list(batch.errors)
+                    task_reports.append(seed_task_report)
+                    failed_seed_ids = {
+                        str(error.get("source_id"))
+                        for error in batch.errors
+                        if isinstance(error, Mapping) and error.get("source_id")
+                    }
+                    seed_ids = [
+                        source_id
+                        for source_id in seed_ids
+                        if source_id not in failed_seed_ids
+                    ]
                 _merge_pending_fetch_queue(
                     store,
                     portal.config.name,
@@ -1716,6 +1741,7 @@ def run_sync_plan(
             "tasks": task_reports,
             "requests_used": int(getattr(portal, "requests_made", 0) or 0),
             "error_count": len(errors),
+            "warning_count": len(warnings),
             "changed": changed_total,
             "parsed": parsed_total,
             "fetch_checked": fetched_total,
@@ -1746,6 +1772,7 @@ def run_sync_plan(
             publish=publish_summary,
             parse=parse_summary,
             reparse=reparse_summary,
+            warnings=tuple(warnings),
         )
     except Exception as exc:
         logger.warning(

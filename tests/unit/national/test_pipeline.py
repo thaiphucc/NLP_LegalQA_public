@@ -25,12 +25,14 @@ from legal_scraper.national.source import (
 )
 from legal_scraper.national.store import NationalStore
 from legal_scraper.national.sync import (
+    SyncBatchReport,
     SyncPlan,
     SyncTask,
     fetch_documents,
     parse_pending_documents,
     run_sync_daemon,
     run_sync_pipeline,
+    run_sync_plan,
     scan_sitemap_supplements,
     sync_documents,
 )
@@ -454,10 +456,12 @@ class RangeSearchTransport(SearchAndDetailTransport):
         ranges: dict[tuple[str, str], list[str]],
         *,
         doc_numbers: dict[str, str] | None = None,
+        missing_details: set[str] | None = None,
     ) -> None:
         SearchAndDetailTransport.__init__(self, [])
         self.ranges = ranges
         self.doc_numbers = doc_numbers or {}
+        self.missing_details = missing_details or set()
 
     def request(
         self,
@@ -492,6 +496,13 @@ class RangeSearchTransport(SearchAndDetailTransport):
             )
         if url.endswith("/api/legal-documents/detail"):
             source_id = str((params or {}).get("docGUId") or "")
+            if source_id in self.missing_details:
+                return RawResponse(
+                    status_code=404,
+                    headers={"content-type": "application/json"},
+                    body=b"{}",
+                    url=url,
+                )
             return _raw(_detail_payload(source_id), url=url)
         if url.endswith("/sitemap.xml"):
             return RawResponse(
@@ -640,6 +651,136 @@ def test_central_seed_is_fetched_before_inventory_search_and_local_budget(
     assert store.get_source_document("phapluat.gov.vn", "local-recent") is None
     assert store.get_sync_state("pending_fetch") == ["local-recent"]
     assert report.tasks[0]["kind"] == "central_seed"
+
+
+def test_two_central_seeds_keep_surviving_seed_before_local_in_pending_queue(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = RangeSearchTransport(
+        {("27/06/2024", "27/06/2024"): ["local-recent"]},
+        doc_numbers={"local-recent": "134/2026/QĐ-UBND"},
+    )
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    report = run_sync_pipeline(
+        store,
+        _recent_plan(now),
+        portal=portal,
+        central_seeds=[
+            {
+                "source_id": "seed-a",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+                "issue_date": "2024-06-28",
+            },
+            {
+                "source_id": "seed-b",
+                "document_number": "36/2024/QH15",
+                "doc_type": "Luật",
+                "issue_date": "2024-06-27",
+            },
+        ],
+        publish_enabled=False,
+        max_fetch=1,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert store.get_source_document("phapluat.gov.vn", "seed-a") is not None
+    assert store.get_source_document("phapluat.gov.vn", "seed-b") is None
+    assert store.get_source_document("phapluat.gov.vn", "local-recent") is None
+    assert store.get_sync_state("pending_fetch") == ["seed-b", "local-recent"]
+
+
+def test_stale_central_seed_is_isolated_from_main_run_status(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = RangeSearchTransport(
+        {("27/06/2024", "27/06/2024"): ["local-recent"]},
+        doc_numbers={"local-recent": "134/2026/QĐ-UBND"},
+        missing_details={"stale-seed"},
+    )
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    report = run_sync_pipeline(
+        store,
+        _recent_plan(now),
+        portal=portal,
+        central_seeds=[
+            {
+                "source_id": "stale-seed",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+            },
+            {
+                "source_id": "good-seed",
+                "document_number": "38/2024/QH15",
+                "doc_type": "Luật",
+            },
+        ],
+        publish_enabled=False,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert report.errors == ()
+    assert report.warnings
+    seed_task = next(task for task in report.tasks if task["kind"] == "central_seed")
+    assert seed_task["status"] == "completed_with_errors"
+    assert seed_task["fetch"]["errors"] == 1
+    assert seed_task["errors"][0]["source_id"] == "stale-seed"
+    assert store.get_source_document("phapluat.gov.vn", "good-seed") is not None
+    assert store.get_source_document("phapluat.gov.vn", "local-recent") is not None
+
+
+def test_live_portal_uses_default_central_seeds_before_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = NationalStore(tmp_path)
+    calls: list[list[str]] = []
+
+    def fake_fetch(
+        store: NationalStore,
+        portal: Portal,
+        source_ids: Any,
+        *,
+        now: datetime | None = None,
+        only_pending: bool = True,
+        limit: int | None = None,
+    ) -> SyncBatchReport:
+        calls.append([str(item) for item in source_ids])
+        return SyncBatchReport(checked=0, changed=0, unchanged=0, parsed=0)
+
+    monkeypatch.setattr(
+        "legal_scraper.national.sync.load_central_seeds",
+        lambda source: [
+            {
+                "source_id": "default-seed",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+            }
+        ],
+    )
+    portal = SimpleNamespace(config=SourceConfig(), live=True, requests_made=0)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    plan = SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(),
+        recent_window=(date(2026, 12, 14), date(2026, 12, 15)),
+        history_cursor=date(2024, 6, 28),
+        rotation_index=0,
+    )
+    report = run_sync_plan(
+        store,
+        plan,
+        portal=portal,  # type: ignore[arg-type]
+        fetch_runner=fake_fetch,
+        publish_enabled=False,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert calls and calls[0] == ["default-seed"]
 
 
 def test_run_sync_daemon_executes_bounded_rounds_and_stops_when_blocked(

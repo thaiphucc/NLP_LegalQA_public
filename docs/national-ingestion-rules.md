@@ -26,6 +26,7 @@ Implementation details (`src/legal_scraper/national/priority.py` + `sync.py` + `
 - The pending queue is sorted by `(priority, recency, source_id)`: central newest first, central older, unknown, then local.
 - Recheck tasks run after new central-first detail fetching so recheck traffic cannot consume the fetch budget before new central documents.
 - Expand the seed registry only with source IDs verified to resolve to central documents; a broken seed is a regression because it runs before all discovery.
+- A stale/failing seed is isolated from the main run status: its error is recorded in the `central_seed` task report and `warnings`, the failed seed ID is excluded from the same-run pending queue, surviving/unfetched seeds remain queued central-first, and later discovery/ingestion continues.
 - `--max-fetch` and live request budgets are applied **after** central-first ordering, so a budget cap must never let local documents starve central ones.
 
 ## 2. Priority is not a legal conclusion
