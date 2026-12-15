@@ -23,6 +23,7 @@ from legal_scraper.national.source import (
     classify_date_bucket,
     classify_field_bucket,
     classify_group_bucket,
+    revision_id_for,
 )
 
 
@@ -393,6 +394,70 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             "CREATE INDEX idx_legal_revisions_doc ON legal_revisions(document_id)",
             "CREATE INDEX idx_review_approvals_doc ON review_approvals(document_id)",
             "CREATE INDEX idx_link_losses_item ON link_losses(source, source_id)",
+        ),
+    ),
+    (
+        3,
+        (
+            """
+            CREATE TABLE parsed_revisions (
+                revision_id TEXT PRIMARY KEY,
+                document_id TEXT,
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                legal_content_hash TEXT NOT NULL,
+                parsed_hash TEXT NOT NULL,
+                parser_version TEXT NOT NULL,
+                object_path TEXT NOT NULL,
+                parsed_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE spans (
+                span_id TEXT PRIMARY KEY,
+                revision_id TEXT NOT NULL,
+                document_id TEXT,
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                section_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                label TEXT,
+                structural_path TEXT NOT NULL,
+                occurrence INTEGER NOT NULL DEFAULT 1,
+                start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                parent_span_id TEXT,
+                heading TEXT,
+                table_title TEXT,
+                table_units_json TEXT NOT NULL DEFAULT '[]',
+                amendment_target TEXT,
+                review_required INTEGER NOT NULL DEFAULT 0,
+                review_reason TEXT,
+                FOREIGN KEY (revision_id) REFERENCES parsed_revisions(revision_id)
+            )
+            """,
+            """
+            CREATE TABLE snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'ready',
+                created_at TEXT NOT NULL,
+                manifest_path TEXT,
+                coverage_path TEXT
+            )
+            """,
+            """
+            CREATE TABLE snapshot_revisions (
+                snapshot_id TEXT NOT NULL,
+                revision_id TEXT NOT NULL,
+                PRIMARY KEY (snapshot_id, revision_id),
+                FOREIGN KEY (snapshot_id) REFERENCES snapshots(snapshot_id),
+                FOREIGN KEY (revision_id) REFERENCES parsed_revisions(revision_id)
+            )
+            """,
+            "CREATE INDEX idx_spans_revision ON spans(revision_id)",
+            "CREATE INDEX idx_spans_source ON spans(source, source_id)",
+            "CREATE INDEX idx_snapshot_revisions_revision ON snapshot_revisions(revision_id)",
         ),
     ),
 ]
@@ -1914,9 +1979,7 @@ class NationalStore:
                 timestamp,
                 "legal_revision_changed",
             )
-            revision_id = "rev_" + hashlib.sha256(
-                f"{document_id}|{legal_content_hash}".encode("utf-8")
-            ).hexdigest()[:32]
+            revision_id = revision_id_for(document_id, legal_content_hash)
             connection.execute(
                 "UPDATE legal_revisions SET is_current = 0 WHERE document_id = ?",
                 (document_id,),
@@ -2267,3 +2330,216 @@ class NationalStore:
                     document.source_id,
                 ),
             )
+
+    # ── Parsed revisions, spans, and snapshots ─────────────────────────────
+
+    def save_parsed_document(
+        self,
+        parsed: Any,
+        *,
+        object_path: str,
+        parsed_hash: str,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        seen_span_ids: set[str] = set()
+        for span in parsed.spans:
+            if span.span_id in seen_span_ids:
+                raise ValueError(f"duplicate span_id in parsed document: {span.span_id}")
+            seen_span_ids.add(span.span_id)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO parsed_revisions(
+                    revision_id, document_id, source, source_id,
+                    legal_content_hash, parsed_hash, parser_version,
+                    object_path, parsed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(revision_id) DO UPDATE SET
+                    document_id = excluded.document_id,
+                    source = excluded.source,
+                    source_id = excluded.source_id,
+                    legal_content_hash = excluded.legal_content_hash,
+                    parsed_hash = excluded.parsed_hash,
+                    parser_version = excluded.parser_version,
+                    object_path = excluded.object_path,
+                    parsed_at = excluded.parsed_at
+                """,
+                (
+                    parsed.revision_id,
+                    parsed.document_id,
+                    parsed.source,
+                    parsed.source_id,
+                    parsed.legal_content_hash,
+                    parsed_hash,
+                    parsed.parser_version,
+                    object_path,
+                    timestamp,
+                ),
+            )
+            connection.execute(
+                "DELETE FROM spans WHERE revision_id = ?",
+                (parsed.revision_id,),
+            )
+            for span in parsed.spans:
+                connection.execute(
+                    """
+                    INSERT INTO spans(
+                        span_id, revision_id, document_id, source, source_id,
+                        section_id, kind, label, structural_path, occurrence,
+                        start_offset, end_offset, text, parent_span_id, heading,
+                        table_title, table_units_json, amendment_target,
+                        review_required, review_reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        span.span_id,
+                        parsed.revision_id,
+                        parsed.document_id,
+                        parsed.source,
+                        parsed.source_id,
+                        span.section_id,
+                        span.kind,
+                        span.label,
+                        span.structural_path,
+                        int(span.occurrence),
+                        int(span.start),
+                        int(span.end),
+                        span.text,
+                        span.parent_span_id,
+                        span.heading,
+                        span.table_title,
+                        json.dumps(list(span.table_units), ensure_ascii=False),
+                        span.amendment_target,
+                        int(bool(span.review_required)),
+                        span.review_reason,
+                    ),
+                )
+
+    def get_parsed_revision(self, revision_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM parsed_revisions WHERE revision_id = ?",
+                (revision_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def get_span(self, span_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM spans WHERE span_id = ?",
+                (span_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def list_spans(self, revision_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM spans
+                WHERE revision_id = ?
+                ORDER BY start_offset, end_offset, span_id
+                """,
+                (revision_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_snapshot(
+        self,
+        snapshot_id: str,
+        revision_ids: Iterable[str],
+        *,
+        status: str = "ready",
+        manifest_path: str | None = None,
+        coverage_path: str | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        timestamp = _utc_now(now)
+        wanted = {str(item) for item in revision_ids}
+        with self.transaction() as connection:
+            for revision_id in wanted:
+                row = connection.execute(
+                    "SELECT 1 FROM parsed_revisions WHERE revision_id = ?",
+                    (revision_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(f"snapshot references unknown revision: {revision_id}")
+            existing = connection.execute(
+                "SELECT * FROM snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if existing is not None:
+                existing_ids = {
+                    str(row["revision_id"])
+                    for row in connection.execute(
+                        """
+                        SELECT revision_id FROM snapshot_revisions
+                        WHERE snapshot_id = ?
+                        """,
+                        (snapshot_id,),
+                    ).fetchall()
+                }
+                if existing_ids != wanted:
+                    raise ValueError("snapshot is immutable and already has different revisions")
+                return snapshot_id
+            connection.execute(
+                """
+                INSERT INTO snapshots(
+                    snapshot_id, status, created_at, manifest_path, coverage_path
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (snapshot_id, status, timestamp, manifest_path, coverage_path),
+            )
+            for revision_id in sorted(wanted):
+                connection.execute(
+                    """
+                    INSERT INTO snapshot_revisions(snapshot_id, revision_id)
+                    VALUES (?, ?)
+                    """,
+                    (snapshot_id, revision_id),
+                )
+        return snapshot_id
+
+    def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def snapshot_has_revision(self, snapshot_id: str, revision_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM snapshot_revisions
+                WHERE snapshot_id = ? AND revision_id = ?
+                """,
+                (snapshot_id, revision_id),
+            ).fetchone()
+        return row is not None
+
+    def list_snapshot_revisions(self, snapshot_id: str) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT revision_id FROM snapshot_revisions
+                WHERE snapshot_id = ?
+                ORDER BY revision_id
+                """,
+                (snapshot_id,),
+            ).fetchall()
+        return [str(row["revision_id"]) for row in rows]
+
+    def list_snapshots(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            if status is None:
+                rows = connection.execute(
+                    "SELECT * FROM snapshots ORDER BY created_at, snapshot_id"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM snapshots WHERE status = ? ORDER BY created_at, snapshot_id",
+                    (status,),
+                ).fetchall()
+        return [dict(row) for row in rows]

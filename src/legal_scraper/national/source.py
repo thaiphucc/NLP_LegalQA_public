@@ -142,6 +142,11 @@ def parse_issue_date(value: Any) -> date | None:
     return None
 
 
+def revision_id_for(document_id: str, legal_content_hash: str) -> str:
+    raw = f"{document_id}|{legal_content_hash}".encode("utf-8")
+    return "rev_" + hashlib.sha256(raw).hexdigest()[:32]
+
+
 def canonical_json_hash(payload: Any) -> str:
     encoded = json.dumps(
         payload,
