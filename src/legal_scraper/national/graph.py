@@ -446,7 +446,7 @@ class GraphPublisher:
             """,
             "passage_chunks": """
                 MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[:HAS_PROVISION]->(:Provision)                      -[:HAS_PASSAGE]->(:Passage)
+                      -[:HAS_PROVISION]->(:Provision)-[:HAS_PASSAGE]->(:Passage)
                       -[:HAS_CHUNK]->(c:PassageChunk)
                 WHERE s.profile = 'hybrid'
                   AND c.model_version = s.vector_model_version
@@ -508,7 +508,7 @@ class GraphPublisher:
             """,
             "passage_chunk": """
                 MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[:HAS_PROVISION]->(:Provision)                      -[:HAS_PASSAGE]->(:Passage)
+                      -[:HAS_PROVISION]->(:Provision)-[:HAS_PASSAGE]->(:Passage)
                       -[r:HAS_CHUNK]->(c:PassageChunk)
                 WHERE s.profile = 'hybrid'
                   AND c.model_version = s.vector_model_version
@@ -796,15 +796,17 @@ class GraphPublisher:
             changed_passages = [
                 row for row in graph.get("passages", []) if str(row["revision_id"]) in changed_ids
             ]
-            changed_chunks = [
-                row
-                for row in graph.get("passage_chunks", [])
-                if str(row["revision_id"]) in changed_ids
-            ]
             self._write_nodes(session, "Revision", "revision_id", changed_revisions)
             self._write_nodes(session, "Provision", "provision_id", changed_provisions)
             self._write_nodes(session, "Passage", "passage_id", changed_passages)
-            self._write_nodes(session, "PassageChunk", "chunk_id", changed_chunks)
+            # Chunks may be newly indexed for a revision already ingested by a fulltext
+            # snapshot, or may need re-upserting after an interrupted hybrid publish.
+            self._write_nodes(
+                session,
+                "PassageChunk",
+                "chunk_id",
+                graph.get("passage_chunks", []),
+            )
             self._write_nodes(
                 session,
                 "UnresolvedReference",

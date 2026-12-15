@@ -317,6 +317,18 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
             "<p>2. Beta beta nội dung về huấn luyện viên.</p>"
         ),
     )
+    fulltext_snapshot = f"snap-{uuid.uuid4().hex}"
+    store.create_snapshot(fulltext_snapshot, [revision_id])
+    fulltext_report = publish(
+        fulltext_snapshot,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="fulltext",
+    )
+    assert fulltext_report.status == "ready"
+    assert fulltext_report.updated_revisions == 1
+
     snapshot_id = f"snap-{uuid.uuid4().hex}"
     store.create_snapshot(snapshot_id, [revision_id])
     spec = EmbeddingSpec(
@@ -346,6 +358,8 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
 
     assert report.status == "ready"
     assert report.profile == "hybrid"
+    assert report.updated_revisions == 0
+    assert report.unchanged_revisions == 1
     assert report.indexes["national_passage_fulltext"] == "ONLINE"
     assert report.indexes["national_passage_embedding"] == "ONLINE"
     assert report.counts_actual["passages"] == report.counts_expected["passages"]
@@ -378,3 +392,40 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
     assert repeated.status == "ready"
     assert repeated.indexes["national_passage_embedding"] == "ONLINE"
     assert repeated.counts_actual["passage_chunks"] == report.counts_actual["passage_chunks"]
+
+    _, _, recovery_revision = _prepare_document(
+        store,
+        content=(
+            "<p>Điều 1. Phạm vi</p>"
+            "<p>1. Gamma gamma nội dung cần phục hồi vector.</p>"
+        ),
+    )
+    recovery_snapshot = f"snap-{uuid.uuid4().hex}"
+    store.create_snapshot(recovery_snapshot, [recovery_revision])
+    build_vector_index(
+        store,
+        recovery_snapshot,
+        mode="hybrid",
+        spec=spec,
+        provider=provider,
+    )
+    with pytest.raises(PublishInterrupted):
+        publish(
+            recovery_snapshot,
+            store=store,
+            driver=driver,
+            store_id=TEST_STORE_ID,
+            profile="hybrid",
+            interrupt_after="provisions",
+        )
+    resumed = publish(
+        recovery_snapshot,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="hybrid",
+    )
+    assert resumed.status == "ready"
+    assert resumed.resumed is True
+    assert resumed.counts_actual["passage_chunks"] == resumed.counts_expected["passage_chunks"]
+    assert resumed.counts_actual["passage_chunks"] >= 1
