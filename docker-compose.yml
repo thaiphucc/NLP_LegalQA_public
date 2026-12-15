@@ -51,7 +51,7 @@ services:
       dockerfile: Dockerfile.api
     gpus: all
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       <<: *neo4j-client-env
       LEGALQA_DEMO: ${LEGALQA_DEMO:-0}
@@ -93,7 +93,7 @@ services:
       context: .
       dockerfile: Dockerfile.ui
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     environment:
       API_BASE: http://api:8000
       CHAT_TIMEOUT_SECONDS: ${CHAT_TIMEOUT_SECONDS:-300}
