@@ -57,7 +57,20 @@ class SearchProvisionsAction(Contract):
 class LocateProvisionAction(Contract):
     model_config = ConfigDict(
         extra="forbid",
-        json_schema_extra={"dependentRequired": {"point": ["clause"]}},
+        json_schema_extra={
+            "allOf": [
+                {
+                    "if": {
+                        "required": ["point"],
+                        "properties": {"point": {"type": "string"}},
+                    },
+                    "then": {
+                        "required": ["clause"],
+                        "properties": {"clause": {"type": "string"}},
+                    },
+                }
+            ]
+        },
     )
 
     action: Literal["locate_provision"] = "locate_provision"

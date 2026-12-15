@@ -234,21 +234,58 @@ def test_validate_tool_call_rejects_untrusted_arguments(
         validate_tool_call(name, arguments)
 
 
-def test_locate_schema_advertises_point_clause_dependency() -> None:
+def test_locate_schema_advertises_non_null_point_clause_dependency() -> None:
     definition = next(
         item
         for item in tool_definitions()
         if item["function"]["name"] == "locate_provision"
     )
+    schema = definition["function"]["parameters"]
 
-    assert definition["function"]["parameters"]["dependentRequired"] == {
-        "point": ["clause"]
-    }
+    assert "dependentRequired" not in schema
+    assert schema["allOf"] == [
+        {
+            "if": {
+                "required": ["point"],
+                "properties": {"point": {"type": "string"}},
+            },
+            "then": {
+                "required": ["clause"],
+                "properties": {"clause": {"type": "string"}},
+            },
+        }
+    ]
     with pytest.raises(ValueError):
         validate_tool_call(
             "locate_provision",
             '{"document":"decree","article":"6","point":"a"}',
         )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        '{"document":"decree","article":"6"}',
+        '{"document":"decree","article":"6","clause":null}',
+        '{"document":"decree","article":"6","clause":"2"}',
+        '{"document":"decree","article":"6","point":null}',
+        '{"document":"decree","article":"6","point":null,"clause":null}',
+        '{"document":"decree","article":"6","point":null,"clause":"2"}',
+    ],
+    ids=[
+        "point-and-clause-absent",
+        "point-absent-clause-null",
+        "point-absent-clause-string",
+        "point-null-clause-absent",
+        "point-and-clause-null",
+        "point-null-clause-string",
+    ],
+)
+def test_locator_accepts_absent_or_null_point(arguments: str) -> None:
+    action = validate_tool_call("locate_provision", arguments)
+
+    assert isinstance(action, LocateProvisionAction)
+    assert action.point is None
 
 
 def test_locator_strips_components_and_resolves_to_candidate_model() -> None:
