@@ -1273,6 +1273,7 @@ def run_sync_plan(
     task_reports: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    failed_seed_ids: set[str] = set()
     blocked = False
     changed_total = 0
     parsed_total = 0
@@ -1377,11 +1378,9 @@ def run_sync_plan(
                     if batch.errors:
                         seed_task_report["errors"] = list(batch.errors)
                     task_reports.append(seed_task_report)
-                    failed_seed_ids = {
-                        str(error.get("source_id"))
-                        for error in batch.errors
-                        if isinstance(error, Mapping) and error.get("source_id")
-                    }
+                    for error in batch.errors:
+                        if isinstance(error, Mapping) and error.get("source_id"):
+                            failed_seed_ids.add(str(error["source_id"]))
                     seed_ids = [
                         source_id
                         for source_id in seed_ids
@@ -1499,8 +1498,16 @@ def run_sync_plan(
         if lease_errors:
             raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
         if fetch_runner is not None and not blocked:
-            queued_ids = _read_pending_fetch_queue(store)
-            pending_ids = _pending_ids_from(store, portal.config.name, queued_ids)
+            queued_ids = [
+                source_id
+                for source_id in _read_pending_fetch_queue(store)
+                if source_id not in failed_seed_ids
+            ]
+            pending_ids = [
+                source_id
+                for source_id in _pending_ids_from(store, portal.config.name, queued_ids)
+                if source_id not in failed_seed_ids
+            ]
             store.set_sync_state("pending_fetch", pending_ids, now=now)
             if pending_ids:
                 remaining = None if max_fetch is None else max(0, max_fetch - fetched_total)

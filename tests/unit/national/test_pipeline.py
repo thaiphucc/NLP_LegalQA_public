@@ -733,6 +733,86 @@ def test_stale_central_seed_is_isolated_from_main_run_status(
     assert store.get_source_document("phapluat.gov.vn", "local-recent") is not None
 
 
+def test_failed_seed_already_in_pending_queue_is_not_retried_by_pending_fetch(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = RangeSearchTransport(
+        {("27/06/2024", "27/06/2024"): []},
+        missing_details={"stale-seed"},
+    )
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    store.set_sync_state("pending_fetch", ["stale-seed"], now=now)
+    report = run_sync_pipeline(
+        store,
+        _recent_plan(now),
+        portal=portal,
+        central_seeds=[
+            {
+                "source_id": "stale-seed",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+            }
+        ],
+        publish_enabled=False,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert report.errors == ()
+    assert report.warnings
+    assert store.get_sync_state("pending_fetch") == []
+    stale_detail_calls = [
+        call
+        for call in transport.calls
+        if call["url"].endswith("/api/legal-documents/detail")
+        and call["params"].get("docGUId") == "stale-seed"
+    ]
+    assert len(stale_detail_calls) == 1
+
+
+def test_failed_seed_rediscovered_by_inventory_is_not_retried_by_pending_fetch(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = RangeSearchTransport(
+        {("27/06/2024", "27/06/2024"): ["stale-seed", "local-recent"]},
+        doc_numbers={
+            "stale-seed": "37/2024/QH15",
+            "local-recent": "134/2026/QĐ-UBND",
+        },
+        missing_details={"stale-seed"},
+    )
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    report = run_sync_pipeline(
+        store,
+        _recent_plan(now),
+        portal=portal,
+        central_seeds=[
+            {
+                "source_id": "stale-seed",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+            }
+        ],
+        publish_enabled=False,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert report.errors == ()
+    assert report.warnings
+    assert store.get_source_document("phapluat.gov.vn", "local-recent") is not None
+    assert store.get_sync_state("pending_fetch") == []
+    stale_detail_calls = [
+        call
+        for call in transport.calls
+        if call["url"].endswith("/api/legal-documents/detail")
+        and call["params"].get("docGUId") == "stale-seed"
+    ]
+    assert len(stale_detail_calls) == 1
+
+
 def test_live_portal_uses_default_central_seeds_before_tasks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
