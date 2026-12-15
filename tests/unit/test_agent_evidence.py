@@ -1126,6 +1126,66 @@ def test_non_temporal_question_does_not_force_transitional_basis() -> None:
     assert issues == []
 
 
+def test_article_claim_with_both_evidence_not_contradicted_by_direct_point_repeal() -> (
+    None
+):
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_POINT_A,
+        label="Point",
+        quote="Bãi bỏ điểm d.",
+        document_number="118/2025/QH15",
+    )
+    target_point = make_evidence(
+        EV_B,
+        uid=AMENDED_POINT_D,
+        label="Point",
+        quote="Nội dung điểm d có hiệu lực.",
+        document_number="36/2024/QH15",
+    )
+    relation = make_relation(
+        amending_uid=AMEND_POINT_A,
+        amended_uid=AMENDED_POINT_D,
+        relation_type="bãi bỏ",
+    )
+    source_data = FakeSource([source, target_point], [relation])
+    active_claim = make_claim("Điều 7 Luật 36/2024/QH15 vẫn còn hiệu lực.", EV_A, EV_B)
+
+    active_issues = validate_claims("Câu hỏi.", [active_claim], source_data)
+
+    assert active_issues == []
+
+
+def test_article_inactive_claim_requires_article_level_relation_not_point_repeal() -> (
+    None
+):
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_POINT_A,
+        label="Point",
+        quote="Bãi bỏ điểm d.",
+        document_number="118/2025/QH15",
+    )
+    target_point = make_evidence(
+        EV_B,
+        uid=AMENDED_POINT_D,
+        label="Point",
+        quote="Nội dung điểm d có hiệu lực.",
+        document_number="36/2024/QH15",
+    )
+    relation = make_relation(
+        amending_uid=AMEND_POINT_A,
+        amended_uid=AMENDED_POINT_D,
+        relation_type="bãi bỏ",
+    )
+    source_data = FakeSource([source, target_point], [relation])
+    inactive_claim = make_claim("Điều 7 Luật 36/2024/QH15 hết hiệu lực.", EV_A, EV_B)
+
+    inactive_issues = validate_claims("Câu hỏi.", [inactive_claim], source_data)
+
+    assert "effect_basis_missing" in codes(inactive_issues)
+
+
 def test_locator_parser_supports_cua_connector_for_point_list_with_direct_relations() -> (
     None
 ):
@@ -1186,6 +1246,103 @@ def test_locator_parser_supports_cua_connector_between_clause_and_article() -> N
     issues = validate_claims("Câu hỏi.", [claim], FakeSource([source], [relation]))
 
     assert issues == []
+
+
+def test_content_fallback_rejects_quote_missing_claim_target_document() -> None:
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote="Bãi bỏ Điều 6.",
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Theo Nghị định 168/2024/NĐ-CP, điểm d khoản 8 Điều 52 bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source]))
+
+    assert "amendment_relation_missing" in codes(issues)
+
+
+def test_content_fallback_allows_quote_matching_claim_target_document() -> None:
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote="Bãi bỏ Điều 6 của văn bản 100/2019/NĐ-CP.",
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Theo Nghị định 168/2024/NĐ-CP, điểm d khoản 8 Điều 52 bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source]))
+
+    assert issues == []
+
+
+def test_content_fallback_allows_synthetic_document_without_parsed_doc_numbers() -> (
+    None
+):
+    source_uid = "synthetic-doc::article::52::clause::8::point::d"
+    source = make_evidence(
+        EV_A,
+        uid=source_uid,
+        label="Point",
+        quote="Bãi bỏ Điều 6.",
+        document_number="synthetic-doc",
+    )
+    claim = make_claim("Điểm d khoản 8 Điều 52 bãi bỏ Điều 6.", EV_A)
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source]))
+
+    assert issues == []
+
+
+def test_dated_question_penalty_claim_requires_transitional_basis() -> None:
+    question = (
+        "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "
+        "thì xử lý thế nào?"
+    )
+    claim = make_claim("Người điều khiển xe mô tô bị phạt tiền 1 triệu đồng.", EV_A)
+    effect_only = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Người điều khiển xe mô tô bị phạt tiền 1.000.000 đồng; "
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    transitional = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Người điều khiển xe mô tô bị phạt tiền 1.000.000 đồng. "
+                    "Trường hợp hành vi đã kết thúc trước ngày Nghị định này có "
+                    "hiệu lực thi hành thì áp dụng quy định tại thời điểm thực "
+                    "hiện hành vi để xử phạt."
+                )
+            )
+        ]
+    )
+
+    missing = validate_claims(question, [claim], effect_only)
+    supported = validate_claims(question, [claim], transitional)
+    non_temporal = validate_claims("Câu hỏi chung.", [claim], effect_only)
+
+    assert "temporal_basis_missing" in codes(missing)
+    assert "temporal_basis_missing" not in codes(supported)
+    assert supported == []
+    assert "temporal_basis_missing" not in codes(non_temporal)
+    assert non_temporal == []
 
 
 def test_content_fallback_treats_ancestor_mention_as_amending_subject() -> None:

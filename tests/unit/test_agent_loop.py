@@ -2119,10 +2119,119 @@ def test_question_context_is_bounded_to_last_two_user_messages_and_4000_chars() 
 
     assert result.status == "answered"
     question_context = json.loads(model.calls[1]["messages"][1]["content"])["question"]
-    assert len(question_context) == 4000
+    assert len(question_context) <= 4000
+    assert question_context.startswith("OLD_USER_MARKER")
     assert question_context.endswith("Xe mô tô")
-    assert "OLD_USER_MARKER" not in question_context
     assert "ASSISTANT_MARKER" not in question_context
+    assert "A" * 100 not in question_context
+
+
+def test_question_context_cap_truncates_original_but_keeps_current() -> None:
+    evidence = make_evidence()
+    history = [{"role": "user", "content": "D" * 5000}]
+    model = FakeModel(
+        [
+            research_turn(
+                SubmitAnswerAction(claims=[make_claim()]),
+                call_id="call_submit",
+            ),
+            verification_turn("supported", (EV_ID,)),
+        ]
+    )
+
+    result = run_agent(
+        "Xe mô tô",
+        history,
+        model,
+        FakeTools(evidence=[evidence]),
+        AgentLimits(),
+    )
+
+    assert result.status == "answered"
+    question_context = json.loads(model.calls[1]["messages"][1]["content"])["question"]
+    assert len(question_context) == 4000
+    assert question_context.startswith("D")
+    assert question_context.endswith("Xe mô tô")
+
+
+def test_question_context_keeps_dated_original_across_multiple_clarifications() -> None:
+    dated_question = (
+        "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "
+        "thì xử lý thế nào?"
+    )
+    history = [
+        {"role": "user", "content": dated_question},
+        {"role": "assistant", "content": "Bạn cho biết loại xe?"},
+        {"role": "user", "content": "Xe mô tô"},
+        {"role": "assistant", "content": "Bạn mô tả hành vi?"},
+        {"role": "user", "content": "Chạy quá tốc độ"},
+    ]
+    current_question = "Mức phạt thế nào?"
+    claim = make_claim("Người điều khiển xe mô tô bị phạt tiền 1 triệu đồng.", EV_ID)
+    effect_evidence = make_evidence(
+        quote=(
+            "Người điều khiển xe mô tô bị phạt tiền 1.000.000 đồng; Nghị định "
+            "này có hiệu lực thi hành kể từ ngày 01 tháng 01 năm 2025."
+        )
+    )
+    transitional_evidence = make_evidence(
+        quote=(
+            "Người điều khiển xe mô tô bị phạt tiền 1.000.000 đồng. Trường hợp "
+            "hành vi đã kết thúc trước ngày Nghị định này có hiệu lực thi hành "
+            "thì áp dụng quy định tại thời điểm thực hiện hành vi để xử phạt."
+        )
+    )
+
+    bad_model = FakeModel(
+        [
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit_1"),
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit_2"),
+        ]
+    )
+    bad_result = run_agent(
+        current_question,
+        history,
+        bad_model,
+        FakeTools(evidence=[effect_evidence]),
+        AgentLimits(),
+    )
+
+    assert bad_result.status == "abstained"
+    assert bad_result.stop_reason == "validation_failed"
+    first_error = json.loads(bad_model.calls[1]["messages"][-1]["content"])
+    assert first_error["validation_errors"] == [
+        {
+            "claim_index": 0,
+            "code": "temporal_basis_missing",
+            "evidence_id": None,
+        }
+    ]
+
+    good_model = FakeModel(
+        [
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit"),
+            verification_turn("supported", (EV_ID,)),
+        ]
+    )
+    good_result = run_agent(
+        current_question,
+        history,
+        good_model,
+        FakeTools(evidence=[transitional_evidence]),
+        AgentLimits(),
+    )
+
+    assert good_result.status == "answered"
+    assert good_result.stop_reason == "submitted"
+    question_context = json.loads(good_model.calls[1]["messages"][1]["content"])[
+        "question"
+    ]
+    assert dated_question in question_context
+    assert "Chạy quá tốc độ" in question_context
+    assert current_question in question_context
+    assert "Bạn cho biết loại xe?" not in question_context
+    assert "Bạn mô tả hành vi?" not in question_context
+    assert len(question_context) <= 4000
 
 
 def test_agent_result_missing_field_is_optional_stripped_and_nonblank() -> None:

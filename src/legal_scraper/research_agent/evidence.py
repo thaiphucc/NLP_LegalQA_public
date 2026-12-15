@@ -131,6 +131,16 @@ _TRANSITION_TERMS = (
     "phát hiện hành vi",
 )
 _TRANSITION_CLAIM_TRIGGERS = _TRANSITION_TERMS
+_BEHAVIOR_CONCLUSION_TERMS = (
+    "áp dụng",
+    "xử phạt",
+    "xử lý",
+    "hành vi",
+    "phạt",
+    "bị phạt",
+    "phạt tiền",
+    "vi phạm",
+)
 _CLAIM_BOUNDARY_RE = re.compile(r"[;\r\n]+|(?<=[.!?])\s+")
 _CLAIM_COMMA_SPLIT_RE = re.compile(r",\s+")
 _CLAIM_COORDINATION_SPLIT_RE = re.compile(
@@ -535,13 +545,13 @@ def _mentions_match_exact(
         claim_mention.article
     ):
         return False
-    if (
-        quote_mention.document is not None
-        and claim_mention.document is not None
-        and _normalize_document(quote_mention.document)
-        != _normalize_document(claim_mention.document)
-    ):
-        return False
+    if claim_mention.document is not None:
+        if quote_mention.document is None:
+            return False
+        if _normalize_document(quote_mention.document) != _normalize_document(
+            claim_mention.document
+        ):
+            return False
     if claim_mention.point is not None:
         if quote_mention.point is None or _normalize_value(
             quote_mention.point
@@ -888,10 +898,9 @@ def _temporal_requirement(
         term in claim_norm for term in _TRANSITION_CLAIM_TRIGGERS
     )
     has_effect = "hiệu lực" in claim_norm
-    has_application = any(
-        term in claim_norm for term in ("áp dụng", "xử phạt", "xử lý")
+    has_behavior_conclusion = any(
+        term in claim_norm for term in _BEHAVIOR_CONCLUSION_TERMS
     )
-    has_behavior_conclusion = has_application or "hành vi" in claim_norm
     question_norm = _normalize_text(question)
     question_temporal_context = bool(_extract_dates(question)) or any(
         term in question_norm for term in _TRANSITION_CLAIM_TRIGGERS
@@ -1030,26 +1039,43 @@ def _check_contradictions(
         for item in cited
         if item.status is not None and item.status.strip()
     ]
+    if mentions:
+        scoped_statuses = [
+            _normalize_text(item.status)
+            for item in cited
+            if item.status is not None
+            and item.status.strip()
+            and parsed_by_id.get(item.evidence_id) is not None
+            and any(
+                _uid_matches_mention_exact(parsed_by_id[item.evidence_id], mention)
+                for mention in mentions
+            )
+        ]
+    else:
+        scoped_statuses = statuses
     connected_relations = [
         relation
         for relation in relations
         if _relation_touches_evidence(relation, cited_uids, parsed_by_id.values())
     ]
-    repeal_targets_claim = any(
-        _is_repeal_or_replace_type(relation.relation_type)
-        and (
-            relation.amended_uid in cited_uids
-            or any(
+    repeal_targets_claim = False
+    for relation in connected_relations:
+        if not _is_repeal_or_replace_type(relation.relation_type):
+            continue
+        if mentions:
+            if any(
                 _relation_amended_matches_mention(relation, mention)
                 for mention in mentions
-            )
-        )
-        for relation in connected_relations
-    )
+            ):
+                repeal_targets_claim = True
+                break
+        elif relation.amended_uid in cited_uids:
+            repeal_targets_claim = True
+            break
     if active_claim and (
         any(
             any(term in status for term in _INACTIVE_STATUS_TERMS)
-            for status in statuses
+            for status in scoped_statuses
         )
         or repeal_targets_claim
     ):
@@ -1057,9 +1083,10 @@ def _check_contradictions(
         return
     if (
         inactive_claim
-        and statuses
+        and scoped_statuses
         and all(
-            any(term in status for term in _ACTIVE_STATUS_TERMS) for status in statuses
+            any(term in status for term in _ACTIVE_STATUS_TERMS)
+            for status in scoped_statuses
         )
     ):
         if not repeal_targets_claim:
@@ -1068,26 +1095,48 @@ def _check_contradictions(
     quotes = _evidence_text(cited)
     if active_claim:
         status_active = any(
-            any(term in status for term in _ACTIVE_STATUS_TERMS) for status in statuses
+            any(term in status for term in _ACTIVE_STATUS_TERMS)
+            for status in scoped_statuses
         )
         if not status_active and "hiệu lực" not in quotes:
             add("effect_basis_missing", claim_index, None)
     if inactive_claim:
         status_inactive = any(
             any(term in status for term in _INACTIVE_STATUS_TERMS)
-            for status in statuses
+            for status in scoped_statuses
         )
-        quote_inactive = any(
-            term in quotes
-            for term in (
-                "hết hiệu lực",
-                "không còn hiệu lực",
-                "bị thay thế",
-                "bị bãi bỏ",
-                "bãi bỏ",
-                "hủy bỏ",
-            )
-        )
+        quote_inactive = False
+        for item in cited:
+            quote_norm = _normalize_text(item.quote)
+            if not any(
+                term in quote_norm
+                for term in (
+                    "hết hiệu lực",
+                    "không còn hiệu lực",
+                    "bị thay thế",
+                    "bị bãi bỏ",
+                    "bãi bỏ",
+                    "hủy bỏ",
+                )
+            ):
+                continue
+            if not mentions:
+                quote_inactive = True
+                break
+            parsed_item = parsed_by_id.get(item.evidence_id)
+            if parsed_item is not None and any(
+                _uid_matches_mention_exact(parsed_item, mention) for mention in mentions
+            ):
+                quote_inactive = True
+                break
+            quote_mentions = _extract_locator_mentions(item.quote)
+            if any(
+                _mentions_match_exact(quote_mention, mention)
+                for quote_mention in quote_mentions
+                for mention in mentions
+            ):
+                quote_inactive = True
+                break
         if not (status_inactive or quote_inactive or repeal_targets_claim):
             add("effect_basis_missing", claim_index, None)
 

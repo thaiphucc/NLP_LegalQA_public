@@ -333,15 +333,50 @@ def _validate_history(history: object) -> list[dict[str, str]]:
 
 
 def _build_question_context(history: list[dict[str, str]], question: str) -> str:
-    """Return bounded user-only context: last 2 user messages, max 4000 chars."""
+    """Return bounded user-only context: original plus last 2 user messages.
+
+    Context includes the earliest user message and the most recent user
+    messages (always including the current question), capped at 4000 chars.
+    """
 
     user_messages = [item["content"] for item in history if item["role"] == "user"]
     user_messages.append(question)
-    recent = user_messages[-_QUESTION_CONTEXT_MAX_USER_MESSAGES:]
-    context = "\n".join(recent)
-    if len(context) > _QUESTION_CONTEXT_MAX_CHARS:
-        context = context[-_QUESTION_CONTEXT_MAX_CHARS:]
-    return context
+    total = len(user_messages)
+    recent_start = max(0, total - _QUESTION_CONTEXT_MAX_USER_MESSAGES)
+    selected_indices = sorted({0, *range(recent_start, total)})
+    selected = [user_messages[index] for index in selected_indices]
+    context = "\n".join(selected)
+    if len(context) <= _QUESTION_CONTEXT_MAX_CHARS:
+        return context
+    current_index = selected_indices[-1]
+    current = user_messages[current_index]
+    if len(current) >= _QUESTION_CONTEXT_MAX_CHARS or len(selected_indices) == 1:
+        return current[-_QUESTION_CONTEXT_MAX_CHARS:]
+    kept: dict[int, str] = {current_index: current}
+    used = len(current)
+    first_index = selected_indices[0]
+    priority_indices: list[int] = []
+    if first_index != current_index:
+        priority_indices.append(first_index)
+    for index in reversed(selected_indices[:-1]):
+        if index != first_index:
+            priority_indices.append(index)
+    for index in priority_indices:
+        message = user_messages[index]
+        remaining = _QUESTION_CONTEXT_MAX_CHARS - used - 1
+        if remaining <= 0:
+            continue
+        if len(message) <= remaining:
+            kept[index] = message
+            used += len(message) + 1
+        elif index == first_index:
+            kept[index] = message[:remaining]
+            used += remaining + 1
+    ordered = [kept[index] for index in sorted(kept)]
+    bounded = "\n".join(ordered)
+    if len(bounded) > _QUESTION_CONTEXT_MAX_CHARS:
+        return bounded[-_QUESTION_CONTEXT_MAX_CHARS:]
+    return bounded
 
 
 def _resolve_session_id(session_id: object) -> str:
