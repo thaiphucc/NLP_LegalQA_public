@@ -12,6 +12,7 @@ from legal_scraper.neo4j_importer import (
     Neo4jImporter,
     build_article_uid,
     build_clause_uid,
+    build_point_uid,
 )
 from legal_scraper.research_agent.contracts import (
     AbstainAction,
@@ -38,7 +39,7 @@ _ENVIRONMENT_NAMES = (
 )
 _HIERARCHY_TYPES = "HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT"
 _PLANTED_PHRASE = "Cấm bấm còi liên tục"
-_TRANSITION_MARKER = "thời điểm thực hiện hành vi"
+_TRANSITION_MARKER = "thời điểm thực hiện"
 _GENERIC_ABSTAIN_ANSWER = (
     "Không thể đưa ra kết luận có căn cứ cho câu hỏi này từ các thông tin "
     "tra cứu hiện có."
@@ -58,6 +59,13 @@ _SAFE_TRACE_FIELDS = (
     "stop_reason",
 )
 _SAFE_ARTIFACT_KEYS = {"strategy", "status", "stop_reason", "usage", "trace"}
+_INFRA_STOP_REASONS = frozenset(
+    {
+        "max_model_calls",
+        "max_tool_calls",
+        "no_progress",
+    }
+)
 
 
 def _require_live_environment() -> dict[str, str]:
@@ -292,6 +300,24 @@ def _run_live_agent(
 
 def _tool_events(result: AgentResult) -> list:
     return [event for event in result.trace if event.event == "tool"]
+
+
+def _tool_sequence(result: AgentResult) -> list[tuple]:
+    return [
+        (event.tool, event.result_code, event.uid) for event in _tool_events(result)
+    ]
+
+
+def _transition_uids(amending_doc: str) -> set[str]:
+    return {
+        build_article_uid(amending_doc, "54"),
+        build_clause_uid(amending_doc, "54", "1"),
+        build_clause_uid(amending_doc, "54", "2"),
+    }
+
+
+def _has_transition_conclusion(text: str) -> bool:
+    return _TRANSITION_MARKER in text or ("12/2024" in text and "01/01/2025" in text)
 
 
 def _assert_abstention_reason(result: AgentResult) -> None:
@@ -572,24 +598,10 @@ def test_live_agent_answers_multi_part_repeal_and_transition(
 
     _assert_grounded_answer(result, "bãi bỏ")
     text = _claims_and_answer_text(result)
-    assert any(
-        marker in text
-        for marker in (
-            "12/2024",
-            "01/01/2025",
-            _TRANSITION_MARKER,
-            "chuyển tiếp",
-        )
-    )
-    assert any(
-        event.uid
-        in {
-            build_article_uid(amending_doc, "54"),
-            build_clause_uid(amending_doc, "54", "1"),
-            build_clause_uid(amending_doc, "54", "2"),
-        }
-        for event in _tool_events(result)
-    )
+    assert _has_transition_conclusion(text)
+    transition_uids = _transition_uids(amending_doc)
+    assert transition_uids & {item.uid for item in result.evidence}
+    assert any(event.uid in transition_uids for event in _tool_events(result))
 
 
 def test_live_agent_answers_one_amending_point_two_original_points(
@@ -842,13 +854,22 @@ def test_live_agent_surfaces_conflicting_sources(isolated_graph: _IsolatedGraph)
     assert result.usage.tool_calls >= 1
     assert _tool_events(result)
     assert result.status in {"answered", "abstained"}
+    assert result.stop_reason not in _INFRA_STOP_REASONS
+    first_point = build_point_uid(first_doc, "6", "1", "a")
+    second_point = build_point_uid(second_doc, "6", "1", "a")
     if result.status == "abstained":
-        _assert_abstention_reason(result)
+        assert result.stop_reason == "abstained"
+        assert result.missing
         assert result.claims == []
     else:
         assert result.claims
         text = _claims_and_answer_text(result)
-        assert "mâu thuẫn" in text or ("100.000" in text and "200.000" in text)
+        assert "100.000" in text and "200.000" in text
+        assert "mâu thuẫn" in text
+        assert "không có mâu thuẫn" not in text
+        assert "không mâu thuẫn" not in text
+        evidence_uids = {item.uid for item in result.evidence}
+        assert {first_point, second_point} <= evidence_uids
 
 
 def test_live_agent_abstains_when_evidence_is_insufficient(
@@ -860,9 +881,12 @@ def test_live_agent_abstains_when_evidence_is_insufficient(
     result = _run_live_agent(isolated_graph, question)
 
     assert result.status == "abstained"
+    assert result.stop_reason == "abstained"
+    assert result.stop_reason not in _INFRA_STOP_REASONS
+    assert result.missing
+    assert "chưa đủ căn cứ" in result.answer.casefold()
     assert result.claims == []
     assert result.evidence == []
-    _assert_abstention_reason(result)
 
 
 def test_live_agent_changes_traces_when_amendment_edge_removed(
@@ -944,7 +968,8 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
     assert present_result.usage.tool_calls >= 1
     assert _tool_events(present_result)
     assert any(
-        event.tool == "follow_amendments" for event in _tool_events(present_result)
+        event.tool == "follow_amendments" and event.result_code == "ok"
+        for event in _tool_events(present_result)
     )
     _assert_grounded_answer(present_result, "bãi bỏ")
 
@@ -957,30 +982,29 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
     )
     _assert_safe_trace_artifact(absent_path, absent_result)
 
-    assert absent_result.status == "abstained"
-    assert absent_result.claims == []
-    _assert_abstention_reason(absent_result)
+    assert absent_result.status == "answered"
+    _assert_grounded_answer(absent_result, "bãi bỏ")
+    point_uid = build_point_uid(amending_doc, "52", "8", "d")
+    assert point_uid in {item.uid for item in absent_result.evidence}
+    absent_tools = _tool_events(absent_result)
     assert any(
         event.tool == "follow_amendments" and event.result_code == "no_relations"
-        for event in _tool_events(absent_result)
+        for event in absent_tools
     )
-
-    present_payload = _safe_trace_payload(present_result)
-    absent_payload = _safe_trace_payload(absent_result)
-    assert present_payload != absent_payload
-    assert (
-        present_result.status != absent_result.status
-        or present_result.stop_reason != absent_result.stop_reason
-        or present_result.usage.tool_calls != absent_result.usage.tool_calls
-        or [
-            (event.event, event.tool, event.result_code)
-            for event in present_result.trace
-        ]
-        != [
-            (event.event, event.tool, event.result_code)
-            for event in absent_result.trace
-        ]
+    assert any(
+        (
+            event.tool == "search_provisions"
+            and event.result_code in {"ok", "no_results"}
+        )
+        or (
+            event.tool == "read_provision"
+            and event.uid == point_uid
+            and event.result_code in {"ok", "read_truncated"}
+        )
+        for event in absent_tools
     )
+    assert _tool_sequence(present_result) != _tool_sequence(absent_result)
+    assert _safe_trace_payload(present_result) != _safe_trace_payload(absent_result)
 
 
 def test_live_agent_reports_partial_when_transitional_evidence_removed(
@@ -997,15 +1021,9 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
     _assert_safe_trace_artifact(full_path, full_result)
     _assert_grounded_answer(full_result, "bãi bỏ")
     full_text = _claims_and_answer_text(full_result)
-    assert any(
-        marker in full_text
-        for marker in (
-            "12/2024",
-            "01/01/2025",
-            _TRANSITION_MARKER,
-            "chuyển tiếp",
-        )
-    )
+    assert _has_transition_conclusion(full_text)
+    transition_uids = _transition_uids(amending_doc)
+    assert transition_uids & {item.uid for item in full_result.evidence}
 
     isolated_graph.delete_article(amending_doc, "54")
     removed_result = _run_live_agent(isolated_graph, question)
@@ -1016,12 +1034,35 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
     )
     _assert_safe_trace_artifact(removed_path, removed_result)
 
+    assert removed_result.stop_reason not in _INFRA_STOP_REASONS
     if removed_result.status == "abstained":
-        _assert_abstention_reason(removed_result)
+        assert removed_result.stop_reason == "abstained"
+        assert removed_result.missing
+        assert "chưa đủ căn cứ" in removed_result.answer.casefold()
+        assert (
+            _GENERIC_ABSTAIN_ANSWER.casefold() not in removed_result.answer.casefold()
+        )
         assert removed_result.claims == []
     else:
         assert removed_result.status == "answered"
-        assert removed_result.missing
         assert removed_result.stop_reason == "partial_verification"
-        assert _TRANSITION_MARKER not in _claims_and_answer_text(removed_result)
+        assert removed_result.missing
+        assert removed_result.claims
+        claims_text = " ".join(claim.text for claim in removed_result.claims).casefold()
+        assert not _has_transition_conclusion(claims_text)
+        assert "bãi bỏ" in claims_text
+        assert build_point_uid(amending_doc, "52", "8", "d") in {
+            item.uid for item in removed_result.evidence
+        }
+    full_tools = _tool_events(full_result)
+    removed_tools = _tool_events(removed_result)
+    assert any(
+        event.uid in transition_uids and event.result_code in {"ok", "read_truncated"}
+        for event in full_tools
+    )
+    assert not any(
+        event.uid in transition_uids and event.result_code in {"ok", "read_truncated"}
+        for event in removed_tools
+    )
+    assert _tool_sequence(full_result) != _tool_sequence(removed_result)
     assert _safe_trace_payload(full_result) != _safe_trace_payload(removed_result)
