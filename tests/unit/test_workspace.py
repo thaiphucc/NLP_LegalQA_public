@@ -6,6 +6,7 @@ selected page script only.
 
 from __future__ import annotations
 
+import copy
 import json
 from datetime import date
 from pathlib import Path
@@ -133,7 +134,7 @@ def workspace(monkeypatch):
     }
 
     def get(url, **kwargs):
-        calls.append(("GET", url, kwargs))
+        calls.append(("GET", url, copy.deepcopy(kwargs)))
         if url.endswith("/pilot/info"):
             if state["pilot_info"] is None:
                 raise requests.ConnectionError("pilot info unavailable")
@@ -150,7 +151,7 @@ def workspace(monkeypatch):
         raise AssertionError(f"unexpected GET {url}")
 
     def post(url, **kwargs):
-        calls.append(("POST", url, kwargs))
+        calls.append(("POST", url, copy.deepcopy(kwargs)))
         if url.endswith("/pilot/answers"):
             return _response(state["pilot_answer"])
         if url.endswith("/chat"):
