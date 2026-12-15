@@ -241,7 +241,7 @@ def extract_changes(document: ParsedDocument) -> list[ChangeCandidate]:
     seen_keys: set[tuple[str, ...]] = set()
     for span in sorted(document.spans, key=lambda item: (item.end - item.start, item.start)):
         text = span.text.strip()
-        if not text or span.kind == "quoted_amendment":
+        if not text or span.kind in {"quoted_amendment", "annex_note"}:
             continue
         change_type = _detect_change_type(text)
         if change_type is None:

@@ -170,6 +170,28 @@ def citation_for(
     if kind == "table":
         if not table_title or not table_units:
             return _review(span_id, snapshot_id, "table_missing_context", span=span)
+    if kind == "annex_note":
+        parent_id = span.get("parent_span_id")
+        if not parent_id:
+            return _review(span_id, snapshot_id, "unbound_annex_note", span=span)
+        parent = store.get_span(str(parent_id))
+        if (
+            parent is None
+            or str(parent.get("revision_id") or "") != str(span.get("revision_id") or "")
+            or str(parent.get("section_id") or "") != str(section_id)
+            or str(parent.get("kind") or "") != "table"
+        ):
+            return _review(span_id, snapshot_id, "missing_context", span=span)
+        parent_units = tuple(json.loads(parent.get("table_units_json") or "[]"))
+        parent_review_reason: str | None = None
+        if int(parent.get("review_required") or 0):
+            parent_review_reason = str(
+                parent.get("review_reason") or "table_missing_context"
+            )
+        if not parent.get("table_title") or not parent_units:
+            parent_review_reason = parent_review_reason or "table_missing_context"
+        if parent_review_reason is not None:
+            return _review(span_id, snapshot_id, parent_review_reason, span=span)
     if kind in {"clause", "point", "quoted_amendment"} and not span.get("parent_span_id"):
         return _review(span_id, snapshot_id, "missing_context", span=span)
 

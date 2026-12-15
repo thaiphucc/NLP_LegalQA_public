@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
 
 import legal_scraper.national.parse as parse_module
+from legal_scraper.national.changes import extract_changes, persist_changes
 from legal_scraper.national.documents import SourceDocument, store_document
 from legal_scraper.national.parse import parse_document as parse_document_fn
 from legal_scraper.national.parse import (
     PARSER_VERSION,
     parse_document,
+    parse_revision_id_for,
     store_parsed_document,
 )
 from legal_scraper.national.evidence import citation_for
@@ -237,6 +241,107 @@ def test_update_scope_local_to_central_clears_regions_and_manifest(tmp_path: Pat
         for edge in after["graph"]["edges"]["revision_region"]
         if edge["revision_id"] == stored.revision_id
     ]
+
+
+def _annex_fixture_document() -> SourceDocument:
+    fixture_path = (
+        Path(__file__).resolve().parents[2] / "fixtures" / "national" / "tt_bnv_04_2024.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    return SourceDocument(
+        source=fixture["source"],
+        source_id=fixture["source_id"],
+        document_number=fixture["document_number"],
+        title=fixture["title"],
+        issue_date=date.fromisoformat(fixture["issue_date"]),
+        effect_date=date.fromisoformat(fixture["effect_date"]),
+        expire_date=fixture["expire_date"],
+        doc_group=fixture["doc_group"],
+        doc_type=fixture["doc_type"],
+        effect_status=fixture["effect_status"],
+        organs=tuple(fixture["organs"]),
+        fields=tuple(fixture["fields"]),
+        regions=tuple(fixture["regions"]),
+        content_text=fixture["content_text"],
+        raw_metadata={"docGUId": fixture["source_id"]},
+        source_url="https://phapluat.gov.vn/api/legal-documents/detail?docGUId=168255&tabName=noidung",
+        readable_url="https://phapluat.gov.vn/legal-documents/168255",
+        fetched_at=datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_reparse_annex_fixture_preserves_legal_hash_and_old_objects_without_extra_candidates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = NationalStore(tmp_path)
+    document = _annex_fixture_document()
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    stored = store_document(store, document, now=now)
+    legal_hash = store.get_legal_revision(stored.revision_id)["legal_content_hash"]
+
+    monkeypatch.setattr(parse_module, "PARSER_VERSION", "vi-legal-parser-v1")
+    parsed_v1 = parse_document_fn(
+        document,
+        document_id=stored.document_id,
+        revision_id=stored.revision_id,
+    )
+    store_parsed_document(
+        store,
+        parsed_v1,
+        legal_revision_id=stored.revision_id,
+        now=now,
+    )
+    old_v1_id = stored.revision_id
+
+    monkeypatch.setattr(parse_module, "PARSER_VERSION", "vi-legal-parser-v2")
+    old_v2_id = parse_revision_id_for(stored.revision_id, "vi-legal-parser-v2")
+    parsed_v2 = parse_document_fn(
+        document,
+        document_id=stored.document_id,
+        revision_id=old_v2_id,
+    )
+    store_parsed_document(
+        store,
+        parsed_v2,
+        legal_revision_id=stored.revision_id,
+        now=now,
+    )
+    persist_changes(store, extract_changes(parsed_v2), now=now)
+    old_paths = {}
+    for old_id in (old_v1_id, old_v2_id):
+        row = store.get_parsed_revision(old_id)
+        assert row is not None
+        path = store.data_dir / row["object_path"]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == row["parsed_hash"]
+        old_paths[old_id] = (path, row["parsed_hash"])
+
+    monkeypatch.setattr(parse_module, "PARSER_VERSION", PARSER_VERSION)
+    first = reparse_stored_documents(store, now=now)
+    assert first["errors"] == []
+    assert first["reparsed"] == 1
+    active = store.get_active_parsed_revision(stored.revision_id)
+    assert active is not None
+    assert active["parser_version"] == PARSER_VERSION
+    assert active["revision_id"] not in {old_v1_id, old_v2_id}
+    assert store.get_legal_revision(stored.revision_id)["legal_content_hash"] == legal_hash
+    for old_id, (path, parsed_hash) in old_paths.items():
+        assert path.exists()
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == parsed_hash
+        assert store.get_parsed_revision(old_id)["parsed_hash"] == parsed_hash
+    active_spans = store.list_spans(active["revision_id"])
+    assert not [span for span in active_spans if span["review_reason"] == "orphan_clause"]
+    assert len([span for span in active_spans if span["kind"] == "annex_note"]) == 11
+    assert len([span for span in active_spans if span["kind"] == "table"]) == 3
+
+    candidates_after_first = store.list_change_candidates()
+    current_after_first = store.list_current_parsed_revisions()
+    second = reparse_stored_documents(store, now=now)
+    assert second["errors"] == []
+    assert second["reparsed"] == 0
+    assert store.list_change_candidates() == candidates_after_first
+    assert store.list_current_parsed_revisions() == current_after_first
+    assert store.get_active_parsed_revision(stored.revision_id)["revision_id"] == active["revision_id"]
 
 
 def test_sync_persists_change_candidates_into_review_queue(tmp_path: Path) -> None:

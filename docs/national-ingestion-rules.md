@@ -47,3 +47,8 @@ Implementation details (`src/legal_scraper/national/priority.py` + `sync.py` + `
 - Unreviewed change candidates and applicability rules stay `pending_review` / `insufficient_evidence`; priority never auto-approves them.
 - Amendment quotes and unknown targets must remain visibly review-flagged.
 - Publish only `ready` snapshots with matching manifests, hashes, exact offsets, and fulltext index online.
+- Annex and form headings (`PHỤ LỤC [SỐ] <number/Roman>`, `BIỂU MẪU [SỐ] <number/Roman>`) open their own sections only on a full-line match; reference sentences, numbered clauses and quoted amendment text must never open a section.
+- An annex/form table starts only with a real header token, at least two non-empty cells and a following pipe row; it stops before layout fragments, `Người lập biểu ...` signatures, `Ghi chú:`, headings and new annexes. Sparse body rows are kept, and a missing real title or unit keeps the table review-flagged.
+- Post-table `Ghi chú:` notes become `annex_note` spans under the table of the same section with exact offsets; notes without a parent table are preserved with `unbound_annex_note` and `review_required=True`.
+- `annex_note` spans never produce change candidates. A citation for an annex note requires its parent table in the same revision/section with valid title and units.
+- Reparse is idempotent: running `reparse` again without parser changes must report `reparsed=0` and create no new candidates while preserving old parsed objects and legal hashes.

@@ -18,7 +18,7 @@ from legal_scraper.national.source import revision_id_for
 from legal_scraper.national.store import NationalStore
 
 
-PARSER_VERSION = "vi-legal-parser-v2"
+PARSER_VERSION = "vi-legal-parser-v3"
 
 _RE_PART = re.compile(r"^Phần\s+(thứ\s+\S+|\d+|[IVXLC]+)\b[\.:]?\s*(.*)$", re.IGNORECASE)
 _RE_CHAPTER = re.compile(r"^Chương\s+([IVXLC]+|\d+)\b[\.:]?\s*(.*)$", re.IGNORECASE)
@@ -27,13 +27,19 @@ _RE_ARTICLE = re.compile(r"^Điều\s+(\d+[a-zđ]?)\b[\.:]?\s*(.*)$", re.IGNOREC
 _RE_CLAUSE = re.compile(r"^(\d+[a-zđ]?)[\.\)]\s+(.*)$", re.IGNORECASE)
 _RE_POINT = re.compile(r"^([a-zđ])[\)\.]\s+(.*)$", re.IGNORECASE)
 _RE_ANNEX = re.compile(
-    r"^PHỤ LỤC(?:\s+(?:[IVXLC]+|\d+))?(?:\s*[\.:\-–—]\s*(.*))?$",
+    r"^PHỤ\s+LỤC(?:\s+(?:SỐ\s+)?(?:[IVXLC]+|\d+))?(?:\s*[\.:\-–—]\s*(.*))?$",
+    re.IGNORECASE,
+)
+_RE_FORM = re.compile(
+    r"^BIỂU\s+MẪU(?:\s+(?:SỐ\s+)?(?:[IVXLC]+|\d+))?(?:\s*[\.:\-–—]\s*(.*))?$",
     re.IGNORECASE,
 )
 _RE_ATTACHED = re.compile(
     r"^(QUY CHẾ|ĐIỀU LỆ|QUY ĐỊNH)(?:\s*[\.:\-–—]\s*(.*))?$",
     re.IGNORECASE,
 )
+_RE_NOTE_HEADING = re.compile(r"^Ghi\s+chú\s*:\s*$", re.IGNORECASE)
+_RE_ANNEX_NOTE = re.compile(r"^(\d+[a-zđ]?)[\.\)]\s+(.*)$", re.IGNORECASE)
 _RE_AMENDMENT_TARGET = re.compile(
     r"(điểm\s+[a-zđ]\s+khoản\s+\d+[a-zđ]?\s+điều\s+\d+[a-zđ]?"
     r"|khoản\s+\d+[a-zđ]?\s+điều\s+\d+[a-zđ]?"
@@ -245,6 +251,8 @@ def _section_heading(text: str) -> tuple[str, str] | None:
     stripped = text.strip()
     if _RE_ANNEX.match(stripped):
         return "annex", stripped
+    if _RE_FORM.match(stripped):
+        return "form", stripped
     if _RE_ATTACHED.match(stripped):
         return "attached", stripped
     return None
@@ -287,21 +295,84 @@ def _is_layout_table_row(text: str) -> bool:
     )
 
 
-def _is_real_table_block(lines: list["_Line"], index: int) -> bool:
-    """Separate portal layout tables (letterhead, recipient box) from real tables."""
-    if index >= len(lines) or not _is_table_line(lines[index].text):
+def _is_layout_fragment(text: str) -> bool:
+    stripped = text.strip()
+    if _is_layout_table_row(stripped):
+        return True
+    return stripped.endswith("|") and "----------" in stripped
+
+
+def _is_note_heading(text: str) -> bool:
+    return bool(_RE_NOTE_HEADING.match(text.strip()))
+
+
+def _is_attached_note(text: str) -> bool:
+    stripped = text.strip()
+    return stripped.startswith("(") and "kèm theo" in stripped.casefold()
+
+
+def _is_signature_table_row(text: str) -> bool:
+    if not _is_table_line(text):
         return False
-    if _is_layout_table_row(lines[index].text):
-        return False
-    row_lines: list[str] = []
-    cursor = index
+    return "người lập biểu" in text.casefold()
+
+
+def _is_table_stop_line(text: str) -> bool:
+    stripped = text.strip()
+    if _is_layout_table_row(stripped) or _is_layout_fragment(stripped):
+        return True
+    if _is_signature_start(stripped) or _is_signature_table_row(stripped):
+        return True
+    if _is_note_heading(stripped):
+        return True
+    if _structural_heading(stripped) or _section_heading(stripped):
+        return True
+    if _is_page_artifact(stripped):
+        return True
+    return False
+
+
+def _table_row_end(lines: list["_Line"], start_index: int) -> int:
+    cursor = start_index
     while (
         cursor < len(lines)
         and _is_table_line(lines[cursor].text)
-        and not _is_layout_table_row(lines[cursor].text)
+        and not _is_table_stop_line(lines[cursor].text)
     ):
-        row_lines.append(lines[cursor].text.strip())
         cursor += 1
+    return cursor
+
+
+_TABLE_HEADER_TOKENS = (
+    "tt",
+    "stt",
+    "tên",
+    "nội dung",
+    "chỉ tiêu",
+    "đơn vị",
+    "ghi chú",
+    "cơ quan",
+    "tổ chức",
+    "ngành",
+    "lĩnh vực",
+    "mức",
+    "số lượng",
+)
+
+
+def _is_real_table_block(
+    lines: list["_Line"],
+    index: int,
+    *,
+    section_kind: str | None = None,
+) -> bool:
+    """Separate portal layout tables (letterhead, recipient box) from real tables."""
+    if index >= len(lines) or not _is_table_line(lines[index].text):
+        return False
+    if _is_table_stop_line(lines[index].text):
+        return False
+    row_end = _table_row_end(lines, index)
+    row_lines = [lines[cursor].text.strip() for cursor in range(index, row_end)]
     joined_upper = " ".join(row_lines).upper()
     if any(
         marker in joined_upper
@@ -317,31 +388,24 @@ def _is_real_table_block(lines: list["_Line"], index: int) -> bool:
         return False
     if len(row_lines) < 2:
         return False
-    cell_counts = [
-        sum(1 for cell in row.split("|") if cell.strip())
-        for row in row_lines
-    ]
-    if min(cell_counts) < 2:
+    first_cells = [cell.strip() for cell in row_lines[0].split("|")]
+    if sum(1 for cell in first_cells if cell) < 2:
         return False
-    first_cells = [cell.strip().casefold() for cell in row_lines[0].split("|")]
-    header_tokens = (
-        "tt",
-        "stt",
-        "tên",
-        "nội dung",
-        "chỉ tiêu",
-        "đơn vị",
-        "ghi chú",
-        "cơ quan",
-        "tổ chức",
-        "ngành",
-        "lĩnh vực",
-        "mức",
-        "số lượng",
+    first_cells_folded = [cell.casefold() for cell in first_cells]
+    has_header_token = any(
+        token in cell for cell in first_cells_folded for token in _TABLE_HEADER_TOKENS
     )
+    if section_kind in {"annex", "form"}:
+        if not has_header_token:
+            return False
+        if index + 1 >= len(lines):
+            return False
+        if not _is_table_line(lines[index + 1].text):
+            return False
+        return not _is_table_stop_line(lines[index + 1].text)
     if len(row_lines) >= 3:
         return True
-    return any(token in cell for cell in first_cells for token in header_tokens)
+    return has_header_token
 
 
 def _starts_quote(text: str) -> bool:
@@ -480,6 +544,8 @@ class _ParserState:
         self.in_signature = False
         self.expect_amendment_quote = False
         self.amendment_target: str | None = None
+        self.last_table_span: dict[str, Any] | None = None
+        self.section_has_span = False
 
     @property
     def section(self) -> dict[str, Any]:
@@ -607,6 +673,7 @@ class _ParserState:
         )
         self.stack.append(node)
         self.first_structural_in_section = True
+        self.section_has_span = True
         self._add_line_block(kind, line, path=structural_path, span_id=span_id)
         self.last_included_end = line.end
 
@@ -630,34 +697,178 @@ class _ParserState:
         self.in_signature = False
         self.expect_amendment_quote = False
         self.amendment_target = None
+        self.last_table_span = None
+        self.section_has_span = False
         self._add_line_block("section_heading", line, reason="section_header")
         self.last_line_end = line.end
 
+    def _annex_table_title(self, index: int) -> str:
+        if self.section["kind"] not in {"annex", "form"}:
+            return ""
+        cursor = index - 1
+        while cursor >= 0 and _is_attached_note(self.lines[cursor].text):
+            cursor -= 1
+        if cursor < 0:
+            return ""
+        candidate = self.lines[cursor].text.strip()
+        if not candidate:
+            return ""
+        if _is_table_line(candidate):
+            return ""
+        if _is_signature_start(candidate) or _is_signature_table_row(candidate):
+            return ""
+        if _is_page_artifact(candidate) or _is_layout_fragment(candidate):
+            return ""
+        if _is_note_heading(candidate) or _structural_heading(candidate):
+            return ""
+        if _RE_ANNEX.match(candidate):
+            return ""
+        if _section_heading(candidate) and not _RE_FORM.match(candidate):
+            return ""
+        letters = [character for character in candidate if character.isalpha()]
+        if not letters or candidate.upper() != candidate:
+            return ""
+        return candidate
+
+    def consume_annex_notes(self, index: int) -> int:
+        lines = self.lines
+        header_line = lines[index]
+        self._add_line_block(
+            "annex_note_header",
+            header_line,
+            reason="annex_note_header",
+        )
+        self.last_line_end = header_line.end
+        if self.in_signature:
+            self.in_signature = False
+            self.last_included_end = None
+        parent = self.last_table_span
+        if parent is not None and parent.get("section_id") != self.section["section_id"]:
+            parent = None
+        groups: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+        cursor = index + 1
+        while cursor < len(lines):
+            current_line = lines[cursor]
+            stripped = current_line.text.strip()
+            if _is_note_heading(stripped):
+                break
+            if _structural_heading(stripped) or _section_heading(stripped):
+                break
+            if _is_signature_start(stripped) or _is_signature_table_row(stripped):
+                break
+            if _is_layout_table_row(stripped) or _is_layout_fragment(stripped):
+                break
+            if _is_page_artifact(stripped):
+                break
+            if _is_table_line(stripped):
+                break
+            if (
+                _is_table_title(stripped)
+                and cursor + 1 < len(lines)
+                and _is_table_line(lines[cursor + 1].text)
+            ):
+                break
+            match = _RE_ANNEX_NOTE.match(stripped)
+            if match:
+                if current is not None:
+                    groups.append(current)
+                current = {
+                    "label": _normalize_label(match.group(1)),
+                    "lines": [current_line],
+                }
+            else:
+                if current is None:
+                    current = {
+                        "label": str(len(groups) + 1),
+                        "lines": [current_line],
+                    }
+                else:
+                    current["lines"].append(current_line)
+            cursor += 1
+        if current is not None:
+            groups.append(current)
+        for group in groups:
+            group_lines = group["lines"]
+            start = group_lines[0].start
+            end = group_lines[-1].end
+            label = str(group["label"])
+            prefix = (
+                str(parent["structural_path"])
+                if parent is not None
+                else str(self.section["section_id"])
+            )
+            base_path = f"{prefix}/annex_note:{label}"
+            key = (str(self.section["section_id"]), base_path)
+            occurrence = self.path_counters.get(key, 0) + 1
+            self.path_counters[key] = occurrence
+            structural_path = base_path if occurrence == 1 else f"{base_path}#{occurrence}"
+            span_id = _make_span_id(
+                self.revision_id,
+                str(self.section["section_id"]),
+                structural_path,
+                occurrence,
+            )
+            unbound = parent is None
+            self.spans.append(
+                ParsedSpan(
+                    span_id=span_id,
+                    revision_id=self.revision_id,
+                    document_id=self.document_id,
+                    section_id=str(self.section["section_id"]),
+                    kind="annex_note",
+                    label=label,
+                    structural_path=structural_path,
+                    occurrence=occurrence,
+                    text=self.content[start:end],
+                    start=start,
+                    end=end,
+                    parent_span_id=str(parent["span_id"]) if parent is not None else None,
+                    heading=None,
+                    review_required=unbound,
+                    review_reason="unbound_annex_note" if unbound else None,
+                )
+            )
+            for group_line in group_lines:
+                self._add_line_block(
+                    "annex_note",
+                    group_line,
+                    path=structural_path,
+                    span_id=span_id,
+                )
+            if self.stack:
+                self.last_included_end = end
+            self.last_line_end = end
+        return cursor
+
     def consume_table(self, index: int) -> int:
         lines = self.lines
-        start_index = index
+        title_line: _Line | None = None
         title = ""
         if (
             _is_table_title(lines[index].text)
             and index + 1 < len(lines)
             and _is_table_line(lines[index + 1].text)
+            and not _is_table_stop_line(lines[index + 1].text)
         ):
+            title_line = lines[index]
             title = lines[index].text.strip()
             row_start = index + 1
         else:
             row_start = index
+            title = self._annex_table_title(index)
         row_lines: list[_Line] = []
         cursor = row_start
         while (
             cursor < len(lines)
             and _is_table_line(lines[cursor].text)
-            and not _is_layout_table_row(lines[cursor].text)
+            and not _is_table_stop_line(lines[cursor].text)
         ):
             row_lines.append(lines[cursor])
             cursor += 1
         if not row_lines:
             return index + 1
-        start = lines[start_index].start
+        start = title_line.start if title_line is not None else row_lines[0].start
         end = row_lines[-1].end
         parent = self.stack[-1] if self.stack else None
         prefix = parent.structural_path if parent else self.section["section_id"]
@@ -719,10 +930,10 @@ class _ParserState:
                 end=end,
             )
         )
-        if title:
+        if title_line is not None:
             self._add_line_block(
                 "table_title",
-                lines[index],
+                title_line,
                 path=structural_path,
                 span_id=span_id,
             )
@@ -733,6 +944,16 @@ class _ParserState:
                 path=structural_path,
                 span_id=span_id,
             )
+        self.section_has_span = True
+        self.last_table_span = {
+            "span_id": span_id,
+            "structural_path": structural_path,
+            "section_id": str(self.section["section_id"]),
+            "review_required": review_required,
+            "review_reason": review_reason,
+            "table_title": title,
+            "table_units": units,
+        }
         if parent is not None:
             self.last_included_end = end
         self.last_line_end = end
@@ -825,6 +1046,7 @@ class _ParserState:
                 path=structural_path,
                 span_id=span_id,
             )
+        self.section_has_span = True
         if parent is not None:
             self.last_included_end = end
         self.last_line_end = end
@@ -839,9 +1061,14 @@ class _ParserState:
             section_match = _section_heading(stripped)
             if section_match is not None:
                 kind, title = section_match
-                self.start_new_section(kind, title, line)
-                index += 1
-                continue
+                if not (
+                    kind == "form"
+                    and self.section["kind"] == "annex"
+                    and not self.section_has_span
+                ):
+                    self.start_new_section(kind, title, line)
+                    index += 1
+                    continue
             heading = _structural_heading(stripped)
             if heading is not None:
                 if self.in_signature:
@@ -861,14 +1088,30 @@ class _ParserState:
                 self.last_line_end = line.end
                 index += 1
                 continue
+            if _is_signature_table_row(stripped):
+                self.close_all_nodes()
+                self.in_signature = True
+                self.last_included_end = None
+                self._add_line_block("signature_footer", line, reason="signature_footer")
+                self.last_line_end = line.end
+                index += 1
+                continue
             is_real_table = (
                 _is_table_line(stripped)
-                and _is_real_table_block(lines, index)
+                and _is_real_table_block(
+                    lines,
+                    index,
+                    section_kind=str(self.section["kind"]),
+                )
             ) or (
                 _is_table_title(stripped)
                 and index + 1 < len(lines)
                 and _is_table_line(lines[index + 1].text)
-                and _is_real_table_block(lines, index + 1)
+                and _is_real_table_block(
+                    lines,
+                    index + 1,
+                    section_kind=str(self.section["kind"]),
+                )
             )
             if is_real_table:
                 if self.in_signature:
@@ -893,6 +1136,15 @@ class _ParserState:
                 self.expect_amendment_quote = False
                 self.amendment_target = None
                 continue
+            if _is_note_heading(stripped) and (
+                self.section["kind"] in {"annex", "form"}
+                or (self.last_table_span is not None and not self.in_signature)
+            ):
+                if self.in_signature:
+                    self.in_signature = False
+                    self.last_included_end = None
+                index = self.consume_annex_notes(index)
+                continue
             if self.in_signature:
                 self._add_line_block("signature_footer", line, reason="signature_footer")
                 self.last_line_end = line.end
@@ -903,12 +1155,19 @@ class _ParserState:
                 self.last_line_end = line.end
                 index += 1
                 continue
+            if _is_layout_fragment(stripped):
+                layout_reason = (
+                    "document_header"
+                    if not self.first_structural_in_section
+                    and self.section["kind"] == "main"
+                    else "layout_table"
+                )
+                self._add_line_block("layout", line, reason=layout_reason)
+                self.last_line_end = line.end
+                index += 1
+                continue
             if not self.first_structural_in_section:
-                if (
-                    self.section["kind"] in {"attached", "annex"}
-                    and stripped.startswith("(")
-                    and "kèm theo" in stripped.casefold()
-                ):
+                if self.section["kind"] in {"attached", "annex"} and _is_attached_note(stripped):
                     self.section["title"] = f"{self.section['title']} {stripped}"
                 reason = (
                     "document_header"
@@ -1101,7 +1360,10 @@ def parse_document(
     if revision_id is None:
         binding = document_id or f"{record.source}|{record.source_id}"
         revision_id = revision_id_for(binding, legal_hash)
-    has_structure = any(_structural_heading(line.text) is not None for line in lines)
+    has_structure = any(
+        _structural_heading(line.text) is not None or _section_heading(line.text) is not None
+        for line in lines
+    )
     if not has_structure:
         return _parse_unstructured(
             record=record,
@@ -1117,7 +1379,16 @@ def parse_document(
         document_id=document_id,
         revision_id=revision_id,
     )
-    return state.build()
+    parsed = state.build()
+    if not parsed.spans and content.strip():
+        return _parse_unstructured(
+            record=record,
+            content=content,
+            lines=lines,
+            document_id=document_id,
+            revision_id=revision_id,
+        )
+    return parsed
 
 
 def parse_revision_id_for(

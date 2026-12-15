@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -40,6 +41,35 @@ def _source_document(
         raw_metadata={"docGUId": source_id},
         source_url=f"https://phapluat.gov.vn/api/legal-documents/detail?docGUId={source_id}&tabName=noidung",
         readable_url=f"https://phapluat.gov.vn/legal-documents/{source_id}",
+        fetched_at=datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc),
+    )
+
+
+def _annex_fixture() -> dict:
+    path = Path(__file__).resolve().parents[2] / "fixtures" / "national" / "tt_bnv_04_2024.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _annex_fixture_document() -> SourceDocument:
+    fixture = _annex_fixture()
+    return SourceDocument(
+        source=fixture["source"],
+        source_id=fixture["source_id"],
+        document_number=fixture["document_number"],
+        title=fixture["title"],
+        issue_date=date.fromisoformat(fixture["issue_date"]),
+        effect_date=date.fromisoformat(fixture["effect_date"]),
+        expire_date=fixture["expire_date"],
+        doc_group=fixture["doc_group"],
+        doc_type=fixture["doc_type"],
+        effect_status=fixture["effect_status"],
+        organs=tuple(fixture["organs"]),
+        fields=tuple(fixture["fields"]),
+        regions=tuple(fixture["regions"]),
+        content_text=fixture["content_text"],
+        raw_metadata={"docGUId": fixture["source_id"]},
+        source_url="https://phapluat.gov.vn/api/legal-documents/detail?docGUId=168255&tabName=noidung",
+        readable_url="https://phapluat.gov.vn/legal-documents/168255",
         fetched_at=datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc),
     )
 
@@ -458,3 +488,295 @@ def test_citation_for_object_hash_failure_requires_review(tmp_path: Path) -> Non
 
     assert citation.status == "review_required"
     assert citation.review_reason == "object_integrity_error"
+
+
+def test_annex_fixture_matches_source_payload_sha256() -> None:
+    fixture = _annex_fixture()
+
+    assert fixture["source_id"] == "168255"
+    assert fixture["document_number"] == "04/2024/TT-BNV"
+    assert fixture["source_object_path"] == (
+        "objects/legal/3e6237f11dafe207694bacf161287885fe3a036a84d71cefe3e96cbfe4812b35.json"
+    )
+    assert fixture["source_payload_sha256"] == (
+        "3e6237f11dafe207694bacf161287885fe3a036a84d71cefe3e96cbfe4812b35"
+    )
+    assert len(fixture["content_text"].split("\n")) == 148
+
+
+def test_fixture_annex_tables_and_notes_parse_without_orphan_clauses() -> None:
+    document = _annex_fixture_document()
+    parsed = parse_document(document, document_id="doc-168255", revision_id="rev-168255")
+
+    for span in parsed.spans:
+        assert parsed.content_text[span.start : span.end] == span.text
+    for block in parsed.blocks:
+        assert parsed.content_text[block.start : block.end] == block.text
+
+    assert [section.kind for section in parsed.sections] == ["main", "annex", "annex", "annex"]
+    annexes = [section for section in parsed.sections if section.kind == "annex"]
+    assert annexes[0].title.startswith("PHỤ LỤC SỐ 01")
+    assert annexes[1].title.startswith("PHỤ LỤC SỐ 02")
+    assert annexes[2].title.startswith("PHỤ LỤC SỐ 03")
+
+    articles = [span for span in parsed.spans if span.kind == "article"]
+    assert [span.label for span in articles] == ["1", "2", "3"]
+    assert not [span for span in parsed.spans if span.review_reason == "orphan_clause"]
+    assert not [span for span in parsed.spans if span.review_required]
+
+    tables = [span for span in parsed.spans if span.kind == "table"]
+    assert len(tables) == 3
+    assert len(parsed.tables) == 3
+    assert [span.section_id for span in tables] == ["annex:1", "annex:2", "annex:3"]
+    assert tables[0].table_title.startswith(
+        "SỐ LƯỢNG, CƠ CẤU NGẠCH CÔNG CHỨC TRONG CÁC CƠ QUAN, TỔ CHỨC HÀNH CHÍNH Ở TRUNG ƯƠNG"
+    )
+    assert tables[1].table_title.startswith(
+        "CƠ CẤU NGẠCH CÔNG CHỨC TRONG CÁC CƠ QUAN, TỔ CHỨC HÀNH CHÍNH Ở ĐỊA PHƯƠNG"
+    )
+    assert tables[2].table_title.startswith("CƠ CẤU NGẠCH CÔNG CHỨC TRONG CÁC CƠ QUAN, TỔ CHỨC ...")
+    for table, parsed_table in zip(tables, parsed.tables):
+        assert table.table_title
+        assert table.table_units
+        assert "%" in table.table_units
+        assert table.text.split("\n")[0].startswith("TT |")
+        assert "người lập biểu" not in table.text.casefold()
+        assert "Ghi chú:" not in table.text
+        assert parsed_table.headers[0] == "TT"
+        assert parsed_table.rows
+    assert any(row[0].startswith("TỔNG CỘNG") for row in parsed.tables[0].rows)
+    assert any(row[0] == "…" for row in parsed.tables[0].rows)
+
+    notes = [span for span in parsed.spans if span.kind == "annex_note"]
+    assert Counter(span.section_id for span in notes) == {
+        "annex:1": 4,
+        "annex:2": 3,
+        "annex:3": 4,
+    }
+    by_id = {span.span_id: span for span in parsed.spans}
+    for note in notes:
+        assert not note.review_required
+        assert note.parent_span_id is not None
+        parent = by_id[note.parent_span_id]
+        assert parent.kind == "table"
+        assert parent.section_id == note.section_id
+        assert note.structural_path == f"{parent.structural_path}/annex_note:{note.label}"
+        assert note.text.startswith(f"{note.label}.")
+    ordered = sorted(notes, key=lambda span: span.start)
+    assert "4. Cột số (15) đến cột số (25) tính đến thời điểm lập báo cáo hằng năm." in ordered[-1].text
+    assert ordered[0].text.startswith("1. Chỉ tính số lượng")
+    assert any(block.kind == "signature_footer" for block in parsed.blocks)
+    assert any(block.kind == "layout" for block in parsed.blocks)
+
+
+def test_fixture_first_and_last_annex_notes_are_citable(tmp_path: Path) -> None:
+    document = _annex_fixture_document()
+    store = NationalStore(tmp_path)
+    stored = store_document(store, document)
+    parsed = parse_document(
+        document,
+        document_id=stored.document_id,
+        revision_id=stored.revision_id,
+    )
+    store_parsed_document(store, parsed)
+    store.create_snapshot("snap-annex", [stored.revision_id])
+    notes = sorted(
+        (span for span in parsed.spans if span.kind == "annex_note"),
+        key=lambda span: span.start,
+    )
+
+    for note in (notes[0], notes[-1]):
+        citation = citation_for(note.span_id, "snap-annex", store=store)
+        assert citation.status == "valid", citation
+        assert citation.span_kind == "annex_note"
+        assert citation.quote == note.text
+        assert citation.section_id == note.section_id
+        assert citation.structural_path == note.structural_path
+
+
+def test_annex_notes_without_a_parent_table_are_kept_and_flagged(tmp_path: Path) -> None:
+    document = _source_document(
+        """
+        <p>PHỤ LỤC SỐ 01</p>
+        <p>Ghi chú:</p>
+        <p>1. Ghi chú không có bảng.</p>
+        <p>2. Dòng thứ hai.</p>
+        """
+    )
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+
+    notes = [span for span in parsed.spans if span.kind == "annex_note"]
+    assert [span.label for span in notes] == ["1", "2"]
+    assert all(span.review_required for span in notes)
+    assert all(span.review_reason == "unbound_annex_note" for span in notes)
+    assert all(span.parent_span_id is None for span in notes)
+    assert not any(span.review_reason == "orphan_clause" for span in parsed.spans)
+    for span in notes:
+        assert parsed.content_text[span.start : span.end] == span.text
+
+    store = NationalStore(tmp_path)
+    stored = store_document(store, document)
+    reparsed = parse_document(
+        document,
+        document_id=stored.document_id,
+        revision_id=stored.revision_id,
+    )
+    store_parsed_document(store, reparsed)
+    store.create_snapshot("snap-unbound", [stored.revision_id])
+    note = next(span for span in reparsed.spans if span.kind == "annex_note")
+    citation = citation_for(note.span_id, "snap-unbound", store=store)
+    assert citation.status == "review_required"
+    assert citation.review_reason == "unbound_annex_note"
+
+
+def test_annex_table_keeps_sparse_rows_stops_at_signature_and_flags_missing_context(
+    tmp_path: Path,
+) -> None:
+    document = _source_document(
+        """
+        <p>PHỤ LỤC SỐ 01</p>
+        <p>TT | Tên cơ quan | Ghi chú</p>
+        <p>1 | Vụ A |</p>
+        <p>… | | |</p>
+        <p>2 | Vụ B |</p>
+        <p>Người lập biểu (Ký và ghi rõ họ, tên) | Người đứng đầu | Ngày ...</p>
+        <p>Ghi chú:</p>
+        <p>1. Một ghi chú.</p>
+        """
+    )
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+
+    table = next(span for span in parsed.spans if span.kind == "table")
+    assert table.review_required
+    assert "table_missing_title" in (table.review_reason or "")
+    assert "table_missing_unit" in (table.review_reason or "")
+    assert "Người lập biểu" not in table.text
+    assert "Ghi chú:" not in table.text
+    assert any(row[0] == "…" for row in parsed.tables[0].rows)
+    assert any(block.kind == "signature_footer" for block in parsed.blocks)
+
+    note = next(span for span in parsed.spans if span.kind == "annex_note")
+    assert note.parent_span_id == table.span_id
+    assert not note.review_required
+    store = NationalStore(tmp_path)
+    stored = store_document(store, document)
+    reparsed = parse_document(
+        document,
+        document_id=stored.document_id,
+        revision_id=stored.revision_id,
+    )
+    store_parsed_document(store, reparsed)
+    store.create_snapshot("snap-missing-context", [stored.revision_id])
+    stored_note = next(span for span in reparsed.spans if span.kind == "annex_note")
+    citation = citation_for(stored_note.span_id, "snap-missing-context", store=store)
+    assert citation.status == "review_required"
+    assert citation.review_reason in {"table_missing_context", "table_missing_title,table_missing_unit"}
+
+
+def test_form_heading_opens_form_section_but_titles_table_right_under_empty_annex() -> None:
+    document = _source_document(
+        """
+        <p>BIỂU MẪU SỐ 01</p>
+        <p>Điều 1. Nội dung biểu mẫu</p>
+        <p>Nội dung biểu mẫu.</p>
+        <p>PHỤ LỤC SỐ 02</p>
+        <p>BIỂU MẪU SỐ 02</p>
+        <p>TT | Tên cơ quan | Ghi chú</p>
+        <p>1 | Vụ A |</p>
+        """
+    )
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+
+    assert [section.kind for section in parsed.sections] == ["main", "form", "annex"]
+    form_article = next(
+        span for span in parsed.spans if span.section_id == "form:1" and span.kind == "article"
+    )
+    assert form_article.structural_path == "form:1/article:1"
+    table = next(span for span in parsed.spans if span.kind == "table")
+    assert table.section_id == "annex:2"
+    assert table.table_title == "BIỂU MẪU SỐ 02"
+
+
+def test_annex_headings_do_not_split_references_or_multiline_quotes() -> None:
+    document = _source_document(
+        """
+        <p>Điều 1. Sửa đổi Phụ lục</p>
+        <p>1. Bổ sung Phụ lục số 03 ban hành kèm theo Thông tư số 13/2022/TT-BNV.</p>
+        <p>2. Sửa đổi Điều 3 Phụ lục số 01 như sau:</p>
+        <p>"PHỤ LỤC SỐ 01</p>
+        <p>PHỤ LỤC SỐ 02</p>
+        <p>Nội dung trích sửa đổi."</p>
+        <p>PHỤ LỤC SỐ 03</p>
+        <p>Nội dung phụ lục thật.</p>
+        """
+    )
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+
+    assert [section.kind for section in parsed.sections] == ["main", "annex"]
+    reference_clauses = [
+        span for span in parsed.spans if span.kind == "clause" and span.label in {"1", "2"}
+    ]
+    assert len(reference_clauses) == 2
+    assert "Phụ lục số 03" in reference_clauses[0].text
+    quote = next(span for span in parsed.spans if span.kind == "quoted_amendment")
+    assert "PHỤ LỤC SỐ 01" in quote.text
+    assert "PHỤ LỤC SỐ 02" in quote.text
+    assert "PHỤ LỤC SỐ 03" not in quote.text
+    assert not quote.review_required
+
+
+def test_annex_with_real_article_keeps_article_and_bound_notes() -> None:
+    document = _source_document(
+        """
+        <p>PHỤ LỤC SỐ 01</p>
+        <p>Điều 1. Nội dung phụ lục</p>
+        <p>1. Khoản thật trong phụ lục.</p>
+        <p>Bảng 1. Tiêu đề (Đơn vị: đồng)</p>
+        <p>Hành vi | Mức phạt</p>
+        <p>A | 100.000</p>
+        <p>Ghi chú:</p>
+        <p>1. Ghi chú sau bảng.</p>
+        <p>Dòng nối của ghi chú.</p>
+        """
+    )
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+
+    article = next(
+        span for span in parsed.spans if span.kind == "article" and span.section_id == "annex:1"
+    )
+    clause = next(
+        span for span in parsed.spans if span.kind == "clause" and span.section_id == "annex:1"
+    )
+    assert clause.parent_span_id == article.span_id
+    assert not clause.review_required
+    table = next(span for span in parsed.spans if span.kind == "table")
+    note = next(span for span in parsed.spans if span.kind == "annex_note")
+    assert note.parent_span_id == table.span_id
+    assert "Dòng nối của ghi chú." in note.text
+    assert parsed.content_text[note.start : note.end] == note.text
+
+
+def test_document_with_only_annex_table_is_structured_and_text_falls_back() -> None:
+    structured = _source_document(
+        """
+        <p>PHỤ LỤC SỐ 01</p>
+        <p>Bảng 1. Số liệu (Đơn vị: đồng)</p>
+        <p>TT | Hạng mục | Giá trị</p>
+        <p>1 | Một | 10</p>
+        """
+    )
+    parsed = parse_document(structured, document_id="doc-1", revision_id="rev-1")
+    assert [section.kind for section in parsed.sections] == ["main", "annex"]
+    assert any(span.kind == "table" for span in parsed.spans)
+    assert not any(span.review_reason == "unstructured_document" for span in parsed.spans)
+
+    unstructured = _source_document(
+        """
+        <p>PHỤ LỤC SỐ 01</p>
+        <p>Chỉ có chữ không phải bảng.</p>
+        """
+    )
+    fallback = parse_document(unstructured, document_id="doc-2", revision_id="rev-2")
+    assert len(fallback.spans) == 1
+    assert fallback.spans[0].review_required
+    assert fallback.spans[0].review_reason == "unstructured_document"
