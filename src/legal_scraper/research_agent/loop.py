@@ -122,7 +122,7 @@ class AgentLimits:
     max_tool_calls: int = 8
     max_model_calls: int = 12
     timeout_seconds: float = 120.0
-    max_output_tokens: int = 1200
+    max_output_tokens: int = 4096
     max_observation_chars: int = 24000
     clock: Callable[[], float] = field(default=time.monotonic)
 

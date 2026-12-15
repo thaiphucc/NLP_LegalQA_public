@@ -1597,7 +1597,7 @@ def test_agent_limits_validate_positive_values_and_are_frozen() -> None:
     assert limits.max_tool_calls == 8
     assert limits.max_model_calls == 12
     assert limits.timeout_seconds == 120.0
-    assert limits.max_output_tokens == 1200
+    assert limits.max_output_tokens == 4096
     assert limits.max_observation_chars == 24000
     with pytest.raises(FrozenInstanceError):
         limits.max_tool_calls = 1  # type: ignore[misc]
