@@ -234,6 +234,23 @@ def test_validate_tool_call_rejects_untrusted_arguments(
         validate_tool_call(name, arguments)
 
 
+def test_locate_schema_advertises_point_clause_dependency() -> None:
+    definition = next(
+        item
+        for item in tool_definitions()
+        if item["function"]["name"] == "locate_provision"
+    )
+
+    assert definition["function"]["parameters"]["dependentRequired"] == {
+        "point": ["clause"]
+    }
+    with pytest.raises(ValueError):
+        validate_tool_call(
+            "locate_provision",
+            '{"document":"decree","article":"6","point":"a"}',
+        )
+
+
 def test_locator_strips_components_and_resolves_to_candidate_model() -> None:
     action = validate_tool_call(
         "locate_provision",
@@ -581,6 +598,46 @@ def test_multiple_native_tool_calls_are_rejected() -> None:
         complete(make_provider(session))
 
     assert error.value.code == "invalid_tool_call"
+
+
+def test_registered_tool_not_offered_in_request_is_rejected() -> None:
+    payload = completion_payload(
+        calls=[
+            native_call(
+                name="read_provision",
+                arguments='{"ref":"cand_0123abcd_1"}',
+            )
+        ]
+    )
+    session = FakeSession([FakeResponse(payload=payload)])
+
+    with pytest.raises(ProviderError) as error:
+        complete(make_provider(session), tools=function_tools())
+
+    assert error.value.code == "invalid_tool_call"
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        ["not-an-object"],
+        [{"type": "custom", "function": {"name": "search_provisions"}}],
+        [{"type": "function", "function": {}}],
+        [{"type": "function", "function": {"name": "  "}}],
+        [function_tools()[0], function_tools()[0]],
+    ],
+    ids=["not-object", "wrong-type", "missing-name", "blank-name", "duplicate-name"],
+)
+def test_malformed_offered_tools_are_rejected_before_request(
+    tools: list[dict[str, Any]],
+) -> None:
+    session = FakeSession()
+
+    with pytest.raises(ProviderError) as error:
+        complete(make_provider(session), tools=tools)
+
+    assert error.value.code == "protocol_error"
+    assert session.calls == []
 
 
 @pytest.mark.parametrize(

@@ -55,6 +55,11 @@ class SearchProvisionsAction(Contract):
 
 
 class LocateProvisionAction(Contract):
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={"dependentRequired": {"point": ["clause"]}},
+    )
+
     action: Literal["locate_provision"] = "locate_provision"
     document: str = Field(min_length=1, max_length=100)
     article: str = Field(min_length=1, max_length=30)

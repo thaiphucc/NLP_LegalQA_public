@@ -258,6 +258,23 @@ def _reasoning_content(message: dict[str, Any]) -> str | None:
     return value
 
 
+def _offered_tool_names(tools: object) -> set[str]:
+    if not isinstance(tools, list):
+        raise ProviderError("protocol_error")
+    names: set[str] = set()
+    for offered in tools:
+        if not isinstance(offered, dict) or offered.get("type") != "function":
+            raise ProviderError("protocol_error")
+        function = offered.get("function")
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+            raise ProviderError("protocol_error")
+        name = function["name"]
+        if not name.strip() or name != name.strip() or name in names:
+            raise ProviderError("protocol_error")
+        names.add(name)
+    return names
+
+
 class OpenCodeGoProvider:
     """OpenCode Go transport with strict native tool-call validation."""
 
@@ -354,6 +371,7 @@ class OpenCodeGoProvider:
         """Request one model turn and validate, but never execute, its action."""
 
         _validate_messages(messages)
+        offered_names = _offered_tool_names(tools) if tools is not None else set()
         if (
             not isinstance(session_id, str)
             or not session_id.strip()
@@ -439,6 +457,8 @@ class OpenCodeGoProvider:
             raise ProviderError("invalid_tool_call")
         name = function["name"]
         arguments = function["arguments"]
+        if name not in offered_names:
+            raise ProviderError("invalid_tool_call")
         try:
             action = validate_tool_call(name, arguments)
         except ValueError:
