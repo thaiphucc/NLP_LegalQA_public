@@ -95,6 +95,25 @@ HELMET_SUGGESTION = {
     "suggested_offense": "rider_helmet",
     "observed_version_ids": ["rider_helmet@2025-01-01"],
 }
+NO_SUGGESTION_TRACE = {
+    **SUGGESTION,
+    "suggested_offense": None,
+    "observed_version_ids": [],
+    "tool_calls": [{"action": "search", "outcome": "candidates:0"}],
+}
+ORDINARY_CONDUCT_MISSING = {
+    "status": "needs_clarification",
+    "reason": "missing_profile",
+    "answer": "Hành vi có đúng trường hợp thông thường trong phạm vi bản thử nghiệm không?",
+    "missing_field": "ordinary_conduct",
+    "suggested_offense": None,
+    "version_id": None,
+    "fine_min_vnd": None,
+    "fine_max_vnd": None,
+    "sources": [],
+    "observed_version_ids": [],
+    "tool_calls": [],
+}
 OUT_OF_WINDOW = {
     "status": "insufficient_evidence",
     "reason": "out_of_window",
@@ -377,6 +396,61 @@ def test_suggestion_to_confirmed_choice_keeps_discovery_trace(app_test) -> None:
     assert "Điều 7 khoản 7 điểm c; signed PDF, trang in 20" in rendered
 
 
+def test_trace_survives_ordinary_conduct_clarification_before_answer(app_test) -> None:
+    app, calls = app_test(
+        responses=[
+            (HELMET_SUGGESTION, 200),
+            (ORDINARY_CONDUCT_MISSING, 200),
+            (ANSWERED, 200),
+        ]
+    )
+
+    _set_date(app, date(2025, 1, 1))
+    _submit(app)
+    assert app.session_state["discovery_trace"]["suggested_offense"] == "rider_helmet"
+
+    app.selectbox(key="offense_confirmation").select("Vượt đèn tín hiệu").run()
+    _submit(app)
+
+    assert calls[-1]["json"]["profile"]["ordinary_conduct"] is None
+    assert app.session_state["result"]["missing_field"] == "ordinary_conduct"
+    assert app.session_state["discovery_trace"]["suggested_offense"] == "rider_helmet"
+    assert "Vui lòng bổ sung: Hành vi có đúng trường hợp thông thường" in _all_text(app)
+
+    app.selectbox(key="profile_ordinary_conduct").select("Có").run()
+    assert app.session_state["discovery_trace"]["suggested_offense"] == "rider_helmet"
+
+    _submit(app)
+
+    assert calls[-1]["json"]["profile"]["ordinary_conduct"] is True
+    rendered = _all_text(app)
+    assert "Gợi ý ban đầu: Người lái không đội mũ bảo hiểm" in rendered
+    assert "Bạn đã xác nhận: Vượt đèn tín hiệu" in rendered
+    assert "Phiên bản áp dụng: red_light@2025-01-01" in rendered
+
+
+def test_trace_without_suggestion_keeps_tool_steps_and_skips_initial_step(
+    app_test,
+) -> None:
+    app, _calls = app_test(responses=[(NO_SUGGESTION_TRACE, 200), (ANSWERED, 200)])
+
+    _set_date(app, date(2025, 1, 1))
+    _submit(app)
+    assert app.session_state["discovery_trace"] == {
+        "suggested_offense": None,
+        "tool_calls": [{"action": "search", "outcome": "candidates:0"}],
+        "observed_version_ids": [],
+    }
+
+    app.selectbox(key="offense_confirmation").select("Vượt đèn tín hiệu").run()
+    _submit(app)
+
+    rendered = _all_text(app)
+    assert "Gợi ý ban đầu" not in rendered
+    assert "search: candidates:0" in rendered
+    assert "Phiên bản áp dụng: red_light@2025-01-01" in rendered
+
+
 def test_ordinary_conduct_change_keeps_trace_until_false(app_test) -> None:
     app, _calls = app_test(responses=[(SUGGESTION, 200)])
 
@@ -481,6 +555,9 @@ def test_failed_or_rejected_resubmission_clears_discovery_trace(
     _submit(app)
 
     assert app.session_state["discovery_trace"] is None
-    assert (app.session_state["result"] is None) is result_is_none
+    if result_is_none:
+        assert app.session_state["result"] is None
+    else:
+        assert app.session_state["result"] == second_response
     assert expected_text in _all_text(app)
     assert "Gợi ý ban đầu" not in _all_text(app)
