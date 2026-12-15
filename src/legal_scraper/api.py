@@ -12,7 +12,7 @@ import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from legal_scraper.config import ConfigurationError, RuntimeConfig
 from legal_scraper.research_agent.contracts import Claim, TraceEvent
@@ -30,7 +30,7 @@ load_dotenv()
 
 
 class ChatMessage(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
     role: str = Field(..., pattern="^(user|assistant)$")
     content: str
@@ -40,6 +40,13 @@ class ChatRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
     chat_history: list[ChatMessage] = Field(default_factory=list)
     conversation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,128}$")
+
+    @field_validator("query")
+    @classmethod
+    def _query_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("query must not be blank")
+        return value
     decompose: bool = True
     hybrid: bool = True
     aggregate: str = Field(default="rrf", pattern="^(rrf|mean_score|max)$")
@@ -460,6 +467,12 @@ def _run_agent_chat(req: ChatRequest) -> ChatResponse:
     )
     from legal_scraper.research_agent.opencode_go import ProviderError
 
+    if any(message.model_extra for message in req.chat_history):
+        raise HTTPException(
+            status_code=422,
+            detail="Agent chat history accepts only role and content",
+        )
+
     embedder = _components.get("embedder")
     reranker = _components.get("reranker")
     agent_model = _components.get("agent_model")
@@ -560,7 +573,10 @@ def chat(req: ChatRequest):
     reranker = _components["reranker"]
 
     timings: dict[str, float] = {}
-    history = [message.model_dump() for message in req.chat_history]
+    history = [
+        {"role": message.role, "content": message.content}
+        for message in req.chat_history
+    ]
     history = history[-req.max_history * 2 :]
 
     started = time.perf_counter()

@@ -709,6 +709,145 @@ def test_agent_chat_missing_model_component_returns_503_without_pipeline_fallbac
     assert called == []
 
 
+def test_agent_chat_rejects_extra_history_metadata_before_run(
+    monkeypatch, agent_components
+):
+    set_agent_env(monkeypatch)
+    api = agent_components
+    calls = patch_agent_run(monkeypatch, make_result())
+
+    with TestClient(api.app) as client:
+        response = client.post(
+            "/chat",
+            json={
+                "query": "Câu hỏi",
+                "chat_history": [
+                    {
+                        "role": "user",
+                        "content": "Câu trước",
+                        "metadata": {"source": "legacy-ui"},
+                        "timestamp": 123,
+                    }
+                ],
+            },
+        )
+
+    assert response.status_code == 422
+    assert "role and content" in response.json()["detail"]
+    assert calls == []
+    assert FakeToolbox.instances == []
+
+
+def test_agent_chat_rejects_blank_query_before_run(monkeypatch, agent_components):
+    set_agent_env(monkeypatch)
+    api = agent_components
+    calls = patch_agent_run(monkeypatch, make_result())
+
+    with TestClient(api.app) as client:
+        response = client.post("/chat", json={"query": "  \n\t  "})
+
+    assert response.status_code == 422
+    assert calls == []
+    assert FakeToolbox.instances == []
+
+
+def test_demo_chat_accepts_history_with_extra_metadata(monkeypatch, agent_components):
+    clear_env(monkeypatch)
+    monkeypatch.setenv("LEGALQA_DEMO", "1")
+    api = agent_components
+
+    with TestClient(api.app) as client:
+        response = client.post(
+            "/chat",
+            json={
+                "query": "không đội mũ bảo hiểm phạt bao nhiêu",
+                "chat_history": [
+                    {
+                        "role": "user",
+                        "content": "Câu trước",
+                        "metadata": {"source": "legacy-ui"},
+                        "timestamp": 123,
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "Trả lời trước",
+                        "message_id": "m1",
+                    },
+                ],
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["mode"] == "demo"
+
+
+def test_pipeline_chat_accepts_history_extra_metadata_and_filters_it(
+    monkeypatch, agent_components
+):
+    from types import SimpleNamespace
+
+    import legal_scraper.retrieval as retrieval_module
+    from legal_scraper import api
+
+    set_pipeline_env(monkeypatch)
+
+    class FakeRouter:
+        def route(self, query: str) -> str:
+            return "retrieve"
+
+    class FakeRewriter:
+        def __init__(self) -> None:
+            self.history_calls = []
+
+        def rewrite(self, history, query):
+            self.history_calls.append(history)
+            return query
+
+    fake_rewriter = FakeRewriter()
+    monkeypatch.setattr(
+        retrieval_module,
+        "retrieve_and_build_context",
+        lambda **kwargs: SimpleNamespace(
+            final_results=[],
+            timings={},
+            sub_queries=[],
+        ),
+    )
+    api._components.clear()
+    api._components.update(
+        {
+            "runtime": "pipeline",
+            "demo_mode": False,
+            "settings": object(),
+            "embedder": FakeEmbedder(),
+            "reranker": object(),
+            "rewriter": fake_rewriter,
+            "router": FakeRouter(),
+            "generator": object(),
+            "cypher_tool": None,
+        }
+    )
+
+    response = api.chat(
+        api.ChatRequest(
+            query="Câu hỏi",
+            chat_history=[
+                {
+                    "role": "user",
+                    "content": "Câu trước",
+                    "metadata": {"source": "legacy-ui"},
+                    "timestamp": 123,
+                }
+            ],
+        )
+    )
+
+    assert response.intent == "retrieve"
+    assert response.strategy is None
+    assert fake_rewriter.history_calls == [[{"role": "user", "content": "Câu trước"}]]
+    assert "metadata" not in fake_rewriter.history_calls[0][0]
+
+
 def test_pipeline_chat_runtime_still_uses_old_router(monkeypatch, agent_components):
     import legal_scraper.research_agent.loop as loop_module
     from legal_scraper import api

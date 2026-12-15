@@ -14,7 +14,11 @@ from legal_scraper.neo4j_importer import (
     build_clause_uid,
     build_point_uid,
 )
-from legal_scraper.research_agent.contracts import AbstainAction, tool_definitions
+from legal_scraper.research_agent.contracts import (
+    AbstainAction,
+    AgentResult,
+    tool_definitions,
+)
 from legal_scraper.research_agent.graph_tools import GraphToolbox
 from legal_scraper.research_agent.loop import AgentLimits, run_agent
 from legal_scraper.research_agent.opencode_go import (
@@ -34,7 +38,23 @@ _ENVIRONMENT_NAMES = (
     "LEGALQA_AGENT_LIVE",
 )
 _HIERARCHY_TYPES = "HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT"
-_PLANTED_PHRASE = "Nội dung thử nghiệm được trồng trong đồ thị cô lập."
+_PLANTED_PHRASE = "Cấm bấm còi liên tục"
+_TRANSITION_MARKER = "thời điểm thực hiện hành vi"
+_SAFE_TRACE_FIELDS = (
+    "step",
+    "event",
+    "purpose_code",
+    "result_code",
+    "tool",
+    "uid",
+    "candidate_count",
+    "amendment_step",
+    "elapsed_ms",
+    "input_tokens",
+    "output_tokens",
+    "stop_reason",
+)
+_SAFE_ARTIFACT_KEYS = {"strategy", "status", "stop_reason", "usage", "trace"}
 
 
 def _require_live_environment() -> dict[str, str]:
@@ -52,11 +72,75 @@ def _require_live_environment() -> dict[str, str]:
     return values
 
 
+class _KeywordGraphEmbedder(Neo4jEmbedder):
+    """Use real Neo4j keyword search without downloading the embedding model."""
+
+    def hybrid_search(self, labels, query, k=5):
+        return self.keyword_search(labels, query, k=k)
+
+
 def _write_json(path: Path, payload: dict) -> None:
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+
+def _parsed_payload(
+    *,
+    doc_identity: str,
+    doc_name: str,
+    effect_date: str,
+    articles: list[dict],
+    clauses: list[dict],
+    points: list[dict],
+) -> dict:
+    relationships = []
+    for article in articles:
+        relationships.append(
+            {
+                "from_label": "Document",
+                "from_id": doc_identity,
+                "type": "HAS_ARTICLE",
+                "to_label": "Article",
+                "to_id": article["number"],
+            }
+        )
+    for clause in clauses:
+        relationships.append(
+            {
+                "from_label": "Article",
+                "from_id": clause["parent_article"],
+                "type": "HAS_CLAUSE",
+                "to_label": "Clause",
+                "to_id": clause["number"],
+            }
+        )
+    for point in points:
+        relationships.append(
+            {
+                "from_label": "Clause",
+                "from_id": f"{point['parent_article']}.{point['parent_clause']}",
+                "type": "HAS_POINT",
+                "to_label": "Point",
+                "to_id": point["letter"],
+            }
+        )
+    return {
+        "nodes": {
+            "document": {
+                "doc_identity": doc_identity,
+                "doc_name": doc_name,
+                "doc_guid": f"guid-{doc_identity}",
+                "effect_date": f"{effect_date}T00:00:00",
+                "expire_date": None,
+            },
+            "articles": articles,
+            "clauses": clauses,
+            "points": points,
+        },
+        "relationships": relationships,
+    }
 
 
 def _cleanup_documents(importer: Neo4jImporter, doc_identities: list[str]) -> None:
@@ -74,115 +158,285 @@ def _cleanup_documents(importer: Neo4jImporter, doc_identities: list[str]) -> No
         ).consume()
 
 
-def _parsed_document(
-    *,
-    doc_identity: str,
-    doc_name: str,
-    article_content: str,
-) -> dict:
-    relationships = [
-        {
-            "from_label": "Document",
-            "from_id": doc_identity,
-            "type": "HAS_ARTICLE",
-            "to_label": "Article",
-            "to_id": "6",
-        },
-        {
-            "from_label": "Article",
-            "from_id": "6",
-            "type": "HAS_CLAUSE",
-            "to_label": "Clause",
-            "to_id": "1",
-        },
-        {
-            "from_label": "Clause",
-            "from_id": "6.1",
-            "type": "HAS_POINT",
-            "to_label": "Point",
-            "to_id": "a",
-        },
-    ]
-    return {
-        "nodes": {
-            "document": {
-                "doc_identity": doc_identity,
-                "doc_name": doc_name,
-                "doc_guid": f"guid-{doc_identity}",
-                "effect_date": "2025-01-01T00:00:00",
-                "expire_date": None,
-            },
-            "articles": [
-                {
-                    "number": "6",
-                    "title": "Điều 6. Quy định thử nghiệm cho agent",
-                    "content": article_content,
-                    "order": 6,
-                }
-            ],
-            "clauses": [
-                {
-                    "number": "1",
-                    "parent_article": "6",
-                    "content": "Khoản 1 thuộc Điều 6.",
-                    "order": 1,
-                }
-            ],
-            "points": [
-                {
-                    "letter": "a",
-                    "parent_article": "6",
-                    "parent_clause": "1",
-                    "content": _PLANTED_PHRASE,
-                    "order": 1,
-                }
-            ],
-        },
-        "relationships": relationships,
-    }
+class _IsolatedGraph:
+    def __init__(self, environment: dict[str, str], tmp_path: Path) -> None:
+        self.token = uuid4().hex
+        self.prefix = f"AGENT_LIVE_{self.token}"
+        self.tmp_path = tmp_path
+        self.documents: list[str] = []
+        self._sequence = 0
+        self.importer = Neo4jImporter(
+            environment["NEO4J_TEST_URI"],
+            environment["NEO4J_TEST_USER"],
+            environment["NEO4J_TEST_PASSWORD"],
+            environment["NEO4J_TEST_DATABASE"],
+        )
+        self.embedder = _KeywordGraphEmbedder(
+            environment["NEO4J_TEST_URI"],
+            environment["NEO4J_TEST_USER"],
+            environment["NEO4J_TEST_PASSWORD"],
+            environment["NEO4J_TEST_DATABASE"],
+        )
+
+    def document_id(self, suffix: str) -> str:
+        return f"{self.prefix}_{suffix}"
+
+    def _path(self, name: str) -> Path:
+        self._sequence += 1
+        return self.tmp_path / f"{self.token}_{self._sequence}_{name}.json"
+
+    def import_document(
+        self,
+        doc_identity: str,
+        *,
+        doc_name: str,
+        articles: list[dict],
+        clauses: list[dict] | None = None,
+        points: list[dict] | None = None,
+        effect_date: str = "2025-01-01",
+    ) -> str:
+        self.documents.append(doc_identity)
+        payload = _parsed_payload(
+            doc_identity=doc_identity,
+            doc_name=doc_name,
+            effect_date=effect_date,
+            articles=articles,
+            clauses=list(clauses or []),
+            points=list(points or []),
+        )
+        path = self._path("parsed")
+        _write_json(path, payload)
+        self.importer.import_parsed_file(path)
+        return doc_identity
+
+    def import_amends(self, amends: list[dict]) -> None:
+        path = self._path("amends")
+        _write_json(path, {"amends": amends})
+        self.importer.import_amends_file(path)
+
+    def delete_amends(self) -> None:
+        with self.importer.driver.session(database=self.importer.database) as session:
+            session.run(
+                """
+                MATCH (a)-[r:AMENDS]->(b)
+                WHERE a.uid STARTS WITH $prefix AND b.uid STARTS WITH $prefix
+                DELETE r
+                """,
+                prefix=f"{self.prefix}_",
+            ).consume()
+
+    def delete_article(self, document: str, article: str) -> None:
+        article_uid = build_article_uid(document, article)
+        with self.importer.driver.session(database=self.importer.database) as session:
+            session.run(
+                """
+                MATCH (root:Article {uid: $uid})
+                OPTIONAL MATCH (root)-[:HAS_CLAUSE|HAS_POINT*0..2]->(node)
+                WITH collect(DISTINCT node) AS nodes
+                UNWIND nodes AS node
+                DETACH DELETE node
+                """,
+                uid=article_uid,
+            ).consume()
+
+    def cleanup(self) -> None:
+        try:
+            _cleanup_documents(self.importer, self.documents)
+        finally:
+            self.embedder.close()
+            self.importer.close()
 
 
 @pytest.fixture
-def isolated_agent_graph(tmp_path: Path):
+def isolated_graph(tmp_path: Path):
     environment = _require_live_environment()
-    run_token = uuid4().hex
-    doc_identity = f"AGENT_LIVE_{run_token}_BASE"
-    input_path = tmp_path / "live_agent_graph.json"
-    importer = Neo4jImporter(
-        environment["NEO4J_TEST_URI"],
-        environment["NEO4J_TEST_USER"],
-        environment["NEO4J_TEST_PASSWORD"],
-        environment["NEO4J_TEST_DATABASE"],
-    )
-    embedder = Neo4jEmbedder(
-        environment["NEO4J_TEST_URI"],
-        environment["NEO4J_TEST_USER"],
-        environment["NEO4J_TEST_PASSWORD"],
-        environment["NEO4J_TEST_DATABASE"],
-    )
+    graph = _IsolatedGraph(environment, tmp_path)
     try:
-        _write_json(
-            input_path,
-            _parsed_document(
-                doc_identity=doc_identity,
-                doc_name="Văn bản thử nghiệm cho agent",
-                article_content=f"Điều 6. {_PLANTED_PHRASE}",
-            ),
-        )
-        imported = importer.import_parsed_file(input_path)
-        assert imported["nodes"] == 4
-        yield {
-            "embedder": embedder,
-            "document": doc_identity,
-            "article_uid": build_article_uid(doc_identity, "6"),
-            "clause_uid": build_clause_uid(doc_identity, "6", "1"),
-            "point_uid": build_point_uid(doc_identity, "6", "1", "a"),
-            "run_token": run_token,
-        }
+        yield graph
     finally:
-        embedder.close()
-        _cleanup_documents(importer, [doc_identity])
-        importer.close()
+        graph.cleanup()
+
+
+def _run_live_agent(
+    graph: _IsolatedGraph,
+    question: str,
+    *,
+    session_id: str | None = None,
+    timeout_seconds: float = 180.0,
+) -> AgentResult:
+    config = OpenCodeGoConfig.from_env()
+    provider = OpenCodeGoProvider(config)
+    toolbox = GraphToolbox(graph.embedder, None, run_id=uuid4().hex[:8])
+    try:
+        return run_agent(
+            question,
+            [],
+            provider,
+            toolbox,
+            AgentLimits(timeout_seconds=timeout_seconds),
+            session_id=session_id or f"live_{uuid4().hex[:16]}",
+        )
+    finally:
+        provider.close()
+
+
+def _tool_events(result: AgentResult) -> list:
+    return [event for event in result.trace if event.event == "tool"]
+
+
+def _claims_and_answer_text(result: AgentResult) -> str:
+    return " ".join(
+        [result.answer, *(claim.text for claim in result.claims)]
+    ).casefold()
+
+
+def _assert_grounded_answer(result: AgentResult, required_phrase: str) -> None:
+    assert result.status == "answered"
+    assert result.claims
+    assert result.usage.tool_calls >= 1
+    assert _tool_events(result)
+    assert required_phrase.casefold() in _claims_and_answer_text(result)
+    cited = {
+        evidence_id for claim in result.claims for evidence_id in claim.evidence_ids
+    }
+    assert cited
+    assert all(item.evidence_id in cited for item in result.evidence)
+
+
+def _safe_trace_payload(result: AgentResult) -> dict:
+    return {
+        "strategy": result.strategy,
+        "status": result.status,
+        "stop_reason": result.stop_reason,
+        "usage": result.usage.model_dump(mode="json"),
+        "trace": [
+            {field: getattr(event, field) for field in _SAFE_TRACE_FIELDS}
+            for event in result.trace
+        ],
+    }
+
+
+def _write_trace_artifact(result: AgentResult, name: str, default_dir: Path) -> Path:
+    configured = os.environ.get("LEGALQA_AGENT_TRACE_DIR", "").strip()
+    directory = Path(configured) if configured else default_dir
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.json"
+    _write_json(path, _safe_trace_payload(result))
+    return path
+
+
+def _assert_safe_trace_artifact(path: Path, result: AgentResult) -> None:
+    assert path.is_file()
+    raw = path.read_text(encoding="utf-8")
+    payload = json.loads(raw)
+    assert set(payload) == _SAFE_ARTIFACT_KEYS
+    assert set(payload["usage"]) == {
+        "model_calls",
+        "tool_calls",
+        "input_tokens",
+        "output_tokens",
+        "elapsed_ms",
+    }
+    for event in payload["trace"]:
+        assert set(event) <= set(_SAFE_TRACE_FIELDS)
+    for forbidden in ("question", "messages", "prompt", "answer", "claims", "evidence"):
+        assert forbidden not in payload
+    if result.answer:
+        assert result.answer not in raw
+
+
+def _create_repeal_transition_graph(
+    graph: _IsolatedGraph,
+) -> tuple[str, str, str]:
+    base_doc = graph.document_id("BASE")
+    amending_doc = graph.document_id("AMENDING")
+    graph.import_document(
+        base_doc,
+        doc_name="Văn bản gốc thử nghiệm",
+        effect_date="2020-01-01",
+        articles=[
+            {
+                "number": "6",
+                "title": "Điều 6. Quy định cũ",
+                "content": "Nội dung cũ của Điều 6.",
+                "order": 6,
+            }
+        ],
+    )
+    graph.import_document(
+        amending_doc,
+        doc_name="Văn bản sửa đổi thử nghiệm",
+        effect_date="2025-01-01",
+        articles=[
+            {
+                "number": "52",
+                "title": "Điều 52. Điều khoản bãi bỏ",
+                "content": "Nội dung Điều 52.",
+                "order": 52,
+            },
+            {
+                "number": "54",
+                "title": "Điều 54. Điều khoản chuyển tiếp",
+                "content": "Nội dung Điều 54.",
+                "order": 54,
+            },
+        ],
+        clauses=[
+            {
+                "number": "8",
+                "parent_article": "52",
+                "content": "Khoản 8 thuộc Điều 52.",
+                "order": 8,
+            },
+            {
+                "number": "1",
+                "parent_article": "54",
+                "content": (
+                    "Hành vi đã kết thúc trước ngày 01/01/2025 thì áp dụng "
+                    "quy định tại thời điểm thực hiện hành vi."
+                ),
+                "order": 1,
+            },
+            {
+                "number": "2",
+                "parent_article": "54",
+                "content": (
+                    "Hành vi đang thực hiện từ ngày 01/01/2025 thì áp dụng "
+                    "quy định tại ngày 01/01/2025."
+                ),
+                "order": 2,
+            },
+        ],
+        points=[
+            {
+                "letter": "d",
+                "parent_article": "52",
+                "parent_clause": "8",
+                "content": f"Bãi bỏ Điều 6 của văn bản {base_doc}.",
+                "order": 4,
+            }
+        ],
+    )
+    graph.import_amends(
+        [
+            {
+                "amending_doc_identity": amending_doc,
+                "amending_article": "52",
+                "amending_clause": "8",
+                "amending_point": "d",
+                "target_doc_identity": base_doc,
+                "target_article": "6",
+                "amend_type": "bãi bỏ",
+            }
+        ]
+    )
+    question = (
+        f"Theo văn bản {amending_doc}, điều nào bãi bỏ Điều 6 của văn bản "
+        f"{base_doc}? Đồng thời, theo Điều 54 của văn bản {amending_doc}, nếu "
+        "hành vi đã kết thúc tháng 12/2024 mà tháng 1/2025 mới phát hiện thì "
+        "áp dụng quy định nào?"
+    )
+    return base_doc, amending_doc, question
 
 
 def test_live_opencode_go_native_tool_round_trip():
@@ -242,42 +496,508 @@ def test_live_opencode_go_native_tool_round_trip():
         provider.close()
 
 
-def test_live_agent_researches_isolated_graph(isolated_agent_graph: dict):
-    _require_live_environment()
-    config = OpenCodeGoConfig.from_env()
-    provider = OpenCodeGoProvider(config)
-    toolbox = GraphToolbox(
-        isolated_agent_graph["embedder"],
-        None,
-        run_id=isolated_agent_graph["run_token"][:8],
+def test_live_agent_answers_planted_isolated_graph(isolated_graph: _IsolatedGraph):
+    doc = isolated_graph.import_document(
+        isolated_graph.document_id("PLANTED"),
+        doc_name="Văn bản thử nghiệm cho agent",
+        articles=[
+            {
+                "number": "6",
+                "title": "Điều 6. Quy định thử nghiệm",
+                "content": f"Điều 6. {_PLANTED_PHRASE}.",
+                "order": 6,
+            }
+        ],
+        clauses=[
+            {
+                "number": "1",
+                "parent_article": "6",
+                "content": "Khoản 1 thuộc Điều 6.",
+                "order": 1,
+            }
+        ],
+        points=[
+            {
+                "letter": "a",
+                "parent_article": "6",
+                "parent_clause": "1",
+                "content": f"Điểm a: {_PLANTED_PHRASE}.",
+                "order": 1,
+            }
+        ],
     )
     question = (
-        f"Trong văn bản có mã {isolated_agent_graph['document']}, "
-        "Điều 6 khoản 1 điểm a quy định nội dung gì? "
+        f"Trong văn bản {doc}, Điều 6 khoản 1 điểm a quy định nội dung gì? "
         "Hãy tra cứu đồ thị và trả lời ngắn gọn bằng tiếng Việt."
     )
-    try:
-        result = run_agent(
-            question,
-            [],
-            provider,
-            toolbox,
-            AgentLimits(timeout_seconds=90),
-            session_id=f"live_{isolated_agent_graph['run_token']}",
-        )
-    finally:
-        provider.close()
 
-    assert result.strategy == "agent"
-    assert result.status in {"answered", "clarification", "abstained"}
-    assert result.usage.model_calls >= 1
-    assert any(event.event == "model" for event in result.trace)
-    if result.status == "answered":
-        assert result.claims
-        cited = {
-            evidence_id for claim in result.claims for evidence_id in claim.evidence_ids
+    result = _run_live_agent(isolated_graph, question)
+
+    _assert_grounded_answer(result, _PLANTED_PHRASE)
+    assert any(
+        _PLANTED_PHRASE.casefold() in item.quote.casefold() for item in result.evidence
+    )
+
+
+def test_live_agent_answers_multi_part_repeal_and_transition(
+    isolated_graph: _IsolatedGraph,
+):
+    _base_doc, amending_doc, question = _create_repeal_transition_graph(isolated_graph)
+
+    result = _run_live_agent(isolated_graph, question)
+
+    _assert_grounded_answer(result, "bãi bỏ")
+    text = _claims_and_answer_text(result)
+    assert any(
+        marker in text
+        for marker in (
+            "12/2024",
+            "01/01/2025",
+            _TRANSITION_MARKER,
+            "chuyển tiếp",
+        )
+    )
+    assert any(
+        event.uid
+        in {
+            build_article_uid(amending_doc, "54"),
+            build_clause_uid(amending_doc, "54", "1"),
+            build_clause_uid(amending_doc, "54", "2"),
         }
-        assert cited
-        assert all(item.evidence_id in cited for item in result.evidence)
-        assert result.evidence
-        assert any(_PLANTED_PHRASE in item.quote for item in result.evidence)
+        for event in _tool_events(result)
+    )
+
+
+def test_live_agent_answers_one_amending_point_two_original_points(
+    isolated_graph: _IsolatedGraph,
+):
+    base_doc = isolated_graph.document_id("LICENSE_BASE")
+    amending_doc = isolated_graph.document_id("LICENSE_AMENDING")
+    isolated_graph.import_document(
+        base_doc,
+        doc_name="Văn bản gốc phân nhóm",
+        articles=[
+            {
+                "number": "7",
+                "title": "Điều 7. Phân nhóm",
+                "content": "Nội dung Điều 7.",
+                "order": 7,
+            }
+        ],
+        clauses=[
+            {
+                "number": "1",
+                "parent_article": "7",
+                "content": "Khoản 1 thuộc Điều 7.",
+                "order": 1,
+            }
+        ],
+        points=[
+            {
+                "letter": "c",
+                "parent_article": "7",
+                "parent_clause": "1",
+                "content": "Nội dung gốc của điểm c.",
+                "order": 3,
+            },
+            {
+                "letter": "d",
+                "parent_article": "7",
+                "parent_clause": "1",
+                "content": "Nội dung gốc của điểm d.",
+                "order": 4,
+            },
+            {
+                "letter": "đ",
+                "parent_article": "7",
+                "parent_clause": "1",
+                "content": "Nội dung gốc của điểm đ.",
+                "order": 5,
+            },
+        ],
+    )
+    isolated_graph.import_document(
+        amending_doc,
+        doc_name="Văn bản sửa đổi phân nhóm",
+        articles=[
+            {
+                "number": "9",
+                "title": "Điều 9. Sửa đổi",
+                "content": "Nội dung Điều 9.",
+                "order": 9,
+            }
+        ],
+        clauses=[
+            {
+                "number": "1",
+                "parent_article": "9",
+                "content": "Khoản 1 thuộc Điều 9.",
+                "order": 1,
+            }
+        ],
+        points=[
+            {
+                "letter": "a",
+                "parent_article": "9",
+                "parent_clause": "1",
+                "content": (
+                    "Sửa đổi, bổ sung điểm c và điểm d khoản 1 Điều 7 như sau: "
+                    "c) Nội dung mới của điểm c; d) Nội dung mới của điểm d."
+                ),
+                "order": 1,
+            }
+        ],
+    )
+    isolated_graph.import_amends(
+        [
+            {
+                "amending_doc_identity": amending_doc,
+                "amending_article": "9",
+                "amending_clause": "1",
+                "amending_point": "a",
+                "target_doc_identity": base_doc,
+                "target_article": "7",
+                "target_clause": "1",
+                "target_point": "c",
+                "amend_type": "sửa đổi, bổ sung",
+            },
+            {
+                "amending_doc_identity": amending_doc,
+                "amending_article": "9",
+                "amending_clause": "1",
+                "amending_point": "a",
+                "target_doc_identity": base_doc,
+                "target_article": "7",
+                "target_clause": "1",
+                "target_point": "d",
+                "amend_type": "sửa đổi, bổ sung",
+            },
+        ]
+    )
+    question = (
+        f"Trong văn bản {amending_doc}, điểm a khoản 1 Điều 9 sửa đổi, bổ sung "
+        f"những điểm nào của khoản 1 Điều 7 văn bản {base_doc}?"
+    )
+
+    result = _run_live_agent(isolated_graph, question)
+
+    _assert_grounded_answer(result, "điểm c")
+    assert "điểm d" in _claims_and_answer_text(result)
+
+
+def test_live_agent_asks_clarification_for_missing_vehicle_or_behavior(
+    isolated_graph: _IsolatedGraph,
+):
+    isolated_graph.import_document(
+        isolated_graph.document_id("CLARIFY"),
+        doc_name="Văn bản mức phạt",
+        articles=[
+            {
+                "number": "6",
+                "title": "Điều 6. Mức phạt",
+                "content": "Quy định mức phạt.",
+                "order": 6,
+            }
+        ],
+        clauses=[
+            {
+                "number": "9",
+                "parent_article": "6",
+                "content": "Khoản 9 quy định mức phạt.",
+                "order": 9,
+            }
+        ],
+        points=[
+            {
+                "letter": "a",
+                "parent_article": "6",
+                "parent_clause": "9",
+                "content": (
+                    "Phạt tiền từ 4.000.000 đồng đến 6.000.000 đồng đối với "
+                    "người điều khiển xe mô tô vượt đèn đỏ."
+                ),
+                "order": 1,
+            },
+            {
+                "letter": "b",
+                "parent_article": "6",
+                "parent_clause": "9",
+                "content": (
+                    "Phạt tiền từ 18.000.000 đồng đến 20.000.000 đồng đối với "
+                    "người điều khiển xe ô tô vượt đèn đỏ."
+                ),
+                "order": 2,
+            },
+        ],
+    )
+
+    result = _run_live_agent(isolated_graph, "Bị phạt bao nhiêu tiền?")
+
+    assert result.status == "clarification"
+    assert result.stop_reason == "clarification_requested"
+    assert result.answer.strip()
+    assert result.claims == []
+    assert result.evidence == []
+
+
+def test_live_agent_surfaces_conflicting_sources(isolated_graph: _IsolatedGraph):
+    first_doc = isolated_graph.document_id("CONFLICT_A")
+    second_doc = isolated_graph.document_id("CONFLICT_B")
+    isolated_graph.import_document(
+        first_doc,
+        doc_name="Văn bản A về xử phạt",
+        effect_date="2020-01-01",
+        articles=[
+            {
+                "number": "6",
+                "title": "Điều 6. Mức phạt",
+                "content": "Quy định mức phạt.",
+                "order": 6,
+            }
+        ],
+        clauses=[
+            {
+                "number": "1",
+                "parent_article": "6",
+                "content": "Khoản 1 quy định mức phạt.",
+                "order": 1,
+            }
+        ],
+        points=[
+            {
+                "letter": "a",
+                "parent_article": "6",
+                "parent_clause": "1",
+                "content": (
+                    "Phạt tiền 100.000 đồng đối với hành vi vượt đèn đỏ của xe mô tô."
+                ),
+                "order": 1,
+            }
+        ],
+    )
+    isolated_graph.import_document(
+        second_doc,
+        doc_name="Văn bản B về xử phạt",
+        effect_date="2025-01-01",
+        articles=[
+            {
+                "number": "6",
+                "title": "Điều 6. Mức phạt",
+                "content": "Quy định mức phạt.",
+                "order": 6,
+            }
+        ],
+        clauses=[
+            {
+                "number": "1",
+                "parent_article": "6",
+                "content": "Khoản 1 quy định mức phạt.",
+                "order": 1,
+            }
+        ],
+        points=[
+            {
+                "letter": "a",
+                "parent_article": "6",
+                "parent_clause": "1",
+                "content": (
+                    "Phạt tiền 200.000 đồng đối với hành vi vượt đèn đỏ của xe mô tô."
+                ),
+                "order": 1,
+            }
+        ],
+    )
+    question = (
+        f"Hai văn bản {first_doc} và {second_doc} quy định mức phạt cho hành vi "
+        "vượt đèn đỏ của xe mô tô khác nhau. Theo đồ thị, mức phạt nào đúng và "
+        "xử lý mâu thuẫn nguồn thế nào?"
+    )
+
+    result = _run_live_agent(isolated_graph, question)
+
+    assert result.usage.tool_calls >= 1
+    assert _tool_events(result)
+    assert result.status in {"answered", "abstained"}
+    if result.status == "abstained":
+        assert result.missing
+        assert result.claims == []
+    else:
+        assert result.claims
+        text = _claims_and_answer_text(result)
+        assert "mâu thuẫn" in text or ("100.000" in text and "200.000" in text)
+
+
+def test_live_agent_abstains_when_evidence_is_insufficient(
+    isolated_graph: _IsolatedGraph,
+):
+    missing_document = isolated_graph.document_id("DOES_NOT_EXIST")
+    question = f"Trong văn bản {missing_document}, Điều 99 quy định nội dung gì?"
+
+    result = _run_live_agent(isolated_graph, question)
+
+    assert result.status == "abstained"
+    assert result.claims == []
+    assert result.evidence == []
+    assert result.missing or "chưa đủ căn cứ" in result.answer.casefold()
+
+
+def test_live_agent_changes_traces_when_amendment_edge_removed(
+    isolated_graph: _IsolatedGraph, tmp_path: Path
+):
+    base_doc = isolated_graph.document_id("EDGE_BASE")
+    amending_doc = isolated_graph.document_id("EDGE_AMENDING")
+    isolated_graph.import_document(
+        base_doc,
+        doc_name="Văn bản gốc có điều bị bãi bỏ",
+        effect_date="2020-01-01",
+        articles=[
+            {
+                "number": "6",
+                "title": "Điều 6. Quy định cũ",
+                "content": "Nội dung cũ của Điều 6.",
+                "order": 6,
+            }
+        ],
+    )
+    isolated_graph.import_document(
+        amending_doc,
+        doc_name="Văn bản sửa đổi",
+        effect_date="2025-01-01",
+        articles=[
+            {
+                "number": "52",
+                "title": "Điều 52. Điều khoản bãi bỏ",
+                "content": "Nội dung Điều 52.",
+                "order": 52,
+            }
+        ],
+        clauses=[
+            {
+                "number": "8",
+                "parent_article": "52",
+                "content": "Khoản 8 thuộc Điều 52.",
+                "order": 8,
+            }
+        ],
+        points=[
+            {
+                "letter": "d",
+                "parent_article": "52",
+                "parent_clause": "8",
+                "content": f"Bãi bỏ Điều 6 của văn bản {base_doc}.",
+                "order": 4,
+            }
+        ],
+    )
+    isolated_graph.import_amends(
+        [
+            {
+                "amending_doc_identity": amending_doc,
+                "amending_article": "52",
+                "amending_clause": "8",
+                "amending_point": "d",
+                "target_doc_identity": base_doc,
+                "target_article": "6",
+                "amend_type": "bãi bỏ",
+            }
+        ]
+    )
+    question = (
+        f"Theo đồ thị, điều nào của văn bản {amending_doc} bãi bỏ Điều 6 của "
+        f"văn bản {base_doc}?"
+    )
+
+    present_result = _run_live_agent(isolated_graph, question)
+    present_path = _write_trace_artifact(
+        present_result,
+        f"{isolated_graph.token}_edge_present",
+        tmp_path / "traces",
+    )
+    _assert_safe_trace_artifact(present_path, present_result)
+
+    assert present_result.status == "answered"
+    assert present_result.claims
+    assert present_result.usage.tool_calls >= 1
+    assert _tool_events(present_result)
+    assert any(
+        event.tool == "follow_amendments" for event in _tool_events(present_result)
+    )
+    _assert_grounded_answer(present_result, "bãi bỏ")
+
+    isolated_graph.delete_amends()
+    absent_result = _run_live_agent(isolated_graph, question)
+    absent_path = _write_trace_artifact(
+        absent_result,
+        f"{isolated_graph.token}_edge_removed",
+        tmp_path / "traces",
+    )
+    _assert_safe_trace_artifact(absent_path, absent_result)
+
+    assert absent_result.status == "answered"
+    _assert_grounded_answer(absent_result, "bãi bỏ")
+    amending_point_uid = build_point_uid(amending_doc, "52", "8", "d")
+    assert any(item.uid == amending_point_uid for item in absent_result.evidence)
+
+    present_payload = _safe_trace_payload(present_result)
+    absent_payload = _safe_trace_payload(absent_result)
+    assert present_payload != absent_payload
+    assert (
+        present_result.status != absent_result.status
+        or present_result.stop_reason != absent_result.stop_reason
+        or present_result.usage.tool_calls != absent_result.usage.tool_calls
+        or [
+            (event.event, event.tool, event.result_code)
+            for event in present_result.trace
+        ]
+        != [
+            (event.event, event.tool, event.result_code)
+            for event in absent_result.trace
+        ]
+    )
+
+
+def test_live_agent_reports_partial_when_transitional_evidence_removed(
+    isolated_graph: _IsolatedGraph, tmp_path: Path
+):
+    _base_doc, amending_doc, question = _create_repeal_transition_graph(isolated_graph)
+
+    full_result = _run_live_agent(isolated_graph, question)
+    full_path = _write_trace_artifact(
+        full_result,
+        f"{isolated_graph.token}_transition_present",
+        tmp_path / "traces",
+    )
+    _assert_safe_trace_artifact(full_path, full_result)
+    _assert_grounded_answer(full_result, "bãi bỏ")
+    full_text = _claims_and_answer_text(full_result)
+    assert any(
+        marker in full_text
+        for marker in (
+            "12/2024",
+            "01/01/2025",
+            _TRANSITION_MARKER,
+            "chuyển tiếp",
+        )
+    )
+
+    isolated_graph.delete_article(amending_doc, "54")
+    removed_result = _run_live_agent(isolated_graph, question)
+    removed_path = _write_trace_artifact(
+        removed_result,
+        f"{isolated_graph.token}_transition_removed",
+        tmp_path / "traces",
+    )
+    _assert_safe_trace_artifact(removed_path, removed_result)
+
+    if removed_result.status == "abstained":
+        assert (
+            removed_result.missing
+            or "chưa đủ căn cứ" in removed_result.answer.casefold()
+        )
+        assert removed_result.claims == []
+    else:
+        assert removed_result.status == "answered"
+        assert removed_result.missing
+        assert removed_result.stop_reason == "partial_verification"
+        assert _TRANSITION_MARKER not in _claims_and_answer_text(removed_result)
+    assert _safe_trace_payload(full_result) != _safe_trace_payload(removed_result)
