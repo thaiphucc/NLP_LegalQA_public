@@ -183,6 +183,60 @@ def test_parse_pending_with_existing_snapshot_preserves_old_spans_and_hash(
     assert current_parsed_revision_ids(store) == [active["revision_id"]]
 
 
+def test_update_scope_local_to_central_clears_regions_and_manifest(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    document = _document(
+        "<p>Điều 1. Phạm vi điều chỉnh</p><p>Nội dung.</p>",
+        source_id="scope-clear-1",
+    )
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    stored = store_document(store, document, now=now)
+    parsed = parse_document(
+        document,
+        document_id=stored.document_id,
+        revision_id=stored.revision_id,
+    )
+    store_parsed_document(
+        store,
+        parsed,
+        legal_revision_id=stored.revision_id,
+        now=now,
+    )
+    store.update_document_scope(
+        stored.document_id,
+        jurisdiction="Thái Nguyên",
+        level="local",
+        region_codes=("Thái Nguyên",),
+        now=now,
+    )
+    store.create_snapshot("scope-snap", [stored.revision_id], now=now)
+    before = build_manifest(store, "scope-snap")
+    assert before["graph"]["regions"]
+
+    store.update_document_scope(
+        stored.document_id,
+        jurisdiction=None,
+        level="central",
+        region_codes=(),
+        now=now,
+    )
+    assert store.get_document(stored.document_id)["level"] == "central"
+    assert store.get_document_regions(stored.document_id) == []
+    assert store.get_legal_revision(stored.revision_id)["regions_json"] == "[]"
+    after = build_manifest(store, "scope-snap")
+    assert after["graph"]["regions"] == []
+    assert not [
+        edge
+        for edge in after["graph"]["edges"]["document_region"]
+        if edge["document_id"] == stored.document_id
+    ]
+    assert not [
+        edge
+        for edge in after["graph"]["edges"]["revision_region"]
+        if edge["revision_id"] == stored.revision_id
+    ]
+
+
 def test_sync_persists_change_candidates_into_review_queue(tmp_path: Path) -> None:
     store = NationalStore(tmp_path)
     document = _document(

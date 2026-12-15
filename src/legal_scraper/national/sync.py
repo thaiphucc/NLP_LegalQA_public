@@ -805,7 +805,12 @@ def _apply_scope_metadata(
 ) -> None:
     organs = json.loads(str(legal_rev.get("organs_json") or "[]"))
     existing_regions = json.loads(str(legal_rev.get("regions_json") or "[]"))
-    jurisdiction, level, derived_regions = infer_document_scope(organs, existing_regions)
+    jurisdiction, level, derived_regions = infer_document_scope(organs)
+    if not derived_regions and existing_regions:
+        jurisdiction, level, derived_regions = infer_document_scope(
+            (),
+            existing_regions,
+        )
     if jurisdiction is None and level is None and not derived_regions:
         return
     document = store.get_document(document_id) or {}

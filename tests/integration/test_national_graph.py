@@ -429,3 +429,81 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
     assert resumed.resumed is True
     assert resumed.counts_actual["passage_chunks"] == resumed.counts_expected["passage_chunks"]
     assert resumed.counts_actual["passage_chunks"] >= 1
+
+
+def test_republish_reconciles_changed_document_regions_without_stale_edges(
+    tmp_path: Path,
+    graph_connection: object,
+) -> None:
+    driver, _ = graph_connection
+    store = NationalStore(tmp_path / "store")
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    _, document_id, revision_id = _prepare_document(
+        store,
+        content=(
+            "<p>Điều 1. Phạm vi</p>"
+            "<p>1. Nội dung cần kiểm tra vùng địa bàn.</p>"
+        ),
+    )
+    store.update_document_scope(
+        document_id,
+        jurisdiction="Quận 7",
+        level="local",
+        region_codes=("Quận 7",),
+        now=now,
+    )
+    first_snapshot = f"snap-{uuid.uuid4().hex}"
+    store.create_snapshot(first_snapshot, [revision_id])
+    first = publish(
+        first_snapshot,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="fulltext",
+    )
+    assert first.status == "ready"
+    assert first.counts_actual["regions"] == 1
+    assert first.relationships_actual["document_region"] == 1
+    assert first.relationships_actual["revision_region"] == 1
+
+    store.update_document_scope(
+        document_id,
+        jurisdiction="Quận 6",
+        level="local",
+        region_codes=("Quận 6",),
+        now=now,
+    )
+    second_snapshot = f"snap-{uuid.uuid4().hex}"
+    store.create_snapshot(second_snapshot, [revision_id])
+    second = publish(
+        second_snapshot,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="fulltext",
+    )
+    assert second.status == "ready"
+    assert second.counts_actual["regions"] == 1
+    assert second.relationships_actual["document_region"] == 1
+    assert second.relationships_actual["revision_region"] == 1
+
+    store.update_document_scope(
+        document_id,
+        jurisdiction=None,
+        level="central",
+        region_codes=(),
+        now=now,
+    )
+    third_snapshot = f"snap-{uuid.uuid4().hex}"
+    store.create_snapshot(third_snapshot, [revision_id])
+    third = publish(
+        third_snapshot,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="fulltext",
+    )
+    assert third.status == "ready"
+    assert third.counts_actual["regions"] == 0
+    assert third.relationships_actual["document_region"] == 0
+    assert third.relationships_actual["revision_region"] == 0

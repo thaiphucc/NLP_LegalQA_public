@@ -11,6 +11,7 @@ from typing import Any, Callable
 import pytest
 
 from legal_scraper.national.documents import (
+    infer_document_scope,
     AttachmentRef,
     SourceDocument,
     fetch_and_store_document,
@@ -411,6 +412,20 @@ def test_effect_date_change_invalidates_previous_review_approval(tmp_path: Path)
     assert approval["status"] == "invalidated"
     assert approval["invalidation_reason"] == "legal_revision_changed"
     assert store.get_legal_revision(first.revision_id) is not None
+
+
+def test_infer_document_scope_preserves_district_and_central_levels() -> None:
+    assert infer_document_scope(["UBND Quận 6"]) == (
+        "Quận 6",
+        "local",
+        ("Quận 6",),
+    )
+    assert infer_document_scope(["HĐND Tỉnh Thái Nguyên"]) == (
+        "Thái Nguyên",
+        "local",
+        ("Thái Nguyên",),
+    )
+    assert infer_document_scope(["Bộ Nội vụ"]) == (None, "central", ())
 
 
 def test_identity_keeps_same_number_documents_in_different_localities_separate(

@@ -81,9 +81,10 @@ class ObjectIntegrityError(NationalError):
 _LOCAL_ISSUER_RE = re.compile(
     r"^(?:ubnd|hđnd|ủy ban nhân dân|hội đồng nhân dân|tòa án nhân dân|toà án nhân dân|"
     r"viện kiểm sát nhân dân)\s+"
-    r"(?:tỉnh|thành phố|tp\.?|huyện|quận|thị xã)\s+(.+)$",
+    r"((?:tỉnh|thành phố|tp\.?|huyện|quận|thị xã)\s+.+)$",
     re.IGNORECASE,
 )
+_PROVINCE_PREFIX_RE = re.compile(r"^(?:tỉnh|thành phố|tp\.?)\s+(.+)$", re.IGNORECASE)
 _CENTRAL_ISSUER_PREFIXES = (
     "quốc hội",
     "chính phủ",
@@ -123,7 +124,10 @@ def infer_document_scope(
         if match:
             locality = match.group(1).strip(" .,;")
             if locality:
-                return locality, "local", (locality,)
+                province = _PROVINCE_PREFIX_RE.match(locality)
+                display = province.group(1).strip(" .,;") if province else locality
+                if display:
+                    return display, "local", (display,)
     for organ in cleaned_organs:
         lowered = organ.casefold()
         if any(lowered.startswith(prefix) for prefix in _CENTRAL_ISSUER_PREFIXES):

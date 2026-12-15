@@ -845,6 +845,44 @@ class GraphPublisher:
             if interrupt_after == "provisions":
                 raise PublishInterrupted(snapshot_id, publish_run_id, "provisions")
 
+            document_ids = [
+                str(row["document_id"])
+                for row in graph.get("documents", [])
+                if row.get("document_id")
+            ]
+            for batch in iter_batches(
+                ({"document_id": item} for item in document_ids),
+                max_rows=self.max_rows,
+                max_bytes=self.max_bytes,
+            ):
+                session.execute_write(
+                    lambda tx, b=batch: tx.run(
+                        """
+                        UNWIND $rows AS row
+                        MATCH (d:Document {document_id: row.document_id})
+                        OPTIONAL MATCH (d)-[r:HAS_FIELD|ISSUED_BY|APPLIES_TO_REGION]->()
+                        DELETE r
+                        """,
+                        rows=b,
+                    ).consume()
+                )
+            for batch in iter_batches(
+                ({"revision_id": item} for item in revision_ids),
+                max_rows=self.max_rows,
+                max_bytes=self.max_bytes,
+            ):
+                session.execute_write(
+                    lambda tx, b=batch: tx.run(
+                        """
+                        UNWIND $rows AS row
+                        MATCH (r:Revision {revision_id: row.revision_id})
+                        OPTIONAL MATCH (r)-[rel:HAS_FIELD|ISSUED_BY|APPLIES_TO_REGION]->()
+                        DELETE rel
+                        """,
+                        rows=b,
+                    ).consume()
+                )
+
             edges = graph.get("edges", {})
             edge_queries: dict[str, str] = {
                 "snapshot_revision": """

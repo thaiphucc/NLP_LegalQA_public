@@ -1898,17 +1898,29 @@ class NationalStore:
                 UPDATE legal_revisions
                 SET jurisdiction = COALESCE(?, jurisdiction),
                     level = COALESCE(?, level),
-                    regions_json = CASE WHEN ? THEN ? ELSE regions_json END
+                    regions_json = ?
                 WHERE document_id = ?
                 """,
                 (
                     jurisdiction,
                     level,
-                    int(bool(codes)),
                     _json_text(codes),
                     document_id,
                 ),
             )
+            existing_regions = connection.execute(
+                "SELECT region_code FROM document_regions WHERE document_id = ?",
+                (document_id,),
+            ).fetchall()
+            for row in existing_regions:
+                if str(row["region_code"]) not in codes:
+                    connection.execute(
+                        """
+                        DELETE FROM document_regions
+                        WHERE document_id = ? AND region_code = ?
+                        """,
+                        (document_id, row["region_code"]),
+                    )
             if codes:
                 valid_from = str(document["effect_date"] or document["issue_date"] or "")
                 for code in codes:
