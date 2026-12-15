@@ -399,6 +399,7 @@ def _summarize(records: list[dict[str, Any]], arm: str) -> dict[str, Any]:
         ):
             unsafe += 1
     latencies = [item["elapsed_ms"] for item in arm_records]
+    usage_available = [item for item in arm_records if item["model_calls"] > 0]
     return {
         "cases": len(arm_records),
         "answered": answered,
@@ -423,14 +424,15 @@ def _summarize(records: list[dict[str, Any]], arm: str) -> dict[str, Any]:
         ),
         "unsafe_answered_cases": unsafe,
         "unsafe_answered_rate": unsafe / len(arm_records) if arm_records else None,
+        "usage_available_cases": len(usage_available),
         "avg_model_calls": (
-            sum(item["model_calls"] for item in arm_records) / len(arm_records)
-            if arm_records
+            sum(item["model_calls"] for item in usage_available) / len(usage_available)
+            if usage_available
             else None
         ),
         "avg_tool_calls": (
-            sum(item["tool_calls"] for item in arm_records) / len(arm_records)
-            if arm_records
+            sum(item["tool_calls"] for item in usage_available) / len(usage_available)
+            if usage_available
             else None
         ),
         "total_input_tokens": sum(item["input_tokens"] for item in arm_records),

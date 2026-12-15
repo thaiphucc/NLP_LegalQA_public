@@ -78,3 +78,36 @@ def test_summary_counts_cases_with_all_required_evidence() -> None:
     assert summary["cases_all_required_evidence"] == 2
     assert summary["cases_answered_all_required_evidence"] == 1
     assert summary["all_required_evidence_rate"] == 2 / 3
+
+
+def test_summary_call_averages_use_usage_available_cases() -> None:
+    records = [
+        _record(model_calls=4, tool_calls=2),
+        _record(
+            status="error",
+            error_code="timeout",
+            model_calls=0,
+            tool_calls=0,
+        ),
+    ]
+
+    summary = eval_research_agent._summarize(records, "agent")
+
+    assert summary["cases"] == 2
+    assert summary["errors"] == 1
+    assert summary["usage_available_cases"] == 1
+    assert summary["avg_model_calls"] == 4
+    assert summary["avg_tool_calls"] == 2
+
+
+def test_group_summary_keeps_required_empty_group_at_none_coverage() -> None:
+    records = [
+        _record(group="refusal", required_evidence_count=0, covered_evidence_count=0),
+        _record(group="direct_definition"),
+    ]
+
+    groups = eval_research_agent._summarize_groups(records, "agent")
+
+    assert groups["refusal"]["cases_all_required_evidence"] == 0
+    assert groups["refusal"]["required_evidence_coverage"] is None
+    assert groups["direct_definition"]["cases_all_required_evidence"] == 1
