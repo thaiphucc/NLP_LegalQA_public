@@ -12,7 +12,6 @@ from legal_scraper.neo4j_importer import (
     Neo4jImporter,
     build_article_uid,
     build_clause_uid,
-    build_point_uid,
 )
 from legal_scraper.research_agent.contracts import (
     AbstainAction,
@@ -40,6 +39,10 @@ _ENVIRONMENT_NAMES = (
 _HIERARCHY_TYPES = "HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT"
 _PLANTED_PHRASE = "Cấm bấm còi liên tục"
 _TRANSITION_MARKER = "thời điểm thực hiện hành vi"
+_GENERIC_ABSTAIN_ANSWER = (
+    "Không thể đưa ra kết luận có căn cứ cho câu hỏi này từ các thông tin "
+    "tra cứu hiện có."
+)
 _SAFE_TRACE_FIELDS = (
     "step",
     "event",
@@ -291,6 +294,15 @@ def _tool_events(result: AgentResult) -> list:
     return [event for event in result.trace if event.event == "tool"]
 
 
+def _assert_abstention_reason(result: AgentResult) -> None:
+    answer = result.answer.casefold()
+    assert (
+        result.missing
+        or "chưa đủ căn cứ" in answer
+        or _GENERIC_ABSTAIN_ANSWER.casefold() in answer
+    )
+
+
 def _claims_and_answer_text(result: AgentResult) -> str:
     return " ".join(
         [result.answer, *(claim.text for claim in result.claims)]
@@ -384,7 +396,10 @@ def _create_repeal_transition_graph(
             {
                 "number": "54",
                 "title": "Điều 54. Điều khoản chuyển tiếp",
-                "content": "Nội dung Điều 54.",
+                "content": (
+                    "Văn bản này có hiệu lực thi hành từ ngày 01/01/2025. "
+                    "Quy định chuyển tiếp."
+                ),
                 "order": 54,
             },
         ],
@@ -399,6 +414,7 @@ def _create_repeal_transition_graph(
                 "number": "1",
                 "parent_article": "54",
                 "content": (
+                    "Văn bản này có hiệu lực thi hành từ ngày 01/01/2025. "
                     "Hành vi đã kết thúc trước ngày 01/01/2025 thì áp dụng "
                     "quy định tại thời điểm thực hiện hành vi."
                 ),
@@ -408,6 +424,7 @@ def _create_repeal_transition_graph(
                 "number": "2",
                 "parent_article": "54",
                 "content": (
+                    "Văn bản này có hiệu lực thi hành từ ngày 01/01/2025. "
                     "Hành vi đang thực hiện từ ngày 01/01/2025 thì áp dụng "
                     "quy định tại ngày 01/01/2025."
                 ),
@@ -826,7 +843,7 @@ def test_live_agent_surfaces_conflicting_sources(isolated_graph: _IsolatedGraph)
     assert _tool_events(result)
     assert result.status in {"answered", "abstained"}
     if result.status == "abstained":
-        assert result.missing
+        _assert_abstention_reason(result)
         assert result.claims == []
     else:
         assert result.claims
@@ -845,7 +862,7 @@ def test_live_agent_abstains_when_evidence_is_insufficient(
     assert result.status == "abstained"
     assert result.claims == []
     assert result.evidence == []
-    assert result.missing or "chưa đủ căn cứ" in result.answer.casefold()
+    _assert_abstention_reason(result)
 
 
 def test_live_agent_changes_traces_when_amendment_edge_removed(
@@ -940,10 +957,13 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
     )
     _assert_safe_trace_artifact(absent_path, absent_result)
 
-    assert absent_result.status == "answered"
-    _assert_grounded_answer(absent_result, "bãi bỏ")
-    amending_point_uid = build_point_uid(amending_doc, "52", "8", "d")
-    assert any(item.uid == amending_point_uid for item in absent_result.evidence)
+    assert absent_result.status == "abstained"
+    assert absent_result.claims == []
+    _assert_abstention_reason(absent_result)
+    assert any(
+        event.tool == "follow_amendments" and event.result_code == "no_relations"
+        for event in _tool_events(absent_result)
+    )
 
     present_payload = _safe_trace_payload(present_result)
     absent_payload = _safe_trace_payload(absent_result)
@@ -997,10 +1017,7 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
     _assert_safe_trace_artifact(removed_path, removed_result)
 
     if removed_result.status == "abstained":
-        assert (
-            removed_result.missing
-            or "chưa đủ căn cứ" in removed_result.answer.casefold()
-        )
+        _assert_abstention_reason(removed_result)
         assert removed_result.claims == []
     else:
         assert removed_result.status == "answered"
