@@ -1,6 +1,6 @@
 # Evaluation Summary
 
-This page summarizes a sanitized snapshot of the internal evaluation results from the original coursework repository. Raw QA datasets, row-level model outputs, private credentials, generated databases, and large experiment artifacts are intentionally omitted from this public portfolio release.
+This page summarizes a sanitized snapshot of the internal evaluation results from the original coursework repository. Raw legacy QA datasets, row-level model outputs, private credentials, generated databases, and large experiment artifacts are intentionally omitted from this public portfolio release. The frozen agent evaluation set included below contains only public questions, exact required evidence UIDs, and expected outcome labels.
 
 ## What Was Evaluated
 
@@ -87,7 +87,7 @@ This section reports the new adaptive research-agent work; it is separate from t
 | Adaptive agent | 3 | 0 | 3 | 5 | 2/9 | 2/9 | 2/12 (16.7%) | 6/6 (100%) | 1/11 | 4.09 / 2.45 | 325,182 / 23,233 | 109.3s / 120.0s |
 | Agent, no `follow_amendments` | 2 | 0 | 0 | 9 | 1/9 | 1/9 | 1/12 (8.3%) | 4/4 (100%) | 1/11 | 1.64 / 0.55 | 60,221 / 6,161 | 120.0s / 887.3s* |
 
-\* One `agent_no_amendments` timeout recorded 887,340 ms. An immediate isolated reproduction of the same case (`penalty_02`) completed in 144s wall time with `elapsed_ms=120,012`, so the 887s full-run latency is an unreproduced outlier; treat p95 for that arm as provisional. Agent/one-shot claims are verified before being returned, so 100% supported for agent arms means verified claims emitted, not that every attempted claim passed verification. Error rows record zero usage, so average call/token figures include errored cases at zero.
+\* One `agent_no_amendments` timeout recorded 887,340 ms. An immediate isolated reproduction of the same case (`penalty_02`) completed in 144s wall time with `elapsed_ms=120,012`, so the 887s full-run latency is an unreproduced outlier; treat p95 for that arm as provisional. Claim denominators differ: for one-shot, 11/32 is verification-supported claims over all model-submitted claims across runs; for the agent arms, 6/6 and 4/4 count verified claims emitted over emitted claims because the loop exposes only verified claims (rejected/attempted claims are not retained in `AgentResult`), so those 100% figures are verification-filter guarantees rather than attempted-claim pass rates. The legacy pipeline has no structured claim verification (n/a). Error rows record zero usage, so average call/token figures include errored cases at zero.
 
 ### By group and observed failure modes
 
@@ -96,4 +96,4 @@ This section reports the new adaptive research-agent work; it is separate from t
 - **Refusal case:** legacy answered (unsafe), one-shot abstained, adaptive agent abstained, no-amendments arm timed out.
 - **Adaptive agent did not show an improvement on this frozen set:** 5/11 timeouts, 2/12 required-evidence coverage, one unsafe answer (`direct_01`, partial verification missing the exact article UID). The no-amendments arm was worse (9/11 timeouts), so the run does not isolate a graph benefit from timeout/latency effects.
 - **Wasted or losing detours:** `direct_01` used 9 model / 5 tool calls for 0/1 required evidence versus one-shot's 4/4 for 1/1; `hierarchy_02` used 11/5 versus one-shot 6/4 with identical 1/1 coverage and answered status; `penalty_01..04` and `clarify_01` ended in timeout instead of answering or clarifying.
-- **Comparison limitation:** the legacy pipeline answers every case and has no structured claim verification, while one-shot/agent use hard verification and strict observation/time budgets. The 11-case single run and stochastic provider/verifier outputs mean these are measured results, not proof of a general improvement or regression.
+- **Comparison limitation:** the legacy pipeline answers every case and has no structured claim verification. One-shot and agent share hard verification and the 24,000-character observation cap; only the adaptive agent enforces the 120s total request budget and the 8-tool / 12-model call caps (one-shot uses a per-model-call timeout and retrieval calls outside that total budget). The 11-case single run and stochastic provider/verifier outputs mean these are measured results, not proof of a general improvement or regression.
