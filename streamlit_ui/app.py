@@ -428,8 +428,15 @@ def render_agent_message(message: dict) -> None:
                 render_source_card(source)
 
     missing = message.get("missing") or []
-    if missing:
-        st.warning("Phần chưa đủ căn cứ: " + "; ".join(str(item) for item in missing))
+    content_folded = " ".join(str(content).casefold().split())
+    undisclosed_missing = [
+        str(item)
+        for item in missing
+        if str(item).strip()
+        and " ".join(str(item).casefold().split()) not in content_folded
+    ]
+    if undisclosed_missing:
+        st.warning("Phần chưa đủ căn cứ: " + "; ".join(undisclosed_missing))
 
     trace = message.get("trace") or []
     stop_reason = message.get("stop_reason")
