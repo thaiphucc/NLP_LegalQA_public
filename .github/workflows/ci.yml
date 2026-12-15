@@ -63,7 +63,7 @@ jobs:
           uv run --frozen ruff format --check src/ tests/ scripts/ streamlit_ui/
 
       - name: Run offline unit tests
-        run: uv run --frozen pytest
+        run: uv run --frozen --extra dev --extra ui pytest
 
       - name: Run Neo4j import integration test
         env:

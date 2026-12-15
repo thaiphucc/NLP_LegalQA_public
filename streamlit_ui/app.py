@@ -394,6 +394,11 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+if os.getenv("LEGALQA_DEMO", "").strip().lower() in {"1", "true", "yes", "on"}:
+    st.info("Chế độ mẫu: câu trả lời, nguồn và thời gian đều là dữ liệu minh họa.")
+else:
+    st.info("Hỏi đáp qua API riêng. Xem chế độ và trạng thái kết nối ở thanh bên.")
+
 if status != "ok":
     st.warning(
         "⚠️ Lỗi kết nối hoặc API chưa sẵn sàng. Bạn vẫn có thể nhập câu hỏi nhưng hệ thống có thể không phản hồi.",
