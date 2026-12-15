@@ -334,6 +334,22 @@ def test_embedder_keyword_search_preserves_failure_cause_without_printing(
     ]
 
 
+def test_embedder_hierarchy_query_bounds_document_depth_to_six() -> None:
+    driver = FakeDriver()
+    embedder = Neo4jEmbedder("bolt://test", "user", "password", "agent-test")
+    embedder._driver = driver
+
+    result = embedder.fetch_node_hierarchy([POINT_UID])
+
+    assert result == {}
+    query = driver.queries[0][0]
+    assert (
+        "-[:HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT *1..6]->"
+        in query
+    )
+    assert driver.queries[0][1] == {"uids": [POINT_UID]}
+
+
 def test_embedder_vector_search_uses_read_only_parameterized_queries() -> None:
     other_article_uid = "100/2019/NĐ-CP::article::7"
 
@@ -460,7 +476,9 @@ def test_read_creates_unique_verbatim_segments_with_parent_and_document_metadata
     assert all(item.quote in root["content"] for item in observation.evidence[:2])
     assert observation.evidence[-1].quote == child["content"]
     assert observation.evidence[-1].context == (
-        "Chương II: Chương thử nghiệm > Điều 6: Điều 6. Nội dung thử nghiệm"
+        "Chương II: Chương thử nghiệm > "
+        "Điều 6: Điều 6. Nội dung thử nghiệm\n"
+        "Đoạn thứ nhất.\n\nĐoạn thứ hai."
     )
     assert observation.evidence[0].context == "Chương II: Chương thử nghiệm"
     assert observation.evidence[0].document_number == "100/2019/NĐ-CP"
@@ -474,6 +492,79 @@ def test_read_creates_unique_verbatim_segments_with_parent_and_document_metadata
         candidate.candidate_id.startswith("cand_")
         for candidate in observation.candidates
     )
+
+
+def test_direct_point_read_cites_parent_content_in_hierarchy_order() -> None:
+    article = node(
+        ARTICLE_UID,
+        "Article",
+        content="Điều kiện chung của điều.",
+        title="Điều 6. Điều kiện áp dụng",
+    )
+    clause = node(
+        CLAUSE_UID,
+        "Clause",
+        content="Điều kiện cụ thể của khoản cha.",
+    )
+    point = node(POINT_UID, "Point", content="Nội dung của điểm đang đọc.")
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            return [read_record(point, parents=[article, clause])]
+        if "MATCH (node:Point" in query:
+            return [{"node": point}]
+        return []
+
+    toolbox, _, _ = graph_tool(embedder=FakeEmbedder(FakeDriver(handler)))
+    located = toolbox.locate_provision("100/2019/NĐ-CP", "6", "1", "a")
+
+    observation = toolbox.read_provision(located.candidates[0].candidate_id)
+
+    assert observation.code == "ok"
+    assert [item.uid for item in observation.evidence] == [
+        ARTICLE_UID,
+        CLAUSE_UID,
+        POINT_UID,
+    ]
+    assert [item.evidence_id for item in observation.evidence] == [
+        f"ev_{RUN_ID}_1",
+        f"ev_{RUN_ID}_2",
+        f"ev_{RUN_ID}_3",
+    ]
+    point_context = observation.evidence[-1].context
+    assert article["content"] in point_context
+    assert clause["content"] in point_context
+    assert toolbox.get_evidence(f"ev_{RUN_ID}_1").quote == article["content"]
+    assert toolbox.get_evidence(f"ev_{RUN_ID}_2").quote == clause["content"]
+    assert [candidate.uid for candidate in observation.candidates] == [
+        ARTICLE_UID,
+        CLAUSE_UID,
+        POINT_UID,
+    ]
+
+
+def test_point_read_counts_parent_provisions_toward_max_read_nodes() -> None:
+    article = node(ARTICLE_UID, "Article", content="Nội dung điều bị giới hạn.")
+    clause = node(CLAUSE_UID, "Clause", content="Nội dung khoản được giữ.")
+    point = node(POINT_UID, "Point", content="Nội dung điểm gốc.")
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            return [read_record(point, parents=[article, clause])]
+        if "MATCH (node:Point" in query:
+            return [{"node": point}]
+        return []
+
+    toolbox, _, _ = graph_tool(
+        embedder=FakeEmbedder(FakeDriver(handler)), max_read_nodes=2
+    )
+    located = toolbox.locate_provision("100/2019/NĐ-CP", "6", "1", "a")
+
+    observation = toolbox.read_provision(located.candidates[0].candidate_id)
+
+    assert observation.code == "read_truncated"
+    assert [item.uid for item in observation.evidence] == [CLAUSE_UID, POINT_UID]
+    assert article["content"] in observation.evidence[-1].context
 
 
 def test_article_read_bounds_descendants_and_reports_truncation() -> None:
@@ -546,7 +637,7 @@ def test_incoming_amendment_distinguishes_direct_target_from_parent_scope() -> N
             return [{"node": target}]
         if "MATCH (amending)-[relation:AMENDS]->(amended)" in query:
             assert "(amended)-[:HAS_CLAUSE|HAS_POINT*1..2]->(target)" in query
-            assert params == {"uid": POINT_UID, "relation_limit": 50}
+            assert params == {"uid": POINT_UID, "relation_limit": 51}
             return [amendment_record(amended=parent, amending=amending)]
         return []
 
@@ -647,6 +738,43 @@ def test_amendment_queries_select_property_value_not_neo4j_type_name(
     query = driver.queries[-1][0]
     assert "coalesce(relation.type, 'không xác định') AS relation_type" in query
     assert "type(relation)" not in query
+
+
+def test_follow_amendments_marks_and_bounds_truncated_relations() -> None:
+    target = node(ARTICLE_UID, "Article")
+    first_source = node("168/2024/NĐ-CP::article::52::clause::8::point::a", "Point")
+    second_source = node("168/2024/NĐ-CP::article::52::clause::8::point::b", "Point")
+    omitted_source = node("168/2024/NĐ-CP::article::52::clause::8::point::c", "Point")
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH (node:Article" in query:
+            return [{"node": target}]
+        if "MATCH (amending)-[relation:AMENDS]->(amended)" in query:
+            assert params["relation_limit"] == 3
+            return [
+                amendment_record(amended=target, amending=first_source),
+                amendment_record(amended=target, amending=second_source),
+                amendment_record(amended=target, amending=omitted_source),
+            ]
+        return []
+
+    toolbox, _, _ = graph_tool(
+        embedder=FakeEmbedder(FakeDriver(handler)), relation_limit=2
+    )
+    ref = toolbox.locate_provision("100/2019/NĐ-CP", "6").candidates[0].candidate_id
+
+    observation = toolbox.follow_amendments(ref, "incoming")
+
+    assert observation.code == "relations_truncated"
+    assert len(observation.relations) == 2
+    assert {relation.amending_uid for relation in observation.relations} == {
+        first_source["uid"],
+        second_source["uid"],
+    }
+    assert omitted_source["uid"] not in {
+        relation.amending_uid for relation in toolbox.observed_relations()
+    }
+    assert len(toolbox.observed_relations()) == 2
 
 
 def test_no_amendment_edge_is_not_evidence_of_remaining_in_force() -> None:

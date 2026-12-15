@@ -442,7 +442,7 @@ class Neo4jEmbedder:
         """
         query = """
         UNWIND $uids AS target_uid
-        MATCH path = (d:Document)-[:HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT *]->(target)
+        MATCH path = (d:Document)-[:HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT *1..6]->(target)
         WHERE target.uid = target_uid
         RETURN target.uid AS uid, nodes(path)[1..] AS hierarchy_nodes,
                d.doc_identity AS doc_identity, d.effect_date AS effect_date

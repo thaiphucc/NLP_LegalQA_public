@@ -426,39 +426,63 @@ class GraphToolbox:
                     provision_uid=uid,
                 )
 
-            descendants: list[dict[str, Any]] = []
-            truncated = False
-            if root_candidate.label == "Article":
-                descendants, truncated = self._read_descendants(
-                    session, _ARTICLE_DESCENDANTS_QUERY, uid
+            hierarchy = list(root_record["hierarchy"] or [])
+            ancestors = [
+                {"node": ancestor, "parents": hierarchy[:index]}
+                for index, ancestor in enumerate(hierarchy[:-1])
+                if self._label_from_value(
+                    ancestor.get("node_labels", ancestor.get("labels"))
                 )
-            elif root_candidate.label == "Clause":
-                descendants, truncated = self._read_descendants(
-                    session, _CLAUSE_DESCENDANTS_QUERY, uid
-                )
+                is not None
+            ]
+            ancestor_budget = self._max_read_nodes - 1
+            selected_ancestors = ancestors[-ancestor_budget:] if ancestor_budget else []
+            truncated = len(selected_ancestors) != len(ancestors)
+            remaining = self._max_read_nodes - 1 - len(selected_ancestors)
 
-        hierarchy = list(root_record["hierarchy"] or [])
+            descendants: list[dict[str, Any]] = []
+            if root_candidate.label == "Article":
+                descendants, descendants_truncated = self._read_descendants(
+                    session, _ARTICLE_DESCENDANTS_QUERY, uid, remaining
+                )
+                truncated = truncated or descendants_truncated
+            elif root_candidate.label == "Clause":
+                descendants, descendants_truncated = self._read_descendants(
+                    session, _CLAUSE_DESCENDANTS_QUERY, uid, remaining
+                )
+                truncated = truncated or descendants_truncated
+
         document = root_record["document"] or {}
         metadata = self._document_metadata(document, root_record["status"])
         read_nodes = [
+            *selected_ancestors,
             {
                 "node": root_record["root"],
                 "parents": hierarchy[:-1],
             },
-            *descendants,
         ]
+        seen_uids = {str(item["node"]["uid"]) for item in read_nodes}
+        for descendant in descendants:
+            descendant_uid = str(descendant["node"]["uid"])
+            if descendant_uid in seen_uids:
+                continue
+            seen_uids.add(descendant_uid)
+            read_nodes.append(
+                {
+                    "node": descendant["node"],
+                    "parents": [*hierarchy[:-1], *descendant["parents"]],
+                }
+            )
+
         candidates = []
         evidence = []
-        for index, item in enumerate(read_nodes):
+        for item in read_nodes:
             node = item["node"]
             candidates.append(self._register_node_candidate(node))
-            parents = item["parents"]
-            if index:
-                parents = [*hierarchy[:-1], *parents]
             evidence.extend(
                 self._evidence_for_node(
                     node,
-                    parents=parents,
+                    parents=item["parents"],
                     metadata=metadata,
                 )
             )
@@ -472,10 +496,10 @@ class GraphToolbox:
             provision_uid=uid,
         )
 
+    @staticmethod
     def _read_descendants(
-        self, session: Any, query: str, uid: str
+        session: Any, query: str, uid: str, remaining: int
     ) -> tuple[list[dict[str, Any]], bool]:
-        remaining = self._max_read_nodes - 1
         records = list(
             session.run(
                 query,
@@ -531,6 +555,8 @@ class GraphToolbox:
         reference = f"{prefix} {value}".strip()
         if title:
             reference = f"{reference}: {title}"
+        if label in _PROVISION_LABELS and node.get("content"):
+            reference = f"{reference}\n{node['content']}"
         return reference or str(node.get("uid") or "")
 
     def _evidence_for_node(
@@ -589,10 +615,12 @@ class GraphToolbox:
                 session.run(
                     query,
                     uid=root.uid,
-                    relation_limit=self._relation_limit,
+                    relation_limit=self._relation_limit + 1,
                 )
             )
 
+        relations_truncated = len(records) > self._relation_limit
+        records = records[: self._relation_limit]
         candidates_by_uid: dict[str, Candidate] = {}
         relations = []
         for record in records:
@@ -630,7 +658,11 @@ class GraphToolbox:
         return Observation(
             step=step,
             action="follow_amendments",
-            code="ok" if relations else "no_relations",
+            code="relations_truncated"
+            if relations_truncated
+            else "ok"
+            if relations
+            else "no_relations",
             candidates=list(candidates_by_uid.values()),
             relations=relations,
             start_uid=root.uid,

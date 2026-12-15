@@ -25,6 +25,17 @@ _ENVIRONMENT_NAMES = (
     "NEO4J_TEST_DATABASE",
 )
 _HIERARCHY_TYPES = "HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT"
+_DATA_ROOT = Path(__file__).resolve().parents[2] / "data"
+_REAL_PARSED_PATHS = (
+    _DATA_ROOT / "parsed" / "a3f7f1a2-05d7-3800-5494-384c43691806.json",
+    _DATA_ROOT / "parsed" / "a366447d-02bd-bc00-3268-f84e46ffb699.json",
+    _DATA_ROOT / "parsed" / "0379c986-0671-f900-0c89-b91abd8d1d34.json",
+    _DATA_ROOT / "parsed" / "8ccd95ae-0581-6000-3277-5a938aba5e51.json",
+)
+_REAL_AMENDS_PATHS = (
+    _DATA_ROOT / "amendments" / "a3f7f1a2-05d7-3800-5494-384c43691806.json",
+    _DATA_ROOT / "amendments" / "0379c986-0671-f900-0c89-b91abd8d1d34.json",
+)
 
 
 def _environment() -> dict[str, str]:
@@ -326,6 +337,72 @@ def imported_graph(tmp_path_factory: pytest.TempPathFactory):
         importer.close()
 
 
+@pytest.fixture(scope="module")
+def real_record_graph():
+    environment = _environment()
+    doc_identities = [
+        json.loads(path.read_text(encoding="utf-8"))["nodes"]["document"][
+            "doc_identity"
+        ]
+        for path in _REAL_PARSED_PATHS
+    ]
+    assert doc_identities == [
+        "168/2024/NĐ-CP",
+        "100/2019/NĐ-CP",
+        "118/2025/QH15",
+        "36/2024/QH15",
+    ]
+
+    importer = Neo4jImporter(
+        environment["NEO4J_TEST_URI"],
+        environment["NEO4J_TEST_USER"],
+        environment["NEO4J_TEST_PASSWORD"],
+        environment["NEO4J_TEST_DATABASE"],
+    )
+    with importer.driver.session(database=importer.database) as session:
+        existing = [
+            record["doc_identity"]
+            for record in session.run(
+                "MATCH (document:Document) "
+                "WHERE document.doc_identity IN $doc_identities "
+                "RETURN document.doc_identity AS doc_identity",
+                doc_identities=doc_identities,
+            )
+        ]
+    if existing:
+        importer.close()
+        pytest.skip(
+            "Real-record graph test not run; test database already contains "
+            "guarded documents: " + ", ".join(sorted(existing))
+        )
+
+    embedder = Neo4jEmbedder(
+        environment["NEO4J_TEST_URI"],
+        environment["NEO4J_TEST_USER"],
+        environment["NEO4J_TEST_PASSWORD"],
+        environment["NEO4J_TEST_DATABASE"],
+    )
+    try:
+        for path in _REAL_PARSED_PATHS:
+            importer.import_parsed_file(path)
+        for path in _REAL_AMENDS_PATHS:
+            importer.import_amends_file(path)
+
+        yield {
+            "embedder": embedder,
+            "traffic_repeal_source": build_point_uid("168/2024/NĐ-CP", "52", "8", "d"),
+            "traffic_repeal_target": build_article_uid("100/2019/NĐ-CP", "6"),
+            "license_source": build_point_uid("118/2025/QH15", "7", "1", "a"),
+            "license_target_c": build_point_uid("36/2024/QH15", "7", "1", "c"),
+            "license_target_d": build_point_uid("36/2024/QH15", "7", "1", "d"),
+            "license_target_dd": build_point_uid("36/2024/QH15", "7", "1", "đ"),
+        }
+    finally:
+        embedder.close()
+        _cleanup_documents(importer, doc_identities)
+        importer.close()
+
+
 def _toolbox(graph: dict) -> GraphToolbox:
     return GraphToolbox(graph["embedder"], None, run_id="1234abcd")
 
@@ -447,4 +524,76 @@ def test_real_read_registers_distinct_verbatim_evidence_ids(
     assert all(
         candidate.candidate_id.startswith("cand_1234abcd_")
         for candidate in observation.candidates
+    )
+
+
+def test_real_traffic_repeal_uses_imported_amendment_property(
+    real_record_graph: dict,
+) -> None:
+    toolbox = _toolbox(real_record_graph)
+    ref = toolbox.locate_provision("100/2019/NĐ-CP", "6").candidates[0].candidate_id
+
+    observation = toolbox.follow_amendments(ref, "incoming")
+
+    relation = next(
+        relation
+        for relation in observation.relations
+        if relation.amending_uid == real_record_graph["traffic_repeal_source"]
+    )
+    assert relation.amended_uid == real_record_graph["traffic_repeal_target"]
+    assert relation.relation_type == "bãi bỏ"
+    assert relation.scope == "direct"
+
+
+def _read_root_point_text(toolbox: GraphToolbox, document: str, letter: str) -> str:
+    located = toolbox.locate_provision(document, "7", "1", letter)
+    observation = toolbox.read_provision(located.candidates[0].candidate_id)
+    uid = build_point_uid(document, "7", "1", letter)
+    quotes = [item.quote for item in observation.evidence if item.uid == uid]
+    assert len(quotes) == 1
+    return quotes[0]
+
+
+def test_real_license_amendment_reads_before_and_after_text(
+    real_record_graph: dict,
+) -> None:
+    toolbox = _toolbox(real_record_graph)
+    source_ref = (
+        toolbox.locate_provision("118/2025/QH15", "7", "1", "a")
+        .candidates[0]
+        .candidate_id
+    )
+
+    outgoing = toolbox.follow_amendments(source_ref, "outgoing")
+
+    assert outgoing.code == "ok"
+    assert {relation.amended_uid for relation in outgoing.relations} == {
+        real_record_graph["license_target_c"],
+        real_record_graph["license_target_d"],
+    }
+    assert real_record_graph["license_target_dd"] not in {
+        relation.amended_uid for relation in outgoing.relations
+    }
+    assert {relation.relation_type for relation in outgoing.relations} == {
+        "sửa đổi, bổ sung"
+    }
+
+    after_read = toolbox.read_provision(source_ref)
+    after_quotes = [
+        item.quote
+        for item in after_read.evidence
+        if item.uid == real_record_graph["license_source"]
+    ]
+    assert after_quotes == [
+        "Sửa đổi, bổ sung điểm c và điểm d như sau:\n"
+        "“c) Cơ sở dữ liệu về đào tạo lái xe, chứng chỉ bồi dưỡng kiến thức "
+        "pháp luật về giao thông đường bộ cho người điều khiển xe máy chuyên dùng;\n"
+        "d) Cơ sở dữ liệu về sát hạch, cấp giấy phép lái xe;”;"
+    ]
+    assert _read_root_point_text(toolbox, "36/2024/QH15", "c") == (
+        "Cơ sở dữ liệu về đào tạo, sát hạch, cấp giấy phép lái xe, chứng chỉ "
+        "bồi dưỡng kiến thức pháp luật về giao thông đường bộ;"
+    )
+    assert _read_root_point_text(toolbox, "36/2024/QH15", "d") == (
+        "Cơ sở dữ liệu về người điều khiển xe cơ giới, xe máy chuyên dùng;"
     )
