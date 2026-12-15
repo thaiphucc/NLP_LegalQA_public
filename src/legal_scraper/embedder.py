@@ -2,9 +2,14 @@ from collections import namedtuple
 from typing import List
 from urllib.parse import urlencode
 
-from neo4j import GraphDatabase
+from neo4j import READ_ACCESS, GraphDatabase
 
 SearchResult = namedtuple("SearchResult", ["uid", "label", "score"])
+
+
+class KeywordSearchError(RuntimeError):
+    """A Neo4j fulltext query failed; its cause is preserved by the caller."""
+
 
 RETRIEVAL_LABELS = ("Article", "Clause", "Point")
 REQUIRED_RETRIEVAL_INDEXES = {
@@ -233,33 +238,33 @@ class Neo4jEmbedder:
         Returns:
             List of SearchResult(uid, label, score), sorted by score descending.
         """
-        from langchain_neo4j import Neo4jVector
-
         if isinstance(labels, str):
             labels = [labels]
 
         embedding_model = self._get_embedding_model()
-
+        embedding = embedding_model.embed_query(query)
         all_results: list[SearchResult] = []
 
-        for label in labels:
-            vector = Neo4jVector.from_existing_index(
-                embedding=embedding_model,
-                url=self.uri,
-                username=self.user,
-                password=self.password,
-                database=self.database,
-                index_name=f"{label}_embedding_index",
-                text_node_properties=["title", "content"]
-                if label == "Article"
-                else ["content"],
-                embedding_node_property="embedding",
-            )
-
-            docs = vector.similarity_search_with_score(query, k=k)
-            for doc, score in docs:
-                uid = doc.metadata.get("uid", "")
-                all_results.append(SearchResult(uid=uid, label=label, score=score))
+        with self._get_driver().session(
+            database=self.database, default_access_mode=READ_ACCESS
+        ) as session:
+            for label in labels:
+                records = session.run(
+                    "CALL db.index.vector.queryNodes($index_name, $k, $embedding) "
+                    "YIELD node, score "
+                    "RETURN node.uid AS uid, score",
+                    index_name=f"{label}_embedding_index",
+                    k=k,
+                    embedding=embedding,
+                )
+                for record in records:
+                    all_results.append(
+                        SearchResult(
+                            uid=record["uid"],
+                            label=label,
+                            score=record["score"],
+                        )
+                    )
 
         all_results.sort(key=lambda r: r.score, reverse=True)
         return all_results
@@ -303,7 +308,9 @@ class Neo4jEmbedder:
 
         all_results: list[SearchResult] = []
 
-        with self._get_driver().session(database=self.database) as session:
+        with self._get_driver().session(
+            database=self.database, default_access_mode=READ_ACCESS
+        ) as session:
             for label in labels:
                 index_name = f"{label}_fulltext_index"
                 # Escape special Lucene characters in the query
@@ -325,7 +332,7 @@ class Neo4jEmbedder:
                                 )
                             )
                 except Exception as e:
-                    print(f"Keyword search failed for {label}: {e}")
+                    raise KeywordSearchError("Keyword search failed") from e
 
         all_results.sort(key=lambda r: r.score, reverse=True)
         return all_results
@@ -405,7 +412,9 @@ class Neo4jEmbedder:
         Title is non-null only for Article nodes.
         Missing nodes are silently omitted from the result dict.
         """
-        with self._get_driver().session(database=self.database) as session:
+        with self._get_driver().session(
+            database=self.database, default_access_mode=READ_ACCESS
+        ) as session:
             result: dict[tuple[str, str], dict] = {}
             for label in labels:
                 records = session.run(
@@ -439,7 +448,9 @@ class Neo4jEmbedder:
                d.doc_identity AS doc_identity, d.effect_date AS effect_date
         """
         result_map: dict[str, str] = {}
-        with self._get_driver().session(database=self.database) as session:
+        with self._get_driver().session(
+            database=self.database, default_access_mode=READ_ACCESS
+        ) as session:
             result = session.run(query, uids=uids)
             for record in result:
                 uid = record["uid"]
