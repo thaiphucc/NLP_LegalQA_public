@@ -461,6 +461,72 @@ def test_batch_splitter_respects_row_and_byte_limits() -> None:
     assert [row for batch in batches for row in batch] == rows
 
 
+def test_publish_ready_snapshot_with_missing_artifact_fails_without_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import legal_scraper.national.release as release
+
+    publish_calls: list[tuple[object, object]] = []
+    build_calls: list[object] = []
+    write_calls: list[object] = []
+
+    class StubPublisher:
+        def __init__(self, driver: object, store_id: str) -> None:
+            self.driver = driver
+            self.store_id = store_id
+
+        def verify_store_identity(self) -> None:
+            return None
+
+        def publish_manifest(self, *args: object, **kwargs: object) -> object:
+            publish_calls.append((args, kwargs))
+            return None
+
+    def fail_build(*args: object, **kwargs: object) -> object:
+        build_calls.append((args, kwargs))
+        raise AssertionError("build_manifest must not be called")
+
+    def fail_write(*args: object, **kwargs: object) -> object:
+        write_calls.append((args, kwargs))
+        raise AssertionError("write_manifest must not be called")
+
+    monkeypatch.setattr(release, "GraphPublisher", StubPublisher)
+    monkeypatch.setattr(release, "build_manifest", fail_build)
+    monkeypatch.setattr(release, "write_manifest", fail_write)
+
+    for case_name, make_json, make_sha in (
+        ("missing_both", False, False),
+        ("only_json", True, False),
+        ("only_sha", False, True),
+    ):
+        store, _, _, snapshot_id = _store_with_snapshot(tmp_path / case_name)
+        release_dir = store.releases_dir / snapshot_id
+        release_dir.mkdir(parents=True, exist_ok=True)
+        if make_json:
+            (release_dir / "manifest.json").write_bytes(b"{}\n")
+        if make_sha:
+            (release_dir / "manifest.sha256").write_text(
+                "0" * 64 + "\n",
+                encoding="utf-8",
+            )
+
+        with pytest.raises(ReleaseManifestError, match="manifest files missing"):
+            release.publish(
+                snapshot_id,
+                store=store,
+                driver=object(),
+                store_id="stub-store",
+            )
+
+        assert publish_calls == []
+        assert build_calls == []
+        assert write_calls == []
+        snapshot = store.get_snapshot(snapshot_id)
+        assert snapshot is not None
+        assert snapshot["status"] == "ready"
+
+
 def test_national_config_requires_national_env_and_hides_password(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
