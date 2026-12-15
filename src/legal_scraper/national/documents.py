@@ -749,10 +749,30 @@ def store_document(
         object_path=legal_relative,
         now=timestamp,
     )
-    if revision_result.get("created_new"):
+    if revision_result.get("created_new") or revision_result.get("current_changed"):
+        previous_revision_id = (
+            str(revision_result["previous_revision_id"])
+            if revision_result.get("previous_revision_id")
+            else None
+        )
+        previous_active = (
+            store.get_active_parsed_revision(previous_revision_id)
+            if previous_revision_id
+            else None
+        )
+        previous_active_id = (
+            str(previous_active["revision_id"])
+            if previous_active is not None
+            else previous_revision_id
+        )
+        if previous_active_id and previous_active_id != str(
+            revision_result["revision_id"]
+        ):
+            store.retire_change_candidates(previous_active_id, now=timestamp)
         store.invalidate_review_dependencies(
             document_id=document_id,
-            revision_id=str(revision_result["revision_id"]),
+            revision_id=previous_active_id,
+            target_document_id=document_id,
             target_document_number=document.document_number,
             reason="source_or_relation_changed",
             now=timestamp,

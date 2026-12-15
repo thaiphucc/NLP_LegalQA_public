@@ -10,8 +10,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import struct
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -31,7 +33,63 @@ from legal_scraper.national.source import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+
+
+def _normalize_person_name(name: str) -> str:
+    value = unicodedata.normalize("NFC", str(name))
+    value = re.sub(r"\s+", " ", value).strip()
+    return value.casefold()
+
+
+def _decisions_approve_rule(
+    rule: Mapping[str, Any],
+    decisions: Sequence[Mapping[str, Any]],
+) -> bool:
+    valid = [
+        item
+        for item in decisions
+        if str(item.get("status") or "") == "valid"
+    ]
+    if any(str(item.get("decision") or "") == "rejected" for item in valid):
+        return False
+    approved = [
+        item for item in valid if str(item.get("decision") or "") == "approved"
+    ]
+    by_role: dict[str, list[Mapping[str, Any]]] = {}
+    for item in approved:
+        by_role.setdefault(str(item.get("decision_role") or ""), []).append(item)
+    source = by_role.get("source_maintainer", [])
+    legal = by_role.get("legal_reviewer", [])
+    if not source or not legal:
+        return False
+    source_persons = {
+        _normalize_person_name(str(item.get("approved_by") or "")) for item in source
+    }
+    legal_persons = {
+        _normalize_person_name(str(item.get("approved_by") or "")) for item in legal
+    }
+    if "" in source_persons or "" in legal_persons:
+        return False
+    if source_persons & legal_persons:
+        return False
+    if len(source_persons) != 1 or len(legal_persons) != 1:
+        return False
+    proposal_hashes = {item.get("proposal_hash") for item in approved}
+    candidate_id = rule.get("candidate_id")
+    if candidate_id:
+        if len(proposal_hashes) != 1 or None in proposal_hashes:
+            return False
+        for item in approved:
+            if str(item.get("candidate_id") or "") != str(candidate_id):
+                return False
+            if str(item.get("revision_id") or "") != str(rule.get("revision_id") or ""):
+                return False
+            if str(item.get("span_id") or "") != str(rule.get("span_id") or ""):
+                return False
+    elif len(proposal_hashes) > 1:
+        return False
+    return True
 
 
 class SyncWriterBusyError(NationalError):
@@ -656,6 +714,29 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             """,
             "CREATE INDEX idx_parsed_legal_current ON parsed_revisions(legal_revision_id, is_current)",
             "CREATE INDEX idx_parsed_document_current ON parsed_revisions(document_id, is_current)",
+        ),
+    ),
+    (
+        7,
+        (
+            "ALTER TABLE review_decisions ADD COLUMN candidate_id TEXT",
+            "ALTER TABLE review_decisions ADD COLUMN proposal_hash TEXT",
+            "ALTER TABLE applicability_rules ADD COLUMN candidate_id TEXT",
+            "ALTER TABLE applicability_rules ADD COLUMN target_document_id TEXT",
+            "ALTER TABLE applicability_rules ADD COLUMN target_revision_id TEXT",
+            "ALTER TABLE applicability_rules ADD COLUMN target_span_id TEXT",
+            """
+            CREATE UNIQUE INDEX idx_review_decisions_candidate_role
+            ON review_decisions(candidate_id, decision_role)
+            WHERE candidate_id IS NOT NULL AND status = 'valid'
+            """,
+            """
+            CREATE UNIQUE INDEX idx_applicability_rules_candidate
+            ON applicability_rules(candidate_id)
+            WHERE candidate_id IS NOT NULL
+            """,
+            "CREATE INDEX idx_review_decisions_candidate ON review_decisions(candidate_id)",
+            "CREATE INDEX idx_applicability_rules_target_doc ON applicability_rules(target_document_id)",
         ),
     ),
 ]
@@ -1934,6 +2015,26 @@ class NationalStore:
                     )
         return True
 
+    def _retire_change_candidates_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        revision_id: str,
+        timestamp: str,
+    ) -> int:
+        candidates = connection.execute(
+            "UPDATE change_candidates SET status = 'superseded' WHERE source_revision_id = ?",
+            (revision_id,),
+        ).rowcount
+        connection.execute(
+            """
+            UPDATE review_items
+            SET status = 'superseded', updated_at = ?
+            WHERE source_revision_id = ? AND status = 'pending_review'
+            """,
+            (timestamp, revision_id),
+        )
+        return int(candidates)
+
     def retire_change_candidates(
         self,
         revision_id: str,
@@ -1942,19 +2043,7 @@ class NationalStore:
     ) -> int:
         timestamp = _utc_now(now)
         with self.transaction() as connection:
-            candidates = connection.execute(
-                "UPDATE change_candidates SET status = 'superseded' WHERE source_revision_id = ?",
-                (revision_id,),
-            ).rowcount
-            connection.execute(
-                """
-                UPDATE review_items
-                SET status = 'superseded', updated_at = ?
-                WHERE source_revision_id = ? AND status = 'pending_review'
-                """,
-                (timestamp, revision_id),
-            )
-        return int(candidates)
+            return self._retire_change_candidates_in_tx(connection, revision_id, timestamp)
 
     def record_link_loss(
         self,
@@ -2259,6 +2348,8 @@ class NationalStore:
                 return {
                     "revision_id": existing_id,
                     "created_new": False,
+                    "current_changed": current_revision_id != existing_id,
+                    "previous_revision_id": current_revision_id,
                     "invalidated_approval_ids": tuple(invalidated),
                 }
 
@@ -2343,6 +2434,8 @@ class NationalStore:
             return {
                 "revision_id": revision_id,
                 "created_new": True,
+                "current_changed": True,
+                "previous_revision_id": current_revision_id,
                 "invalidated_approval_ids": tuple(invalidated),
             }
 
@@ -2631,6 +2724,9 @@ class NationalStore:
         legal_revision_id: str | None = None,
         is_current: bool = True,
         now: datetime | None = None,
+        retire_revision_id: str | None = None,
+        invalidate_dependencies: Mapping[str, Any] | None = None,
+        candidates: Iterable[Any] | None = None,
     ) -> None:
         timestamp = _utc_now(now)
         effective_legal_revision_id = legal_revision_id or parsed.revision_id
@@ -2720,6 +2816,24 @@ class NationalStore:
                         int(bool(span.review_required)),
                         span.review_reason,
                     ),
+                )
+            if retire_revision_id:
+                self._retire_change_candidates_in_tx(
+                    connection,
+                    retire_revision_id,
+                    timestamp,
+                )
+            if invalidate_dependencies:
+                self._invalidate_review_dependencies_in_tx(
+                    connection,
+                    timestamp,
+                    **dict(invalidate_dependencies),
+                )
+            if candidates is not None:
+                self._save_change_candidates_in_tx(
+                    connection,
+                    list(candidates),
+                    timestamp,
                 )
 
     def get_parsed_revision(self, revision_id: str) -> dict[str, Any] | None:
@@ -2919,30 +3033,76 @@ class NationalStore:
         text = str(value).strip()
         return text or None
 
-    def save_change_candidates(
+    def _save_change_candidates_in_tx(
         self,
-        candidates: Iterable[Any],
-        *,
-        now: datetime | None = None,
+        connection: sqlite3.Connection,
+        items: Sequence[Any],
+        timestamp: str,
     ) -> int:
-        timestamp = _utc_now(now)
         queued = 0
-        items = list(candidates)
-        with self.transaction() as connection:
-            for candidate in items:
-                target = getattr(candidate, "target", None)
-                target_scope = str(getattr(target, "scope", "unknown"))
-                target_document_number = getattr(target, "document_number", None)
-                target_article = getattr(target, "article", None)
-                target_clause = getattr(target, "clause", None)
-                target_point = getattr(target, "point", None)
-                effective_iso = self._value_iso(getattr(candidate, "effective_date", None))
-                extracted_at = getattr(candidate, "extracted_at", None)
-                if not isinstance(extracted_at, str) or not extracted_at:
-                    extracted_at = timestamp
+        for candidate in items:
+            target = getattr(candidate, "target", None)
+            target_scope = str(getattr(target, "scope", "unknown"))
+            target_document_number = getattr(target, "document_number", None)
+            target_article = getattr(target, "article", None)
+            target_clause = getattr(target, "clause", None)
+            target_point = getattr(target, "point", None)
+            effective_iso = self._value_iso(getattr(candidate, "effective_date", None))
+            effective_basis = getattr(candidate, "effective_date_basis", None)
+            source_document_number = getattr(candidate, "source_document_number", None)
+            creates_target = int(bool(getattr(candidate, "creates_target", False)))
+            conflict = int(bool(getattr(candidate, "conflict", False)))
+            review_reason = getattr(candidate, "review_reason", None)
+            extracted_at = getattr(candidate, "extracted_at", None)
+            if not isinstance(extracted_at, str) or not extracted_at:
+                extracted_at = timestamp
+            content = (
+                str(candidate.source_revision_id),
+                str(candidate.source_span_id),
+                source_document_number,
+                str(candidate.change_type),
+                target_scope,
+                target_document_number,
+                target_article,
+                target_clause,
+                target_point,
+                str(candidate.evidence_text),
+                effective_iso,
+                effective_basis,
+                creates_target,
+                conflict,
+                review_reason,
+            )
+            existing = connection.execute(
+                "SELECT * FROM change_candidates WHERE candidate_id = ?",
+                (candidate.candidate_id,),
+            ).fetchone()
+            if existing is not None:
+                existing_content = (
+                    str(existing["source_revision_id"]),
+                    str(existing["source_span_id"]),
+                    existing["source_document_number"],
+                    str(existing["change_type"]),
+                    str(existing["target_scope"]),
+                    existing["target_document_number"],
+                    existing["target_article"],
+                    existing["target_clause"],
+                    existing["target_point"],
+                    str(existing["evidence_text"]),
+                    existing["effective_date"],
+                    existing["effective_date_basis"],
+                    int(existing["creates_target"]),
+                    int(existing["conflict"]),
+                    existing["review_reason"],
+                )
+                if existing_content != content:
+                    raise ValueError(
+                        f"change candidate content mismatch for {candidate.candidate_id}"
+                    )
+            else:
                 connection.execute(
                     """
-                    INSERT OR REPLACE INTO change_candidates(
+                    INSERT INTO change_candidates(
                         candidate_id, source_revision_id, source_span_id,
                         source_document_number, change_type, target_scope,
                         target_document_number, target_article, target_clause,
@@ -2955,7 +3115,7 @@ class NationalStore:
                         candidate.candidate_id,
                         candidate.source_revision_id,
                         candidate.source_span_id,
-                        getattr(candidate, "source_document_number", None),
+                        source_document_number,
                         candidate.change_type,
                         target_scope,
                         target_document_number,
@@ -2964,65 +3124,71 @@ class NationalStore:
                         target_point,
                         candidate.evidence_text,
                         effective_iso,
-                        getattr(candidate, "effective_date_basis", None),
-                        int(bool(getattr(candidate, "creates_target", False))),
-                        int(bool(getattr(candidate, "conflict", False))),
-                        getattr(candidate, "review_reason", None),
+                        effective_basis,
+                        creates_target,
+                        conflict,
+                        review_reason,
                         getattr(candidate, "status", "pending_review"),
                         extracted_at,
                     ),
                 )
-                missing: list[str] = []
-                if target_scope == "unknown" or (
-                    target_scope != "document"
-                    and not any((target_article, target_clause, target_point))
-                    and not target_document_number
-                ):
-                    missing.append("target")
-                if effective_iso is None:
-                    missing.append("effective_date")
-                if bool(getattr(candidate, "conflict", False)):
-                    missing.append("conflict")
-                if missing:
-                    item_id = f"review_{candidate.candidate_id}"
-                    target_key = (
-                        f"{target_scope}:{target_document_number or ''}:"
-                        f"{target_article or ''}:{target_clause or ''}:{target_point or ''}"
-                    )
-                    reason = getattr(candidate, "review_reason", None) or (
-                        "conflicting_changes"
-                        if "conflict" in missing
-                        else ("missing_target" if "target" in missing else "missing_effective_date")
-                    )
-                    connection.execute(
-                        """
-                        INSERT INTO review_items(
-                            item_id, kind, reference_id, source_revision_id,
-                            source_span_id, target_key, missing_fields_json,
-                            conflict, status, reason, created_at, updated_at
-                        ) VALUES (?, 'change_candidate', ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?, ?)
-                        ON CONFLICT(item_id) DO UPDATE SET
-                            missing_fields_json = excluded.missing_fields_json,
-                            conflict = excluded.conflict,
-                            status = 'pending_review',
-                            reason = excluded.reason,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            item_id,
-                            candidate.candidate_id,
-                            candidate.source_revision_id,
-                            candidate.source_span_id,
-                            target_key,
-                            json.dumps(missing, ensure_ascii=False),
-                            int(bool(getattr(candidate, "conflict", False))),
-                            reason,
-                            timestamp,
-                            timestamp,
-                        ),
-                    )
-                    queued += 1
+            missing: list[str] = []
+            if target_scope == "unknown" or (
+                target_scope != "document"
+                and not any((target_article, target_clause, target_point))
+                and not target_document_number
+            ):
+                missing.append("target")
+            if effective_iso is None:
+                missing.append("effective_date")
+            if conflict:
+                missing.append("conflict")
+            if missing:
+                item_id = f"review_{candidate.candidate_id}"
+                target_key = (
+                    f"{target_scope}:{target_document_number or ''}:"
+                    f"{target_article or ''}:{target_clause or ''}:{target_point or ''}"
+                )
+                reason = review_reason or (
+                    "conflicting_changes"
+                    if "conflict" in missing
+                    else ("missing_target" if "target" in missing else "missing_effective_date")
+                )
+                inserted = connection.execute(
+                    """
+                    INSERT INTO review_items(
+                        item_id, kind, reference_id, source_revision_id,
+                        source_span_id, target_key, missing_fields_json,
+                        conflict, status, reason, created_at, updated_at
+                    ) VALUES (?, 'change_candidate', ?, ?, ?, ?, ?, ?, 'pending_review', ?, ?, ?)
+                    ON CONFLICT(item_id) DO NOTHING
+                    """,
+                    (
+                        item_id,
+                        candidate.candidate_id,
+                        candidate.source_revision_id,
+                        candidate.source_span_id,
+                        target_key,
+                        json.dumps(missing, ensure_ascii=False),
+                        conflict,
+                        reason,
+                        timestamp,
+                        timestamp,
+                    ),
+                ).rowcount
+                queued += int(inserted)
         return queued
+
+    def save_change_candidates(
+        self,
+        candidates: Iterable[Any],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        timestamp = _utc_now(now)
+        items = list(candidates)
+        with self.transaction() as connection:
+            return self._save_change_candidates_in_tx(connection, items, timestamp)
 
     def get_change_candidate(self, candidate_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -3067,22 +3233,25 @@ class NationalStore:
         rule_id: str,
         timestamp: str,
     ) -> None:
+        rule_row = connection.execute(
+            "SELECT * FROM applicability_rules WHERE rule_id = ?",
+            (rule_id,),
+        ).fetchone()
         rows = connection.execute(
-            """
-            SELECT decision_role, decision, status
-            FROM review_decisions
-            WHERE rule_id = ?
-            """,
+            "SELECT * FROM review_decisions WHERE rule_id = ?",
             (rule_id,),
         ).fetchall()
-        valid_rows = [row for row in rows if row["status"] == "valid"]
-        if any(row["decision"] == "rejected" for row in valid_rows):
+        decisions = [dict(row) for row in rows]
+        if any(
+            str(item.get("status")) == "valid"
+            and str(item.get("decision")) == "rejected"
+            for item in decisions
+        ):
             review_status = "rejected"
-        elif {
-            str(row["decision_role"])
-            for row in valid_rows
-            if row["decision"] == "approved"
-        } >= {"source_maintainer", "legal_reviewer"}:
+        elif rule_row is not None and _decisions_approve_rule(
+            dict(rule_row),
+            decisions,
+        ):
             review_status = "approved"
         else:
             review_status = "pending_review"
@@ -3095,10 +3264,81 @@ class NationalStore:
             (review_status, timestamp, rule_id),
         )
 
+    def _record_review_decision_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        timestamp: str,
+        rule_id: str | None = None,
+        candidate_id: str | None = None,
+        proposal_hash: str | None = None,
+        document_id: str | None = None,
+        revision_id: str,
+        span_id: str,
+        decision_role: str,
+        decision: str,
+        approved_by: str,
+        basis: str,
+        scope: Mapping[str, Any] | None = None,
+        target_key: str | None = None,
+        target_document_number: str | None = None,
+        change_type: str | None = None,
+        effective_date: date | str | None = None,
+        status: str = "valid",
+        decision_id: str | None = None,
+        invalidated_at: str | None = None,
+        invalidation_reason: str | None = None,
+    ) -> str:
+        if decision_role not in {"source_maintainer", "legal_reviewer"}:
+            raise ValueError(f"unknown review role: {decision_role}")
+        if decision not in {"approved", "rejected", "needs_review"}:
+            raise ValueError(f"unknown review decision: {decision}")
+        if not str(approved_by).strip() or not str(basis).strip():
+            raise ValueError("review decision requires approver and basis")
+        decision_id = decision_id or uuid.uuid4().hex
+        connection.execute(
+            """
+            INSERT INTO review_decisions(
+                decision_id, rule_id, candidate_id, proposal_hash, document_id,
+                revision_id, span_id, decision_role, decision, approved_by,
+                basis, scope_json, target_key, target_document_number,
+                change_type, effective_date, created_at, status,
+                invalidated_at, invalidation_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                decision_id,
+                rule_id,
+                candidate_id,
+                proposal_hash,
+                document_id,
+                revision_id,
+                span_id,
+                decision_role,
+                decision,
+                str(approved_by),
+                str(basis),
+                _json_text(scope or {}),
+                target_key,
+                target_document_number,
+                change_type,
+                self._value_iso(effective_date),
+                timestamp,
+                status,
+                invalidated_at,
+                invalidation_reason,
+            ),
+        )
+        if rule_id:
+            self._refresh_rule_review_status(connection, rule_id, timestamp)
+        return decision_id
+
     def record_review_decision(
         self,
         *,
         rule_id: str | None = None,
+        candidate_id: str | None = None,
+        proposal_hash: str | None = None,
         document_id: str | None = None,
         revision_id: str,
         span_id: str,
@@ -3113,45 +3353,27 @@ class NationalStore:
         effective_date: date | str | None = None,
         now: datetime | None = None,
     ) -> str:
-        if decision_role not in {"source_maintainer", "legal_reviewer"}:
-            raise ValueError(f"unknown review role: {decision_role}")
-        if decision not in {"approved", "rejected", "needs_review"}:
-            raise ValueError(f"unknown review decision: {decision}")
-        if not approved_by.strip() or not basis.strip():
-            raise ValueError("review decision requires approver and basis")
         timestamp = _utc_now(now)
-        decision_id = uuid.uuid4().hex
         with self.transaction() as connection:
-            connection.execute(
-                """
-                INSERT INTO review_decisions(
-                    decision_id, rule_id, document_id, revision_id, span_id,
-                    decision_role, decision, approved_by, basis, scope_json,
-                    target_key, target_document_number, change_type,
-                    effective_date, created_at, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'valid')
-                """,
-                (
-                    decision_id,
-                    rule_id,
-                    document_id,
-                    revision_id,
-                    span_id,
-                    decision_role,
-                    decision,
-                    approved_by,
-                    basis,
-                    _json_text(scope or {}),
-                    target_key,
-                    target_document_number,
-                    change_type,
-                    self._value_iso(effective_date),
-                    timestamp,
-                ),
+            return self._record_review_decision_in_tx(
+                connection,
+                timestamp=timestamp,
+                rule_id=rule_id,
+                candidate_id=candidate_id,
+                proposal_hash=proposal_hash,
+                document_id=document_id,
+                revision_id=revision_id,
+                span_id=span_id,
+                decision_role=decision_role,
+                decision=decision,
+                approved_by=approved_by,
+                basis=basis,
+                scope=scope,
+                target_key=target_key,
+                target_document_number=target_document_number,
+                change_type=change_type,
+                effective_date=effective_date,
             )
-            if rule_id:
-                self._refresh_rule_review_status(connection, rule_id, timestamp)
-        return decision_id
 
     def get_review_decision(self, decision_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -3165,6 +3387,7 @@ class NationalStore:
         self,
         *,
         rule_id: str | None = None,
+        candidate_id: str | None = None,
         status: str | None = None,
         document_id: str | None = None,
     ) -> list[dict[str, Any]]:
@@ -3173,6 +3396,9 @@ class NationalStore:
         if rule_id is not None:
             conditions.append("rule_id = ?")
             params.append(rule_id)
+        if candidate_id is not None:
+            conditions.append("candidate_id = ?")
+            params.append(candidate_id)
         if status is not None:
             conditions.append("status = ?")
             params.append(status)
@@ -3187,6 +3413,56 @@ class NationalStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def _save_applicability_rule_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        rule: Mapping[str, Any],
+        timestamp: str,
+    ) -> str:
+        rule_id = str(rule["rule_id"])
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO applicability_rules(
+                rule_id, document_id, revision_id, span_id, rule_kind,
+                target_scope, target_document_number, target_article,
+                target_clause, target_point, valid_from, valid_to,
+                verified_until, region_codes_json, central, object_scope,
+                exceptions_json, applies, effective_date_basis,
+                review_status, candidate_id, target_document_id,
+                target_revision_id, target_span_id, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rule_id,
+                rule.get("document_id"),
+                rule["revision_id"],
+                rule["span_id"],
+                rule["rule_kind"],
+                rule["target_scope"],
+                rule.get("target_document_number"),
+                rule.get("target_article"),
+                rule.get("target_clause"),
+                rule.get("target_point"),
+                self._value_iso(rule.get("valid_from")),
+                self._value_iso(rule.get("valid_to")),
+                self._value_iso(rule.get("verified_until")),
+                json.dumps(list(rule.get("region_codes") or []), ensure_ascii=False),
+                int(bool(rule.get("central", True))),
+                rule.get("object_scope"),
+                json.dumps(list(rule.get("exceptions") or []), ensure_ascii=False),
+                int(bool(rule.get("applies", True))),
+                rule.get("effective_date_basis"),
+                rule.get("review_status", "pending_review"),
+                rule.get("candidate_id"),
+                rule.get("target_document_id"),
+                rule.get("target_revision_id"),
+                rule.get("target_span_id"),
+                timestamp,
+                timestamp,
+            ),
+        )
+        return rule_id
+
     def save_applicability_rule(
         self,
         rule: Mapping[str, Any],
@@ -3194,45 +3470,8 @@ class NationalStore:
         now: datetime | None = None,
     ) -> str:
         timestamp = _utc_now(now)
-        rule_id = str(rule["rule_id"])
         with self.transaction() as connection:
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO applicability_rules(
-                    rule_id, document_id, revision_id, span_id, rule_kind,
-                    target_scope, target_document_number, target_article,
-                    target_clause, target_point, valid_from, valid_to,
-                    verified_until, region_codes_json, central, object_scope,
-                    exceptions_json, applies, effective_date_basis,
-                    review_status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    rule_id,
-                    rule.get("document_id"),
-                    rule["revision_id"],
-                    rule["span_id"],
-                    rule["rule_kind"],
-                    rule["target_scope"],
-                    rule.get("target_document_number"),
-                    rule.get("target_article"),
-                    rule.get("target_clause"),
-                    rule.get("target_point"),
-                    self._value_iso(rule.get("valid_from")),
-                    self._value_iso(rule.get("valid_to")),
-                    self._value_iso(rule.get("verified_until")),
-                    json.dumps(list(rule.get("region_codes") or []), ensure_ascii=False),
-                    int(bool(rule.get("central", True))),
-                    rule.get("object_scope"),
-                    json.dumps(list(rule.get("exceptions") or []), ensure_ascii=False),
-                    int(bool(rule.get("applies", True))),
-                    rule.get("effective_date_basis"),
-                    rule.get("review_status", "pending_review"),
-                    timestamp,
-                    timestamp,
-                ),
-            )
-        return rule_id
+            return self._save_applicability_rule_in_tx(connection, rule, timestamp)
 
     def get_applicability_rule(self, rule_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -3267,78 +3506,189 @@ class NationalStore:
     def is_rule_approved(self, rule_id: str) -> bool:
         with self._connect() as connection:
             rule = connection.execute(
-                "SELECT review_status FROM applicability_rules WHERE rule_id = ?",
+                "SELECT * FROM applicability_rules WHERE rule_id = ?",
                 (rule_id,),
             ).fetchone()
             if rule is None or rule["review_status"] != "approved":
                 return False
             rows = connection.execute(
-                """
-                SELECT decision_role FROM review_decisions
-                WHERE rule_id = ? AND status = 'valid' AND decision = 'approved'
-                """,
+                "SELECT * FROM review_decisions WHERE rule_id = ?",
                 (rule_id,),
             ).fetchall()
-        roles = {str(row["decision_role"]) for row in rows}
-        return {"source_maintainer", "legal_reviewer"} <= roles
+        return _decisions_approve_rule(dict(rule), [dict(row) for row in rows])
+
+    def _invalidate_review_dependencies_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        timestamp: str,
+        *,
+        document_id: str | None = None,
+        revision_id: str | None = None,
+        target_document_id: str | None = None,
+        target_document_number: str | None = None,
+        reason: str = "source_or_relation_changed",
+    ) -> dict[str, list[str]]:
+        from legal_scraper.national.identity import normalize_document_number
+
+        norm_number = (
+            normalize_document_number(target_document_number)
+            if target_document_number
+            else None
+        )
+        target_doc_id = target_document_id or document_id
+        candidate_rows = connection.execute(
+            """
+            SELECT cc.candidate_id, cc.source_revision_id,
+                   cc.target_document_number, cc.status,
+                   COALESCE(pr.legal_revision_id, pr.revision_id) AS legal_revision_id,
+                   lr.document_id AS source_document_id
+            FROM change_candidates cc
+            LEFT JOIN parsed_revisions pr
+              ON pr.revision_id = cc.source_revision_id
+            LEFT JOIN legal_revisions lr
+              ON lr.revision_id = COALESCE(pr.legal_revision_id, pr.revision_id)
+            """
+        ).fetchall()
+        matched_source_candidates: set[str] = set()
+        matched_target_candidates: set[str] = set()
+        for row in candidate_rows:
+            candidate_id = str(row["candidate_id"])
+            if revision_id and str(row["source_revision_id"] or "") == revision_id:
+                matched_source_candidates.add(candidate_id)
+            if document_id and str(row["source_document_id"] or "") == document_id:
+                matched_source_candidates.add(candidate_id)
+            if norm_number and row["target_document_number"]:
+                if (
+                    normalize_document_number(str(row["target_document_number"]))
+                    == norm_number
+                ):
+                    matched_target_candidates.add(candidate_id)
+        matched_candidates = matched_source_candidates | matched_target_candidates
+
+        rule_rows = connection.execute(
+            "SELECT * FROM applicability_rules"
+        ).fetchall()
+        matched_rule_ids: set[str] = set()
+        for row in rule_rows:
+            rule_id = str(row["rule_id"])
+            matched = False
+            if document_id and str(row["document_id"] or "") == document_id:
+                matched = True
+            if revision_id and str(row["revision_id"] or "") == revision_id:
+                matched = True
+            if target_doc_id:
+                rule_target_id = row["target_document_id"]
+                if rule_target_id:
+                    if str(rule_target_id) == str(target_doc_id):
+                        matched = True
+                elif norm_number and row["target_document_number"]:
+                    if (
+                        normalize_document_number(str(row["target_document_number"]))
+                        == norm_number
+                    ):
+                        matched = True
+            elif (
+                norm_number
+                and not row["target_document_id"]
+                and row["target_document_number"]
+            ):
+                if (
+                    normalize_document_number(str(row["target_document_number"]))
+                    == norm_number
+                ):
+                    matched = True
+            if matched:
+                matched_rule_ids.add(rule_id)
+
+        decision_rows = connection.execute(
+            "SELECT * FROM review_decisions WHERE status = 'valid'"
+        ).fetchall()
+        matched_decision_ids: set[str] = set()
+        for row in decision_rows:
+            decision_id = str(row["decision_id"])
+            candidate_id = str(row["candidate_id"]) if row["candidate_id"] else None
+            rule_id = str(row["rule_id"]) if row["rule_id"] else None
+            matched = False
+            if candidate_id and candidate_id in matched_candidates:
+                matched = True
+            if rule_id and rule_id in matched_rule_ids:
+                matched = True
+            if not matched:
+                if document_id and str(row["document_id"] or "") == document_id:
+                    matched = True
+                if revision_id and str(row["revision_id"] or "") == revision_id:
+                    matched = True
+                if norm_number and not candidate_id and not rule_id:
+                    if row["target_document_number"] and (
+                        normalize_document_number(str(row["target_document_number"]))
+                        == norm_number
+                    ):
+                        matched = True
+            if matched:
+                matched_decision_ids.add(decision_id)
+                if rule_id:
+                    matched_rule_ids.add(rule_id)
+
+        target_only = matched_target_candidates - matched_source_candidates
+        if target_only:
+            placeholders = ",".join("?" for _ in target_only)
+            connection.execute(
+                f"""
+                UPDATE change_candidates
+                SET status = 'needs_review'
+                WHERE candidate_id IN ({placeholders})
+                  AND status NOT IN ('superseded', 'rejected')
+                """,
+                tuple(sorted(target_only)),
+            )
+        if matched_decision_ids:
+            placeholders = ",".join("?" for _ in matched_decision_ids)
+            connection.execute(
+                f"""
+                UPDATE review_decisions
+                SET status = 'needs_review', invalidated_at = ?,
+                    invalidation_reason = ?
+                WHERE decision_id IN ({placeholders})
+                """,
+                (timestamp, reason, *sorted(matched_decision_ids)),
+            )
+        if matched_rule_ids:
+            placeholders = ",".join("?" for _ in matched_rule_ids)
+            connection.execute(
+                f"""
+                UPDATE applicability_rules
+                SET review_status = 'needs_review', updated_at = ?
+                WHERE rule_id IN ({placeholders})
+                """,
+                (timestamp, *sorted(matched_rule_ids)),
+            )
+        return {
+            "decision_ids": sorted(matched_decision_ids),
+            "rule_ids": sorted(matched_rule_ids),
+            "candidate_ids": sorted(matched_candidates),
+        }
 
     def invalidate_review_dependencies(
         self,
         *,
         document_id: str | None = None,
         revision_id: str | None = None,
+        target_document_id: str | None = None,
         target_document_number: str | None = None,
         reason: str = "source_or_relation_changed",
         now: datetime | None = None,
     ) -> dict[str, list[str]]:
-        conditions: list[str] = []
-        params: list[Any] = []
-        if document_id:
-            conditions.append("document_id = ?")
-            params.append(document_id)
-        if revision_id:
-            conditions.append("revision_id = ?")
-            params.append(revision_id)
-        if target_document_number:
-            conditions.append("target_document_number = ?")
-            params.append(target_document_number)
-        if not conditions:
-            return {"decision_ids": [], "rule_ids": []}
-        where = " OR ".join(conditions)
         timestamp = _utc_now(now)
         with self.transaction() as connection:
-            decision_rows = connection.execute(
-                f"""
-                SELECT decision_id, rule_id FROM review_decisions
-                WHERE status = 'valid' AND ({where})
-                """,
-                tuple(params),
-            ).fetchall()
-            decision_ids = [str(row["decision_id"]) for row in decision_rows]
-            rule_ids = {str(row["rule_id"]) for row in decision_rows if row["rule_id"]}
-            connection.execute(
-                f"""
-                UPDATE review_decisions
-                SET status = 'needs_review', invalidated_at = ?,
-                    invalidation_reason = ?
-                WHERE status = 'valid' AND ({where})
-                """,
-                (timestamp, reason, *params),
+            return self._invalidate_review_dependencies_in_tx(
+                connection,
+                timestamp,
+                document_id=document_id,
+                revision_id=revision_id,
+                target_document_id=target_document_id,
+                target_document_number=target_document_number,
+                reason=reason,
             )
-            rule_rows = connection.execute(
-                f"SELECT rule_id FROM applicability_rules WHERE ({where})",
-                tuple(params),
-            ).fetchall()
-            rule_ids.update(str(row["rule_id"]) for row in rule_rows)
-            connection.execute(
-                f"""
-                UPDATE applicability_rules
-                SET review_status = 'needs_review', updated_at = ?
-                WHERE {where}
-                """,
-                (timestamp, *params),
-            )
-        return {"decision_ids": decision_ids, "rule_ids": sorted(rule_ids)}
 
     # ── Vectors and hybrid indexing ───────────────────────────────────────
 
@@ -4142,47 +4492,40 @@ class NationalStore:
                     "SELECT COUNT(*) AS total FROM applicability_rules"
                 ).fetchone()["total"]
             )
-            approved_rules = int(
-                connection.execute(
-                    """
-                    SELECT COUNT(*) AS total FROM applicability_rules ar
-                    WHERE ar.review_status = 'approved'
-                      AND EXISTS (
-                          SELECT 1 FROM review_decisions d
-                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
-                            AND d.decision = 'approved'
-                            AND d.decision_role = 'source_maintainer'
-                      )
-                      AND EXISTS (
-                          SELECT 1 FROM review_decisions d
-                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
-                            AND d.decision = 'approved'
-                            AND d.decision_role = 'legal_reviewer'
-                      )
-                    """
-                ).fetchone()["total"]
-            )
-            documents_with_reviewed_applicability = int(
-                connection.execute(
-                    """
-                    SELECT COUNT(DISTINCT ar.document_id) AS total
-                    FROM applicability_rules ar
-                    WHERE ar.document_id IS NOT NULL
-                      AND ar.review_status = 'approved'
-                      AND EXISTS (
-                          SELECT 1 FROM review_decisions d
-                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
-                            AND d.decision = 'approved'
-                            AND d.decision_role = 'source_maintainer'
-                      )
-                      AND EXISTS (
-                          SELECT 1 FROM review_decisions d
-                          WHERE d.rule_id = ar.rule_id AND d.status = 'valid'
-                            AND d.decision = 'approved'
-                            AND d.decision_role = 'legal_reviewer'
-                      )
-                    """
-                ).fetchone()["total"]
+            rule_rows = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM applicability_rules"
+                ).fetchall()
+            ]
+            decision_rows = [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM review_decisions WHERE status = 'valid'"
+                ).fetchall()
+            ]
+            decisions_by_rule: dict[str, list[dict[str, Any]]] = {}
+            for decision in decision_rows:
+                if decision.get("rule_id"):
+                    decisions_by_rule.setdefault(str(decision["rule_id"]), []).append(
+                        decision
+                    )
+            approved_rule_rows = [
+                rule
+                for rule in rule_rows
+                if str(rule.get("review_status") or "") == "approved"
+                and _decisions_approve_rule(
+                    rule,
+                    decisions_by_rule.get(str(rule["rule_id"]), []),
+                )
+            ]
+            approved_rules = len(approved_rule_rows)
+            documents_with_reviewed_applicability = len(
+                {
+                    str(rule["document_id"])
+                    for rule in approved_rule_rows
+                    if rule.get("document_id")
+                }
             )
             searchable_passages = int(
                 connection.execute(

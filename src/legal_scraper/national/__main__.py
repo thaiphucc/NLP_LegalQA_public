@@ -23,6 +23,13 @@ from legal_scraper.national.release import (
     restore_backup,
     verify_backup,
 )
+from legal_scraper.national.review import (
+    ReviewError,
+    ReviewNotFoundError,
+    decide_review,
+    list_reviews,
+    show_review,
+)
 from legal_scraper.national.source import (
     LiveAuthorization,
     OfflineModeError,
@@ -192,6 +199,42 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     restore_parser.add_argument("--backup-dir", type=Path, required=True)
     restore_parser.add_argument("--target-dir", type=Path, required=True)
+
+    review_parser = subparsers.add_parser(
+        "review",
+        help="List, inspect, and decide change-candidate reviews",
+    )
+    review_subparsers = review_parser.add_subparsers(
+        dest="review_command",
+        required=True,
+    )
+    review_list_parser = review_subparsers.add_parser(
+        "list",
+        help="List current change candidates with review state",
+    )
+    review_list_parser.add_argument("--state")
+    review_list_parser.add_argument("--limit", type=int, default=50)
+    review_list_parser.add_argument("--offset", type=int, default=0)
+    review_list_parser.add_argument("--data-dir", type=Path)
+
+    review_show_parser = review_subparsers.add_parser(
+        "show",
+        help="Show one change candidate and its normalized proposal template",
+    )
+    review_show_parser.add_argument("--candidate-id", required=True)
+    review_show_parser.add_argument("--data-dir", type=Path)
+
+    review_decide_parser = review_subparsers.add_parser(
+        "decide",
+        help="Record one source-maintainer or legal-reviewer decision",
+    )
+    review_decide_parser.add_argument("--candidate-id", required=True)
+    review_decide_parser.add_argument("--role", required=True)
+    review_decide_parser.add_argument("--decision", required=True)
+    review_decide_parser.add_argument("--approved-by", required=True)
+    review_decide_parser.add_argument("--basis", required=True)
+    review_decide_parser.add_argument("--proposal", type=Path)
+    review_decide_parser.add_argument("--data-dir", type=Path)
     return parser
 
 
@@ -242,6 +285,50 @@ def _read_ids_file(path: Path) -> list[str]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "review":
+        try:
+            store = NationalStore(args.data_dir)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        try:
+            if args.review_command == "list":
+                payload = list_reviews(
+                    store,
+                    state=args.state,
+                    limit=args.limit,
+                    offset=args.offset,
+                )
+            elif args.review_command == "show":
+                payload = show_review(store, args.candidate_id)
+            elif args.review_command == "decide":
+                proposal = None
+                if args.proposal is not None:
+                    try:
+                        proposal = json.loads(args.proposal.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise ReviewError(f"invalid proposal file: {exc}") from exc
+                payload = decide_review(
+                    store,
+                    args.candidate_id,
+                    role=args.role,
+                    decision=args.decision,
+                    approved_by=args.approved_by,
+                    basis=args.basis,
+                    proposal=proposal,
+                )
+            else:
+                print("unknown review command", file=sys.stderr)
+                return 2
+        except (ReviewError, ReviewNotFoundError, ValueError, LookupError, KeyError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(payload)
+        return 0
 
     if args.command == "coverage":
         try:

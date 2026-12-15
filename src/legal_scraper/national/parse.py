@@ -1410,6 +1410,9 @@ def store_parsed_document(
     legal_revision_id: str | None = None,
     is_current: bool = True,
     now: datetime | None = None,
+    retire_revision_id: str | None = None,
+    invalidate_dependencies: dict[str, Any] | None = None,
+    candidates: list[Any] | None = None,
 ) -> str:
     payload = canonical_json_bytes(parsed.to_dict())
     parsed_hash = hashlib.sha256(payload).hexdigest()
@@ -1429,6 +1432,9 @@ def store_parsed_document(
         legal_revision_id=legal_revision_id or parsed.revision_id,
         is_current=is_current,
         now=now,
+        retire_revision_id=retire_revision_id,
+        invalidate_dependencies=invalidate_dependencies,
+        candidates=candidates,
     )
     store.update_stage_status(
         parsed.source,

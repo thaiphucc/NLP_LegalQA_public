@@ -1042,3 +1042,89 @@ def test_answers_returns_answered_with_reviewed_applicability_chain(
     assert result.citations
     assert all(citation.status == "valid" for citation in result.citations)
     assert result.missing_fields == ()
+
+
+def test_extract_changes_keeps_independent_evidence_and_merges_parent_child_duplicate() -> None:
+    document = _make_document(
+        """
+        <p>Điều 1. Sửa đổi Điều 3</p>
+        <p>1. Sửa đổi Điều 3 như sau:</p>
+        <p>"Nội dung sửa đổi."</p>
+        <p>Điều 2. Quy định khác</p>
+        <p>1. Sửa đổi Điều 4 như sau:</p>
+        <p>2. Sửa đổi Điều 4 như sau:</p>
+        <p>Điều 3. Hiệu lực thi hành</p>
+        <p>Luật này có hiệu lực từ ngày 01/01/2025.</p>
+        """,
+        source_id="independent-evidence",
+        document_number="90/2024/QH15",
+    )
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+
+    changes = extract_changes(parsed)
+
+    target_three = [
+        change
+        for change in changes
+        if change.change_type == "amends" and change.target.article == "3"
+    ]
+    assert len(target_three) == 1
+    assert target_three[0].effective_date == date(2025, 1, 1)
+    target_four = [
+        change
+        for change in changes
+        if change.change_type == "amends" and change.target.article == "4"
+    ]
+    assert len(target_four) == 2
+    assert len({change.source_span_id for change in target_four}) == 2
+    assert all(change.conflict is False for change in target_four)
+
+
+def test_extract_changes_flags_effective_date_exceptions_and_multiple_dates(
+    tmp_path: Path,
+) -> None:
+    exception_document = _make_document(
+        """
+        <p>Điều 1. Sửa đổi Điều 3</p>
+        <p>Điều 2. Hiệu lực thi hành</p>
+        <p>Luật này có hiệu lực từ ngày 01/01/2025, trừ trường hợp quy định tại khoản 2.</p>
+        """,
+        source_id="date-exception",
+        document_number="91/2024/QH15",
+    )
+    store = NationalStore(tmp_path)
+    _, _, exception_parsed = _persist(
+        store,
+        exception_document,
+        snapshot_id="snap-date-exception",
+    )
+    exception_changes = extract_changes(exception_parsed)
+    assert exception_changes
+    assert exception_changes[0].effective_date is None
+    assert "effective_date_exception" in (exception_changes[0].review_reason or "")
+    persist_changes(store, exception_changes)
+    items = store.list_review_items()
+    assert items
+    assert any(
+        "effective_date" in __import__("json").loads(item["missing_fields_json"])
+        for item in items
+    )
+
+    multiple_document = _make_document(
+        """
+        <p>Điều 1. Sửa đổi Điều 3</p>
+        <p>Điều 2. Hiệu lực thi hành</p>
+        <p>Luật này có hiệu lực từ ngày 01/01/2025; riêng đối với hoạt động X có hiệu lực từ ngày 01/07/2025.</p>
+        """,
+        source_id="date-multiple",
+        document_number="92/2024/QH15",
+    )
+    multiple_parsed = parse_document(
+        multiple_document,
+        document_id="doc-multiple",
+        revision_id="rev-multiple",
+    )
+    multiple_changes = extract_changes(multiple_parsed)
+    assert multiple_changes
+    assert multiple_changes[0].effective_date is None
+    assert "multiple_effective_dates" in (multiple_changes[0].review_reason or "")

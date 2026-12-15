@@ -221,24 +221,79 @@ def _path_has(path: str, kind: str, label: str | None) -> bool:
     return f"{kind}:{str(label).casefold()}" in _segments(path)
 
 
+def _path_has_exact(path: str, kind: str, label: str | None) -> bool:
+    if not label:
+        return False
+    return f"{kind}:{str(label).casefold()}" in _segments(path)
+
+
 def _target_matches(rule: dict[str, Any], evidence: Any) -> bool:
-    target_document_number = rule.get("target_document_number")
-    if target_document_number:
-        if normalize_document_number(target_document_number) != normalize_document_number(
-            evidence.document_number
-        ):
+    strict = bool(
+        rule.get("candidate_id")
+        or rule.get("target_span_id")
+        or rule.get("target_document_id")
+        or rule.get("target_revision_id")
+    )
+    target_document_id = rule.get("target_document_id")
+    if target_document_id:
+        if str(evidence.document_id or "") != str(target_document_id):
             return False
     else:
-        rule_document_id = rule.get("document_id")
-        if rule_document_id and evidence.document_id != rule_document_id:
-            return False
-        if not rule_document_id:
-            return False
+        target_document_number = rule.get("target_document_number")
+        if target_document_number:
+            if normalize_document_number(target_document_number) != normalize_document_number(
+                evidence.document_number
+            ):
+                return False
+        else:
+            rule_document_id = rule.get("document_id")
+            if rule_document_id and evidence.document_id != rule_document_id:
+                return False
+            if not rule_document_id:
+                return False
     scope = rule.get("target_scope")
     if scope == "unknown":
         return False
     if scope == "document":
         return True
+    if strict:
+        if scope == "article":
+            return _path_has_exact(
+                evidence.structural_path,
+                "article",
+                rule.get("target_article"),
+            )
+        if scope == "clause":
+            if not _path_has_exact(
+                evidence.structural_path,
+                "article",
+                rule.get("target_article"),
+            ):
+                return False
+            return _path_has_exact(
+                evidence.structural_path,
+                "clause",
+                rule.get("target_clause"),
+            )
+        if scope == "point":
+            if not _path_has_exact(
+                evidence.structural_path,
+                "article",
+                rule.get("target_article"),
+            ):
+                return False
+            if rule.get("target_clause") and not _path_has_exact(
+                evidence.structural_path,
+                "clause",
+                rule.get("target_clause"),
+            ):
+                return False
+            return _path_has_exact(
+                evidence.structural_path,
+                "point",
+                rule.get("target_point"),
+            )
+        return False
     if scope == "article":
         return _path_has(evidence.structural_path, "article", rule.get("target_article"))
     if scope == "clause":

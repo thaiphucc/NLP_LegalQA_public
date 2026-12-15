@@ -367,3 +367,77 @@ def test_sync_persists_change_candidates_into_review_queue(tmp_path: Path) -> No
     assert candidate["source_revision_id"] == batch.results[0].revision_id
     assert candidate["target_article"] == "3"
     assert candidate["evidence_text"]
+
+
+def test_reparse_rolls_back_parsed_activation_and_candidates_on_persist_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = NationalStore(tmp_path)
+    document = _document(
+        """
+        <p>Điều 1. Sửa đổi Điều 3 của Luật số 01/2024/QH15</p>
+        <p>1. Sửa đổi Điều 3 như sau:</p>
+        <p>"Nội dung sửa đổi."</p>
+        <p>Điều 2. Hiệu lực thi hành</p>
+        <p>Luật này có hiệu lực từ ngày 01/01/2025.</p>
+        """,
+        source_id="atomic-reparse-1",
+    )
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    stored = store_document(store, document, now=now)
+    monkeypatch.setattr(parse_module, "PARSER_VERSION", "vi-legal-parser-v2")
+    old_parsed = parse_document_fn(
+        document,
+        document_id=stored.document_id,
+        revision_id=stored.revision_id,
+    )
+    store_parsed_document(
+        store,
+        old_parsed,
+        legal_revision_id=stored.revision_id,
+        now=now,
+    )
+    old_active = store.get_active_parsed_revision(stored.revision_id)
+    assert old_active is not None
+    old_active_id = old_active["revision_id"]
+    old_spans = store.list_spans(old_active_id)
+    old_candidates = store.list_change_candidates()
+
+    monkeypatch.setattr(parse_module, "PARSER_VERSION", PARSER_VERSION)
+    original_save_candidates = NationalStore._save_change_candidates_in_tx
+
+    def fail_save_candidates(self, connection, items, timestamp):
+        raise RuntimeError("simulated candidate persistence failure")
+
+    monkeypatch.setattr(
+        NationalStore,
+        "_save_change_candidates_in_tx",
+        fail_save_candidates,
+    )
+    failed = reparse_stored_documents(store, now=now)
+    assert len(failed["errors"]) == 1
+    assert failed["reparsed"] == 0
+    active_after_failure = store.get_active_parsed_revision(stored.revision_id)
+    assert active_after_failure is not None
+    assert active_after_failure["revision_id"] == old_active_id
+    assert active_after_failure["parser_version"] == "vi-legal-parser-v2"
+    assert store.list_spans(old_active_id) == old_spans
+    assert store.list_change_candidates() == old_candidates
+
+    monkeypatch.setattr(
+        NationalStore,
+        "_save_change_candidates_in_tx",
+        original_save_candidates,
+    )
+    succeeded = reparse_stored_documents(store, now=now)
+    assert succeeded["errors"] == []
+    assert succeeded["reparsed"] == 1
+    active_after_success = store.get_active_parsed_revision(stored.revision_id)
+    assert active_after_success is not None
+    assert active_after_success["parser_version"] == PARSER_VERSION
+    assert active_after_success["revision_id"] != old_active_id
+    assert store.list_change_candidates()
+    again = reparse_stored_documents(store, now=now)
+    assert again["reparsed"] == 0
+    assert again["errors"] == []

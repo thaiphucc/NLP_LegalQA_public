@@ -48,6 +48,12 @@ _EFFECTIVE_DATE_PATTERNS = (
     ),
 )
 
+_EFFECTIVE_DATE_EXCEPTION_RE = re.compile(
+    r"(?<!\w)trừ(?!\w)|ngoại\s+lệ|ngoại\s+trừ|"
+    r"không\s+áp\s+dụng\s+(?:đối\s+với|cho)|riêng\s+đối\s+với",
+    re.IGNORECASE,
+)
+
 _DOCUMENT_SCOPE_RE = re.compile(
     r"(toàn\s+bộ|văn\s+bản\s+này|quy\s+định\s+này|luật\s+này|"
     r"nghị\s+định\s+này|thông\s+tư\s+này|quyết\s+định\s+này)",
@@ -98,23 +104,58 @@ def _detect_change_type(text: str) -> str | None:
     return None
 
 
-def _extract_effective_date(text: str) -> tuple[date | None, str | None]:
-    for pattern in _EFFECTIVE_DATE_PATTERNS:
-        match = pattern.search(text)
-        if not match:
-            continue
-        if pattern is _EFFECTIVE_DATE_PATTERNS[1]:
-            lowered = text.casefold()
-            if not any(
-                token in lowered
-                for token in ("hiệu lực", "áp dụng", "chuyển tiếp", "thi hành")
-            ):
+def _effective_date_matches(text: str) -> list[tuple[date, str]]:
+    matches: list[tuple[date, str]] = []
+    seen: set[tuple[date, str]] = set()
+    for pattern_index, pattern in enumerate(_EFFECTIVE_DATE_PATTERNS):
+        for match in pattern.finditer(text):
+            if pattern_index == 1:
+                lowered = text.casefold()
+                if not any(
+                    token in lowered
+                    for token in ("hiệu lực", "áp dụng", "chuyển tiếp", "thi hành")
+                ):
+                    continue
+            parsed = parse_issue_date(match.group(1))
+            if parsed is None:
                 continue
-        parsed = parse_issue_date(match.group(1))
-        if parsed is not None:
-            basis = re.sub(r"\s+", " ", match.group(0)).strip()
-            return parsed, basis[:240]
-    return None, None
+            basis = re.sub(r"\s+", " ", match.group(0)).strip()[:240]
+            key = (parsed, basis)
+            if key in seen:
+                continue
+            seen.add(key)
+            matches.append(key)
+    return matches
+
+
+def _extract_effective_date(text: str) -> tuple[date | None, str | None]:
+    matches = _effective_date_matches(text)
+    if not matches:
+        return None, None
+    return matches[0]
+
+
+def _effective_date_flags(text: str, matches: list[tuple[date, str]] | None = None) -> list[str]:
+    found = matches if matches is not None else _effective_date_matches(text)
+    flags: list[str] = []
+    dates = {item[0] for item in found}
+    if len(dates) > 1:
+        flags.append("multiple_effective_dates")
+    if found and _EFFECTIVE_DATE_EXCEPTION_RE.search(text):
+        flags.append("effective_date_exception")
+    return flags
+
+
+def _combine_reasons(*values: str | None) -> str | None:
+    parts: list[str] = []
+    for value in values:
+        if not value:
+            continue
+        for part in str(value).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in parts:
+                parts.append(cleaned)
+    return ",".join(parts) if parts else None
 
 
 def _strip_source_article_heading(text: str, kind: str) -> str:
@@ -213,8 +254,14 @@ def _candidate_id(
     change_type: str,
     target: ChangeTarget,
     evidence_text: str,
+    *,
+    effective_date: date | None = None,
+    effective_date_basis: str | None = None,
 ) -> str:
-    raw = f"{revision_id}|{span_id}|{change_type}|{target.key}|{evidence_text[:200]}"
+    raw = (
+        f"{revision_id}|{span_id}|{change_type}|{target.key}|{evidence_text}|"
+        f"{effective_date.isoformat() if effective_date else ''}|{effective_date_basis or ''}"
+    )
     return "chg_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
@@ -225,20 +272,28 @@ def extract_changes(document: ParsedDocument) -> list[ChangeCandidate]:
         span.label for span in document.spans if span.kind == "article" and span.label
     }
 
-    document_effective_date: date | None = None
-    document_effective_basis: str | None = None
+    document_matches: list[tuple[date, str]] = []
+    document_flags: set[str] = set()
     for span in sorted(document.spans, key=lambda item: item.start):
         lowered = span.text.casefold()
         if "hiệu lực" not in lowered:
             continue
-        found_date, found_basis = _extract_effective_date(span.text)
-        if found_date is not None:
-            document_effective_date = found_date
-            document_effective_basis = found_basis
-            break
+        matches = _effective_date_matches(span.text)
+        if not matches:
+            continue
+        found_date, found_basis = matches[0]
+        document_matches.append((found_date, found_basis))
+        document_flags.update(_effective_date_flags(span.text, matches))
+    distinct_document_dates = {item[0] for item in document_matches}
+    if len(distinct_document_dates) > 1:
+        document_flags.add("multiple_effective_dates")
+    document_effective_date: date | None = None
+    document_effective_basis: str | None = None
+    if document_matches and not document_flags:
+        document_effective_date, document_effective_basis = document_matches[0]
 
     candidates: list[ChangeCandidate] = []
-    seen_keys: set[tuple[str, ...]] = set()
+    accepted_by_key: dict[tuple[str, ...], list[tuple[Any, date | None, str | None, tuple[str, ...]]]] = {}
     for span in sorted(document.spans, key=lambda item: (item.end - item.start, item.start)):
         text = span.text.strip()
         if not text or span.kind in {"quoted_amendment", "annex_note"}:
@@ -264,28 +319,52 @@ def extract_changes(document: ParsedDocument) -> list[ChangeCandidate]:
             source_document_number=document.document_number,
             context_text=context_text,
         )
-        dedup_key = (change_type, *target.key)
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
-        own_date, own_basis = _extract_effective_date(span.text)
-        if own_date is not None:
-            effective_date = own_date
-            effective_date_basis = own_basis
-        elif document_effective_date is not None:
+        own_matches = _effective_date_matches(span.text)
+        own_flags = _effective_date_flags(span.text, own_matches) if own_matches else []
+        if own_matches:
+            effective_date = own_matches[0][0] if not own_flags else None
+            effective_date_basis = own_matches[0][1]
+            date_flags = list(own_flags)
+        elif document_effective_date is not None and not document_flags:
             effective_date = document_effective_date
             effective_date_basis = document_effective_basis or "document_effective_clause"
+            date_flags = []
         else:
             effective_date = None
             effective_date_basis = None
+            date_flags = sorted(document_flags)
+        dedup_key = (change_type, *target.key)
+        accepted = accepted_by_key.get(dedup_key, [])
+        duplicate = False
+        for prior_span, prior_date, prior_basis, prior_flags in accepted:
+            if (
+                span.start <= prior_span.start
+                and span.end >= prior_span.end
+                and prior_span.text
+                and prior_span.text in span.text
+                and (
+                    effective_date,
+                    effective_date_basis,
+                    tuple(date_flags),
+                )
+                == (prior_date, prior_basis, prior_flags)
+            ):
+                duplicate = True
+                break
+        if duplicate:
+            continue
+        accepted_by_key.setdefault(dedup_key, []).append(
+            (span, effective_date, effective_date_basis, tuple(date_flags))
+        )
         creates_target = bool(
             change_type == "supplements"
             and target.article is not None
             and target.article not in existing_articles
         )
-        review_reason: str | None = None
-        if target.scope == "unknown":
-            review_reason = "missing_target"
+        review_reason = _combine_reasons(
+            "missing_target" if target.scope == "unknown" else None,
+            *date_flags,
+        )
         candidates.append(
             ChangeCandidate(
                 candidate_id=_candidate_id(
@@ -294,6 +373,8 @@ def extract_changes(document: ParsedDocument) -> list[ChangeCandidate]:
                     change_type,
                     target,
                     span.text,
+                    effective_date=effective_date,
+                    effective_date_basis=effective_date_basis,
                 ),
                 change_type=change_type,
                 source_revision_id=document.revision_id,

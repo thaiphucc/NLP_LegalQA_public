@@ -19,7 +19,7 @@ from legal_scraper.national.catalog import (
     year_partitions,
 )
 from legal_scraper.national.central_seeds import load_central_seeds
-from legal_scraper.national.changes import extract_changes, persist_changes
+from legal_scraper.national.changes import extract_changes
 from legal_scraper.national.coverage import write_coverage
 from legal_scraper.national.documents import (
     SourceDocument,
@@ -470,29 +470,29 @@ def sync_document(
                 revision_id=parse_id,
             )
             active_before = store.get_active_parsed_revision(revision_id)
+            old_active_id = (
+                str(active_before["revision_id"]) if active_before is not None else None
+            )
+            retire_revision_id = (
+                old_active_id if old_active_id and old_active_id != parse_id else None
+            )
+            invalidate_dependencies = None
+            if retire_revision_id:
+                invalidate_dependencies = {
+                    "document_id": document_id,
+                    "revision_id": old_active_id,
+                    "target_document_id": document_id,
+                    "target_document_number": document.document_number,
+                    "reason": "parser_version_changed",
+                }
             store_parsed_document(
                 store,
                 parsed_document,
                 legal_revision_id=revision_id,
                 now=now,
-            )
-            if (
-                active_before is not None
-                and str(active_before["revision_id"]) != parse_id
-            ):
-                store.retire_change_candidates(
-                    str(active_before["revision_id"]),
-                    now=now,
-                )
-                store.invalidate_review_dependencies(
-                    revision_id=str(active_before["revision_id"]),
-                    reason="parser_version_changed",
-                    now=now,
-                )
-            persist_changes(
-                store,
-                extract_changes(parsed_document),
-                now=now,
+                retire_revision_id=retire_revision_id,
+                invalidate_dependencies=invalidate_dependencies,
+                candidates=extract_changes(parsed_document),
             )
         except Exception:
             store.update_stage_status(
@@ -960,23 +960,28 @@ def reparse_stored_documents(
                     force_new=force,
                 ),
             )
+            retire_revision_id = (
+                old_active_id
+                if old_active_id and old_active_id != parsed_document.revision_id
+                else None
+            )
+            invalidate_dependencies = None
+            if retire_revision_id:
+                invalidate_dependencies = {
+                    "document_id": document_id,
+                    "revision_id": old_active_id,
+                    "target_document_id": document_id,
+                    "target_document_number": legal_rev.get("document_number"),
+                    "reason": "parser_version_changed",
+                }
             store_parsed_document(
                 store,
                 parsed_document,
                 legal_revision_id=legal_revision_id,
                 now=now,
-            )
-            if old_active_id and old_active_id != parsed_document.revision_id:
-                store.retire_change_candidates(old_active_id, now=now)
-                store.invalidate_review_dependencies(
-                    revision_id=old_active_id,
-                    reason="parser_version_changed",
-                    now=now,
-                )
-            persist_changes(
-                store,
-                extract_changes(parsed_document),
-                now=now,
+                retire_revision_id=retire_revision_id,
+                invalidate_dependencies=invalidate_dependencies,
+                candidates=extract_changes(parsed_document),
             )
             store.update_stage_status(
                 str(legal_rev["source"]),
@@ -1076,23 +1081,28 @@ def parse_pending_documents(
                 )
                 parsed_id = parsed_document.revision_id
                 old_active_id = str(active["revision_id"]) if active is not None else None
+                retire_revision_id = (
+                    old_active_id
+                    if old_active_id and old_active_id != parsed_id
+                    else None
+                )
+                invalidate_dependencies = None
+                if retire_revision_id:
+                    invalidate_dependencies = {
+                        "document_id": str(link["document_id"]),
+                        "revision_id": old_active_id,
+                        "target_document_id": str(link["document_id"]),
+                        "target_document_number": legal_rev.get("document_number"),
+                        "reason": "parser_version_changed",
+                    }
                 store_parsed_document(
                     store,
                     parsed_document,
                     legal_revision_id=revision_id,
                     now=now,
-                )
-                if old_active_id and old_active_id != parsed_id:
-                    store.retire_change_candidates(old_active_id, now=now)
-                    store.invalidate_review_dependencies(
-                        revision_id=old_active_id,
-                        reason="parser_version_changed",
-                        now=now,
-                    )
-                persist_changes(
-                    store,
-                    extract_changes(parsed_document),
-                    now=now,
+                    retire_revision_id=retire_revision_id,
+                    invalidate_dependencies=invalidate_dependencies,
+                    candidates=extract_changes(parsed_document),
                 )
                 status = "parsed" if parsed_document.spans else "empty"
                 parsed_count += 1
