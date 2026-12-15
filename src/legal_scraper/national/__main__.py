@@ -19,7 +19,10 @@ from legal_scraper.national.coverage import build_coverage, write_coverage
 from legal_scraper.national.enrich import enrich_documents
 from legal_scraper.national.graph import initialize_store, load_national_config
 from legal_scraper.national.release import (
+    activate_snapshot,
     create_backup,
+    migrate_snapshots,
+    migrate_snapshots_check,
     publish,
     restore_backup,
     verify_backup,
@@ -114,6 +117,20 @@ def _build_parser() -> argparse.ArgumentParser:
     snapshot_parser.add_argument("--coverage-run-id")
     snapshot_parser.add_argument("--reference-inventory", type=Path)
     snapshot_parser.add_argument("--data-dir", type=Path)
+
+    migrate_parser = subparsers.add_parser(
+        "migrate-snapshots",
+        help="Backfill frozen snapshot metadata from manifest v1 artifacts",
+    )
+    migrate_parser.add_argument("--data-dir", type=Path)
+    migrate_parser.add_argument("--check", action="store_true")
+
+    activate_parser = subparsers.add_parser(
+        "activate",
+        help="Verify and atomically switch the serving snapshot pointer",
+    )
+    activate_parser.add_argument("--snapshot-id", required=True)
+    activate_parser.add_argument("--data-dir", type=Path)
 
     sync_parser = subparsers.add_parser(
         "sync",
@@ -720,19 +737,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             snapshot_id, revision_ids = create_snapshot_from_store(store)
             if args.coverage_run_id:
+                release_coverage = (
+                    store.releases_dir / snapshot_id / "coverage.json"
+                )
                 coverage_file = write_coverage(
                     args.coverage_run_id,
                     store=store,
+                    output_path=release_coverage,
                     reference_inventory=reference_inventory_data,
                     snapshot_id=snapshot_id,
                     snapshot_revision_ids=revision_ids,
                 )
-                coverage_path = str(coverage_file.relative_to(store.data_dir))
-                store.update_snapshot_status(
+                coverage_record = store.set_snapshot_coverage(
                     snapshot_id,
-                    "pending",
-                    coverage_path=coverage_path,
+                    coverage_file,
                 )
+                coverage_path = str(coverage_record["coverage_path"])
                 coverage_payload = json.loads(
                     coverage_file.read_text(encoding="utf-8")
                 )
@@ -752,6 +772,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         if coverage_national is not None:
             payload["national_completeness"] = coverage_national
         _print_json(payload)
+        return 0
+
+    if args.command == "migrate-snapshots":
+        try:
+            if args.check:
+                report = migrate_snapshots_check(args.data_dir)
+                _print_json(report)
+                return 0 if not report.get("errors") else 1
+            report = migrate_snapshots(NationalStore(args.data_dir))
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(report)
+        return 0
+
+    if args.command == "activate":
+        try:
+            result = activate_snapshot(
+                NationalStore(args.data_dir),
+                args.snapshot_id,
+            )
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(result)
         return 0
 
     if args.command == "sync":

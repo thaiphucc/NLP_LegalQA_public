@@ -759,6 +759,16 @@ def build_vector_index(
         passage_count=passages_embedded,
         now=now,
     )
+    store.pin_snapshot_vector_config(
+        snapshot_id,
+        profile="hybrid",
+        index_name=effective_spec.index_name,
+        model_name=effective_spec.model_name,
+        model_version=effective_spec.model_version,
+        preprocessing=effective_spec.preprocessing,
+        dimensions=effective_spec.dimensions,
+        chunking_version=effective_spec.chunking_signature,
+    )
     return VectorIndexReport(
         snapshot_id=snapshot_id,
         mode=mode,
@@ -781,10 +791,10 @@ def build_vector_index(
 
 
 def snapshot_embedding_spec(store: NationalStore, snapshot_id: str) -> EmbeddingSpec:
-    record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+    record = store.get_pinned_snapshot_vector_index(snapshot_id)
     if record is None:
         raise VectorIndexNotReadyError(
-            f"hybrid index is not ready for snapshot {snapshot_id}: missing vector metadata"
+            f"hybrid index is not ready for snapshot {snapshot_id}: missing pinned vector metadata"
         )
     return embedding_spec_from_index_record(record)
 
@@ -793,10 +803,10 @@ def snapshot_hybrid_manifest_data(
     store: NationalStore,
     snapshot_id: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+    record = store.get_pinned_snapshot_vector_index(snapshot_id)
     if record is None:
         raise VectorIndexNotReadyError(
-            f"hybrid index is not ready for snapshot {snapshot_id}: missing vector metadata"
+            f"hybrid index is not ready for snapshot {snapshot_id}: missing pinned vector metadata"
         )
     spec = embedding_spec_from_index_record(record)
     chunks = store.list_vector_chunks_for_snapshot(

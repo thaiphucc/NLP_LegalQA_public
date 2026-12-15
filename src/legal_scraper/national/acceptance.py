@@ -131,32 +131,49 @@ class AcceptanceSearchBackend:
             snapshot_id = str(snapshot["snapshot_id"])
             records: list[PassageRecord] = []
             documents: dict[str, DocumentSummary] = {}
-            for revision_id in self.store.list_snapshot_revisions(snapshot_id):
-                parsed_rev = self.store.get_parsed_revision(revision_id)
-                legal_rev = self.store.get_legal_revision(revision_id)
-                if parsed_rev is None or legal_rev is None:
-                    continue
-                document_id = str(parsed_rev.get("document_id") or legal_rev.get("document_id"))
-                document = self.store.get_document(document_id)
-                if document is None:
-                    continue
-                canonical_number = document.get("canonical_number") or legal_rev.get("document_number")
-                normalized_number = document.get("normalized_number") or normalize_document_number(
-                    canonical_number
+            metadata_rows = self.store.list_snapshot_revision_metadata(snapshot_id)
+            if not metadata_rows:
+                raise SearchBackendError(
+                    f"snapshot {snapshot_id} has no frozen metadata; run migrate-snapshots"
                 )
-                fields = tuple(_json_list(legal_rev.get("fields_json")))
-                issuers = tuple(_json_list(legal_rev.get("organs_json")))
-                region_rows = self.store.get_document_regions(document_id)
-                regions = tuple(str(row["region_code"]) for row in region_rows) or tuple(
-                    _json_list(legal_rev.get("regions_json"))
+            for row in metadata_rows:
+                revision_id = str(row["revision_id"])
+                metadata = row["metadata"]
+                document = metadata.get("document") or {}
+                revision = metadata.get("revision") or {}
+                collections = metadata.get("collections") or {}
+                document_id = str(metadata.get("document_id") or document.get("document_id") or "")
+                if not document_id:
+                    continue
+                canonical_number = (
+                    document.get("canonical_number")
+                    or revision.get("document_number")
                 )
-                title = str(legal_rev.get("title") or document.get("title") or "")
+                normalized_number = (
+                    document.get("normalized_number")
+                    or normalize_document_number(canonical_number)
+                )
+                fields = tuple(str(item) for item in (revision.get("fields") or []))
+                issuers = tuple(str(item) for item in (revision.get("organs") or []))
+                regions = tuple(
+                    str(item) for item in (revision.get("regions") or [])
+                ) or tuple(
+                    str(region.get("region_code"))
+                    for region in (collections.get("regions") or [])
+                    if region.get("region_code")
+                )
+                title = str(
+                    revision.get("title") or document.get("title") or ""
+                )
+                jurisdiction = revision.get("jurisdiction") or document.get(
+                    "jurisdiction"
+                )
                 documents[document_id] = DocumentSummary(
                     document_id=document_id,
                     canonical_number=canonical_number,
                     normalized_number=normalized_number,
                     title=title,
-                    jurisdiction=document.get("jurisdiction"),
+                    jurisdiction=jurisdiction,
                 )
                 for span in self.store.list_spans(revision_id):
                     records.append(
@@ -166,14 +183,14 @@ class AcceptanceSearchBackend:
                             revision_id=revision_id,
                             document_id=document_id,
                             snapshot_id=snapshot_id,
-                            source=str(parsed_rev["source"]),
-                            source_id=str(parsed_rev["source_id"]),
-                            document_number=legal_rev.get("document_number"),
+                            source=str(metadata.get("source") or revision.get("source") or ""),
+                            source_id=str(metadata.get("source_id") or revision.get("source_id") or ""),
+                            document_number=revision.get("document_number"),
                             title=title,
                             issuers=issuers,
                             fields=fields,
                             regions=regions,
-                            jurisdiction=document.get("jurisdiction"),
+                            jurisdiction=jurisdiction,
                             section_id=str(span["section_id"]),
                             structural_path=str(span["structural_path"]),
                             kind=str(span["kind"]),
@@ -185,7 +202,7 @@ class AcceptanceSearchBackend:
                             table_title=span.get("table_title"),
                             table_units=tuple(_json_list(span.get("table_units_json"))),
                             review_required=bool(span.get("review_required")),
-                            legal_content_hash=parsed_rev["legal_content_hash"],
+                            legal_content_hash=revision.get("legal_content_hash"),
                             score=0.0,
                         )
                     )
@@ -315,16 +332,18 @@ class AcceptanceSearchBackend:
         spec: EmbeddingSpec | None = None,
     ) -> None:
         self.ensure_ready(snapshot_id)
-        record = self.store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+        record = self.store.get_pinned_snapshot_vector_index(snapshot_id)
         if record is None:
             raise VectorIndexNotReadyError(
                 f"hybrid index is not ready for snapshot {snapshot_id}"
             )
         if spec is not None and (
-            str(record["model_version"]) != spec.model_version
+            str(record["model_name"]) != spec.model_name
+            or str(record["model_version"]) != spec.model_version
             or str(record["preprocessing"]) != spec.preprocessing
             or int(record["dimensions"]) != int(spec.dimensions)
             or str(record["index_name"]) != spec.index_name
+            or str(record["chunking_version"]) != spec.chunking_signature
         ):
             raise VectorIndexNotReadyError("hybrid spec does not match the stored index")
 
@@ -340,15 +359,24 @@ class AcceptanceSearchBackend:
         preprocessing: str | None = None,
         dimensions: int | None = None,
     ) -> list[PassageRecord]:
-        del index_name
         self.ensure_ready(snapshot_id)
         if dimensions is not None and len(query_vector) != int(dimensions):
             raise SearchBackendError("query vector dimensions do not match the index")
+        record = self.store.get_pinned_snapshot_vector_index(snapshot_id)
+        if record is None:
+            raise VectorIndexNotReadyError(
+                f"hybrid index is not ready for snapshot {snapshot_id}"
+            )
+        if index_name != str(record["index_name"]):
+            raise VectorIndexNotReadyError(
+                "hybrid spec does not match the stored index"
+            )
         chunks = self.store.list_vector_chunks_for_snapshot(
             snapshot_id,
             model_version=model_version,
             preprocessing=preprocessing,
             dimensions=dimensions,
+            chunking_version=str(record["chunking_version"]),
         )
         allowed_docs = {str(item) for item in document_ids} if document_ids is not None else None
         records_by_id = {

@@ -206,16 +206,26 @@ def test_update_scope_local_to_central_clears_regions_and_manifest(tmp_path: Pat
         legal_revision_id=stored.revision_id,
         now=now,
     )
+
     store.update_document_scope(
         stored.document_id,
-        jurisdiction="Thái Nguyên",
+        jurisdiction="Thành phố Hồ Chí Minh",
         level="local",
-        region_codes=("Thái Nguyên",),
+        region_codes=("Quận 7",),
         now=now,
     )
-    store.create_snapshot("scope-snap", [stored.revision_id], now=now)
-    before = build_manifest(store, "scope-snap")
-    assert before["graph"]["regions"]
+    store.create_snapshot("scope-snap-a", [stored.revision_id], now=now)
+    manifest_a = build_manifest(store, "scope-snap-a")
+
+    store.update_document_scope(
+        stored.document_id,
+        jurisdiction="Thành phố Hồ Chí Minh",
+        level="local",
+        region_codes=("Quận 6",),
+        now=now,
+    )
+    store.create_snapshot("scope-snap-b", [stored.revision_id], now=now)
+    manifest_b = build_manifest(store, "scope-snap-b")
 
     store.update_document_scope(
         stored.document_id,
@@ -229,18 +239,95 @@ def test_update_scope_local_to_central_clears_regions_and_manifest(tmp_path: Pat
     assert store.get_legal_revision(stored.revision_id)["jurisdiction"] is None
     assert store.get_document_regions(stored.document_id) == []
     assert store.get_legal_revision(stored.revision_id)["regions_json"] == "[]"
-    after = build_manifest(store, "scope-snap")
-    assert after["graph"]["regions"] == []
-    assert not [
-        edge
-        for edge in after["graph"]["edges"]["document_region"]
-        if edge["document_id"] == stored.document_id
+    store.create_snapshot("scope-snap-c", [stored.revision_id], now=now)
+    manifest_c = build_manifest(store, "scope-snap-c")
+
+    expectations = {
+        "scope-snap-a": (manifest_a, ["Quận 7"]),
+        "scope-snap-b": (manifest_b, ["Quận 6"]),
+        "scope-snap-c": (manifest_c, []),
+    }
+    assert len({item[0]["metadata_hash"] for item in expectations.values()}) == 3
+    for snapshot_id, (manifest, expected_regions) in expectations.items():
+        verify_manifest(store, manifest)
+        graph = manifest["graph"]
+        assert [row["region_code"] for row in graph["regions"]] == expected_regions
+        snapshot_documents = graph["snapshot_documents"]
+        assert len(snapshot_documents) == 1
+        snapshot_document = snapshot_documents[0]
+        assert snapshot_document["snapshot_id"] == snapshot_id
+        assert snapshot_document["revision_id"] == stored.revision_id
+        assert snapshot_document["document_id"] == stored.document_id
+        assert snapshot_document["display_label"] == document.title
+        assert json.loads(snapshot_document["regions_json"]) == expected_regions
+
+        document_region_edges = graph["edges"]["document_region"]
+        revision_region_edges = graph["edges"]["revision_region"]
+        assert len(document_region_edges) == len(expected_regions)
+        assert len(revision_region_edges) == len(expected_regions)
+        expected_region_keys = {row["region_key"] for row in graph["regions"]}
+        assert {
+            edge["region_key"] for edge in document_region_edges
+        } == expected_region_keys
+        assert {
+            edge["region_key"] for edge in revision_region_edges
+        } == expected_region_keys
+        assert len(graph["edges"]["snapshot_document"]) == 1
+        assert len(graph["edges"]["snapshot_document_revision"]) == 1
+        assert len(graph["edges"]["snapshot_document_document"]) == 1
+        assert manifest["expected_counts"]["snapshot_documents"] == 1
+        assert manifest["expected_counts"]["relationships"]["snapshot_document"] == 1
+        assert (
+            manifest["expected_counts"]["relationships"]["snapshot_document_revision"]
+            == 1
+        )
+        assert (
+            manifest["expected_counts"]["relationships"]["snapshot_document_document"]
+            == 1
+        )
+        assert (
+            manifest["expected_counts"]["relationships"]["document_region"]
+            == len(expected_regions)
+        )
+        assert (
+            manifest["expected_counts"]["relationships"]["revision_region"]
+            == len(expected_regions)
+        )
+
+        frozen_rows = store.list_snapshot_revision_metadata(snapshot_id)
+        assert len(frozen_rows) == 1
+        frozen = frozen_rows[0]["metadata"]
+        assert frozen["revision"]["regions"] == expected_regions
+        assert [
+            row["region_code"] for row in frozen["collections"]["regions"]
+        ] == expected_regions
+
+    assert manifest_a["revisions"][0]["level"] == "local"
+    assert manifest_b["revisions"][0]["level"] == "local"
+    assert manifest_c["revisions"][0]["level"] == "central"
+    assert manifest_c["revisions"][0]["regions_json"] == "[]"
+    assert manifest_a["graph"]["edges"]["document_region"] == [
+        {
+            "document_id": stored.document_id,
+            "region_key": (
+                f"{stored.document_id}:Quận 7:"
+                f"{manifest_a['graph']['regions'][0]['valid_from']}"
+            ),
+        }
     ]
-    assert not [
-        edge
-        for edge in after["graph"]["edges"]["revision_region"]
-        if edge["revision_id"] == stored.revision_id
+    assert manifest_b["graph"]["edges"]["document_region"] == [
+        {
+            "document_id": stored.document_id,
+            "region_key": (
+                f"{stored.document_id}:Quận 6:"
+                f"{manifest_b['graph']['regions'][0]['valid_from']}"
+            ),
+        }
     ]
+
+    assert build_manifest(store, "scope-snap-a") == manifest_a
+    assert build_manifest(store, "scope-snap-b") == manifest_b
+    assert build_manifest(store, "scope-snap-c") == manifest_c
 
 
 def _annex_fixture_document() -> SourceDocument:

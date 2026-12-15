@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 import struct
+import tempfile
 import unicodedata
 import uuid
 from contextlib import contextmanager
@@ -33,7 +34,7 @@ from legal_scraper.national.source import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _normalize_person_name(name: str) -> str:
@@ -127,6 +128,280 @@ def _iso_date(value: date | str) -> str:
 
 def _json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _canonical_json_text(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _canonical_json_sha256(value: Any) -> str:
+    return hashlib.sha256(_canonical_json_text(value).encode("utf-8")).hexdigest()
+
+
+def _json_list_value(value: Any) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    try:
+        parsed = json.loads(str(value))
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed]
+
+
+def _snapshot_member_metadata(
+    connection: sqlite3.Connection,
+    revision_id: str,
+) -> tuple[str, dict[str, Any], str]:
+    parsed_row = connection.execute(
+        "SELECT * FROM parsed_revisions WHERE revision_id = ?",
+        (revision_id,),
+    ).fetchone()
+    if parsed_row is None:
+        raise ValueError(f"snapshot references unknown revision: {revision_id}")
+    parsed = dict(parsed_row)
+    legal_revision_id = str(parsed.get("legal_revision_id") or revision_id)
+    legal_row = connection.execute(
+        "SELECT * FROM legal_revisions WHERE revision_id = ?",
+        (legal_revision_id,),
+    ).fetchone()
+    if legal_row is None:
+        raise ValueError(
+            f"snapshot revision lacks legal revision: {revision_id}"
+        )
+    legal = dict(legal_row)
+    document_id_raw = parsed.get("document_id") or legal.get("document_id")
+    if not document_id_raw:
+        raise ValueError(f"snapshot revision lacks document_id: {revision_id}")
+    document_id = str(document_id_raw)
+    document_row = connection.execute(
+        "SELECT * FROM documents WHERE document_id = ?",
+        (document_id,),
+    ).fetchone()
+    if document_row is None:
+        raise ValueError(f"snapshot revision lacks document: {revision_id}")
+    document = dict(document_row)
+    active_row = connection.execute(
+        """
+        SELECT revision_id FROM parsed_revisions
+        WHERE COALESCE(legal_revision_id, revision_id) = ?
+          AND is_current = 1
+        ORDER BY parsed_at DESC, revision_id DESC
+        LIMIT 1
+        """,
+        (legal_revision_id,),
+    ).fetchone()
+    active_parsed_id = (
+        str(active_row["revision_id"])
+        if active_row is not None
+        else str(document.get("current_revision_id") or "")
+    )
+    organs = sorted(
+        str(row["organ_name"])
+        for row in connection.execute(
+            "SELECT organ_name FROM document_organs WHERE document_id = ?",
+            (document_id,),
+        ).fetchall()
+        if str(row["organ_name"]).strip()
+    )
+    fields = sorted(
+        str(row["field_name"])
+        for row in connection.execute(
+            "SELECT field_name FROM document_fields WHERE document_id = ?",
+            (document_id,),
+        ).fetchall()
+        if str(row["field_name"]).strip()
+    )
+    regions = sorted(
+        [
+            {
+                "region_code": str(row["region_code"]),
+                "valid_from": str(row["valid_from"] or ""),
+                "valid_to": row["valid_to"],
+            }
+            for row in connection.execute(
+                """
+                SELECT region_code, valid_from, valid_to
+                FROM document_regions
+                WHERE document_id = ?
+                ORDER BY region_code, valid_from, valid_to
+                """,
+                (document_id,),
+            ).fetchall()
+        ],
+        key=lambda item: (
+            item["region_code"],
+            item["valid_from"],
+            str(item["valid_to"] or ""),
+        ),
+    )
+    source_mappings: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for row in connection.execute(
+        """
+        SELECT source, source_id, match_basis, confidence, link_status
+        FROM source_documents
+        WHERE document_id = ?
+        ORDER BY source, source_id
+        """,
+        (document_id,),
+    ).fetchall():
+        pair = (str(row["source"]), str(row["source_id"]))
+        seen_pairs.add(pair)
+        source_mappings.append(
+            {
+                "source": pair[0],
+                "source_id": pair[1],
+                "match_basis": str(row["match_basis"] or "recorded"),
+                "confidence": float(row["confidence"] or 1.0),
+                "link_status": str(row["link_status"] or "linked"),
+            }
+        )
+    revision_pair = (str(parsed["source"]), str(parsed["source_id"]))
+    if revision_pair not in seen_pairs:
+        source_mappings.append(
+            {
+                "source": revision_pair[0],
+                "source_id": revision_pair[1],
+                "match_basis": "revision_source",
+                "confidence": 1.0,
+                "link_status": "linked",
+            }
+        )
+    source_mappings.sort(key=lambda item: (item["source"], item["source_id"]))
+    revision_fields = sorted(
+        field
+        for field in _json_list_value(legal.get("fields_json"))
+        if str(field).strip()
+    )
+    revision_organs = sorted(
+        organ
+        for organ in _json_list_value(legal.get("organs_json"))
+        if str(organ).strip()
+    )
+    revision_regions = sorted(
+        region
+        for region in _json_list_value(legal.get("regions_json"))
+        if str(region).strip()
+    )
+    metadata: dict[str, Any] = {
+        "document_id": document_id,
+        "revision_id": revision_id,
+        "legal_revision_id": legal_revision_id,
+        "source": revision_pair[0],
+        "source_id": revision_pair[1],
+        "document": {
+            "document_id": document_id,
+            "canonical_number": document.get("canonical_number"),
+            "normalized_number": document.get("normalized_number"),
+            "title": document.get("title") or "",
+            "source_title": document.get("source_title") or "",
+            "issue_date": document.get("issue_date"),
+            "effect_date": document.get("effect_date"),
+            "expire_date": document.get("expire_date"),
+            "doc_group": document.get("doc_group"),
+            "doc_type": document.get("doc_type"),
+            "effect_status": document.get("effect_status"),
+            "jurisdiction": document.get("jurisdiction"),
+            "level": document.get("level"),
+            "current_revision_id": active_parsed_id,
+            "missing_fields_json": document.get("missing_fields_json") or "[]",
+        },
+        "revision": {
+            "revision_id": revision_id,
+            "document_id": document_id,
+            "source": revision_pair[0],
+            "source_id": revision_pair[1],
+            "legal_content_hash": legal.get("legal_content_hash"),
+            "parsed_hash": parsed.get("parsed_hash"),
+            "parser_version": parsed.get("parser_version"),
+            "document_number": legal.get("document_number"),
+            "title": legal.get("title") or "",
+            "issue_date": legal.get("issue_date"),
+            "effect_date": legal.get("effect_date"),
+            "expire_date": legal.get("expire_date"),
+            "doc_group": legal.get("doc_group"),
+            "doc_type": legal.get("doc_type"),
+            "effect_status": legal.get("effect_status"),
+            "fields": revision_fields,
+            "organs": revision_organs,
+            "regions": revision_regions,
+            "jurisdiction": legal.get("jurisdiction"),
+            "level": legal.get("level"),
+            "object_path": legal.get("object_path"),
+            "parsed_object_path": parsed.get("object_path"),
+            "legal_revision_id": legal_revision_id,
+            "response_hash": legal.get("response_hash"),
+            "is_current": active_parsed_id == revision_id,
+        },
+        "collections": {
+            "organs": organs,
+            "fields": fields,
+            "regions": regions,
+        },
+        "source_mappings": source_mappings,
+        "provenance": {
+            "parser_version": parsed.get("parser_version"),
+            "legal_content_hash": legal.get("legal_content_hash"),
+            "parsed_hash": parsed.get("parsed_hash"),
+            "response_hash": legal.get("response_hash"),
+            "legal_object_path": legal.get("object_path"),
+            "parsed_object_path": parsed.get("object_path"),
+        },
+        "selected_revision": {
+            "revision_id": revision_id,
+            "legal_revision_id": legal_revision_id,
+            "document_current_revision_id": document.get("current_revision_id"),
+            "active_parsed_revision_id": active_parsed_id,
+        },
+    }
+    metadata_hash = _canonical_json_sha256(metadata)
+    return metadata_hash, metadata, _canonical_json_text(metadata)
+
+
+def _snapshot_metadata_hash(entries: Sequence[Mapping[str, Any]]) -> str:
+    payload = [
+        {
+            "revision_id": str(entry["revision_id"]),
+            "metadata_hash": str(entry["metadata_hash"]),
+        }
+        for entry in sorted(entries, key=lambda item: str(item["revision_id"]))
+    ]
+    return _canonical_json_sha256(payload)
+
+
+def _store_atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("failed to remove temporary file: %s", temp_path, exc_info=True)
 
 
 def _discovery_key(
@@ -759,6 +1034,53 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             """,
             "CREATE INDEX idx_metadata_evidence_revision ON source_metadata_evidence(revision_id, field_name)",
             "CREATE INDEX idx_metadata_evidence_source ON source_metadata_evidence(source_hash, source_tab)",
+        ),
+    ),
+    (
+        9,
+        (
+            """
+            CREATE TABLE snapshot_revision_metadata (
+                snapshot_id TEXT NOT NULL,
+                revision_id TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                metadata_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (snapshot_id, revision_id),
+                FOREIGN KEY (snapshot_id) REFERENCES snapshots(snapshot_id),
+                FOREIGN KEY (revision_id) REFERENCES parsed_revisions(revision_id)
+            )
+            """,
+            "CREATE INDEX idx_snapshot_metadata_document ON snapshot_revision_metadata(snapshot_id, document_id)",
+            "ALTER TABLE snapshots ADD COLUMN metadata_hash TEXT",
+            "ALTER TABLE snapshots ADD COLUMN coverage_sha256 TEXT",
+            "ALTER TABLE snapshots ADD COLUMN profile TEXT",
+            "ALTER TABLE snapshots ADD COLUMN vector_index_name TEXT",
+            "ALTER TABLE snapshots ADD COLUMN vector_model_name TEXT",
+            "ALTER TABLE snapshots ADD COLUMN vector_model_version TEXT",
+            "ALTER TABLE snapshots ADD COLUMN vector_preprocessing TEXT",
+            "ALTER TABLE snapshots ADD COLUMN vector_dimensions INTEGER",
+            "ALTER TABLE snapshots ADD COLUMN vector_chunking_version TEXT",
+            """
+            CREATE TABLE active_snapshot (
+                slot TEXT PRIMARY KEY CHECK (slot = 'serving'),
+                snapshot_id TEXT NOT NULL,
+                activated_at TEXT NOT NULL,
+                manifest_hash TEXT,
+                FOREIGN KEY (snapshot_id) REFERENCES snapshots(snapshot_id)
+            )
+            """,
+            """
+            INSERT OR IGNORE INTO active_snapshot(
+                slot, snapshot_id, activated_at, manifest_hash
+            )
+            SELECT 'serving', snapshot_id, created_at, NULL
+            FROM snapshots
+            WHERE status = 'ready'
+            ORDER BY created_at DESC, snapshot_id DESC
+            LIMIT 1
+            """,
         ),
     ),
 ]
@@ -3200,13 +3522,59 @@ class NationalStore:
                 if existing_ids != wanted:
                     raise ValueError("snapshot is immutable and already has different revisions")
                 return snapshot_id
+            metadata_entries: list[dict[str, Any]] = []
+            for revision_id in sorted(wanted):
+                metadata_hash, metadata, metadata_json = _snapshot_member_metadata(
+                    connection,
+                    revision_id,
+                )
+                metadata_entries.append(
+                    {
+                        "revision_id": revision_id,
+                        "document_id": str(metadata["document_id"]),
+                        "metadata_json": metadata_json,
+                        "metadata_hash": metadata_hash,
+                    }
+                )
+            snapshot_metadata_hash = _snapshot_metadata_hash(metadata_entries)
+            effective_coverage_path = coverage_path
+            effective_coverage_sha: str | None = None
+            if coverage_path:
+                source = Path(str(coverage_path))
+                if not source.is_absolute():
+                    source = self.data_dir / source
+                if not source.is_file():
+                    raise ValueError(f"snapshot coverage file is missing: {coverage_path}")
+                raw_coverage = source.read_bytes()
+                effective_coverage_sha = hashlib.sha256(raw_coverage).hexdigest()
+                relative_coverage = (
+                    Path("releases") / snapshot_id / "coverage.json"
+                ).as_posix()
+                target = self.data_dir / relative_coverage
+                if target.exists():
+                    if target.read_bytes() != raw_coverage:
+                        raise ValueError(
+                            f"snapshot coverage copy differs for {snapshot_id}"
+                        )
+                else:
+                    _store_atomic_write(target, raw_coverage)
+                effective_coverage_path = relative_coverage
             connection.execute(
                 """
                 INSERT INTO snapshots(
-                    snapshot_id, status, created_at, manifest_path, coverage_path
-                ) VALUES (?, ?, ?, ?, ?)
+                    snapshot_id, status, created_at, manifest_path, coverage_path,
+                    metadata_hash, coverage_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (snapshot_id, status, timestamp, manifest_path, coverage_path),
+                (
+                    snapshot_id,
+                    status,
+                    timestamp,
+                    manifest_path,
+                    effective_coverage_path,
+                    snapshot_metadata_hash,
+                    effective_coverage_sha,
+                ),
             )
             for revision_id in sorted(wanted):
                 connection.execute(
@@ -3216,6 +3584,36 @@ class NationalStore:
                     """,
                     (snapshot_id, revision_id),
                 )
+            for entry in metadata_entries:
+                connection.execute(
+                    """
+                    INSERT INTO snapshot_revision_metadata(
+                        snapshot_id, revision_id, document_id, metadata_json,
+                        metadata_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snapshot_id,
+                        entry["revision_id"],
+                        entry["document_id"],
+                        entry["metadata_json"],
+                        entry["metadata_hash"],
+                        timestamp,
+                    ),
+                )
+            if status == "ready":
+                active = connection.execute(
+                    "SELECT snapshot_id FROM active_snapshot WHERE slot = 'serving'"
+                ).fetchone()
+                if active is None:
+                    connection.execute(
+                        """
+                        INSERT INTO active_snapshot(
+                            slot, snapshot_id, activated_at, manifest_hash
+                        ) VALUES ('serving', ?, ?, ?)
+                        """,
+                        (snapshot_id, timestamp, manifest_path),
+                    )
         return snapshot_id
 
     def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
@@ -3225,6 +3623,68 @@ class NationalStore:
                 (snapshot_id,),
             ).fetchone()
         return self._dict(row)
+
+    def get_active_snapshot_id(self) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT snapshot_id FROM active_snapshot WHERE slot = 'serving'"
+            ).fetchone()
+        return str(row["snapshot_id"]) if row is not None else None
+
+    def get_active_snapshot(self) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT s.*, a.activated_at AS activated_at,
+                       a.manifest_hash AS active_manifest_hash
+                FROM active_snapshot a
+                JOIN snapshots s ON s.snapshot_id = a.snapshot_id
+                WHERE a.slot = 'serving'
+                """
+            ).fetchone()
+        return self._dict(row)
+
+    def set_active_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        manifest_hash: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            snapshot = connection.execute(
+                "SELECT * FROM snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if snapshot is None:
+                raise ValueError(f"unknown snapshot: {snapshot_id}")
+            if str(snapshot["status"]) != "ready":
+                raise ValueError(
+                    f"snapshot is not ready for activation: {snapshot_id}"
+                )
+            previous = connection.execute(
+                "SELECT snapshot_id FROM active_snapshot WHERE slot = 'serving'"
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO active_snapshot(
+                    slot, snapshot_id, activated_at, manifest_hash
+                ) VALUES ('serving', ?, ?, ?)
+                ON CONFLICT(slot) DO UPDATE SET
+                    snapshot_id = excluded.snapshot_id,
+                    activated_at = excluded.activated_at,
+                    manifest_hash = excluded.manifest_hash
+                """,
+                (snapshot_id, timestamp, manifest_hash),
+            )
+        return {
+            "snapshot_id": snapshot_id,
+            "previous_snapshot_id": (
+                str(previous["snapshot_id"]) if previous is not None else None
+            ),
+            "activated_at": timestamp,
+        }
 
     def snapshot_has_revision(self, snapshot_id: str, revision_id: str) -> bool:
         with self._connect() as connection:
@@ -3248,6 +3708,163 @@ class NationalStore:
                 (snapshot_id,),
             ).fetchall()
         return [str(row["revision_id"]) for row in rows]
+
+    def list_snapshot_revision_metadata(self, snapshot_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT snapshot_id, revision_id, document_id, metadata_json,
+                       metadata_hash, created_at
+                FROM snapshot_revision_metadata
+                WHERE snapshot_id = ?
+                ORDER BY revision_id
+                """,
+                (snapshot_id,),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["metadata"] = json.loads(str(item.pop("metadata_json")))
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"invalid frozen snapshot metadata for {snapshot_id}"
+                ) from exc
+            result.append(item)
+        return result
+
+    def get_snapshot_revision_metadata(
+        self,
+        snapshot_id: str,
+        revision_id: str,
+    ) -> dict[str, Any] | None:
+        for item in self.list_snapshot_revision_metadata(snapshot_id):
+            if str(item["revision_id"]) == str(revision_id):
+                return item
+        return None
+
+    def current_snapshot_metadata_hash(self, revision_ids: Iterable[str]) -> str:
+        wanted = sorted({str(item) for item in revision_ids})
+        entries: list[dict[str, Any]] = []
+        with self._connect() as connection:
+            for revision_id in wanted:
+                metadata_hash, _, _ = _snapshot_member_metadata(
+                    connection,
+                    revision_id,
+                )
+                entries.append(
+                    {
+                        "revision_id": revision_id,
+                        "metadata_hash": metadata_hash,
+                    }
+                )
+        return _snapshot_metadata_hash(entries)
+
+    def save_snapshot_metadata_rows(
+        self,
+        snapshot_id: str,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        now: datetime | None = None,
+    ) -> str:
+        timestamp = _utc_now(now)
+        normalized: list[dict[str, Any]] = []
+        for entry in entries:
+            metadata = entry.get("metadata")
+            if metadata is None:
+                metadata = json.loads(str(entry["metadata_json"]))
+            metadata_json = _canonical_json_text(metadata)
+            metadata_hash = _canonical_json_sha256(metadata)
+            normalized.append(
+                {
+                    "revision_id": str(entry["revision_id"]),
+                    "document_id": str(entry["document_id"]),
+                    "metadata_json": metadata_json,
+                    "metadata_hash": metadata_hash,
+                }
+            )
+        snapshot_metadata_hash = _snapshot_metadata_hash(normalized)
+        with self.transaction() as connection:
+            snapshot = connection.execute(
+                "SELECT snapshot_id FROM snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if snapshot is None:
+                raise ValueError(f"unknown snapshot: {snapshot_id}")
+            snapshot_revisions = {
+                str(row["revision_id"])
+                for row in connection.execute(
+                    "SELECT revision_id FROM snapshot_revisions WHERE snapshot_id = ?",
+                    (snapshot_id,),
+                ).fetchall()
+            }
+            entry_revisions = {item["revision_id"] for item in normalized}
+            if snapshot_revisions != entry_revisions:
+                raise ValueError(
+                    "snapshot metadata rows must match snapshot revisions"
+                )
+            connection.execute(
+                "DELETE FROM snapshot_revision_metadata WHERE snapshot_id = ?",
+                (snapshot_id,),
+            )
+            for item in sorted(normalized, key=lambda row: row["revision_id"]):
+                connection.execute(
+                    """
+                    INSERT INTO snapshot_revision_metadata(
+                        snapshot_id, revision_id, document_id, metadata_json,
+                        metadata_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        snapshot_id,
+                        item["revision_id"],
+                        item["document_id"],
+                        item["metadata_json"],
+                        item["metadata_hash"],
+                        timestamp,
+                    ),
+                )
+            connection.execute(
+                "UPDATE snapshots SET metadata_hash = ? WHERE snapshot_id = ?",
+                (snapshot_metadata_hash, snapshot_id),
+            )
+        return snapshot_metadata_hash
+
+    def set_snapshot_coverage(
+        self,
+        snapshot_id: str,
+        coverage_path: str | Path,
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        del now
+        path = Path(str(coverage_path))
+        if not path.is_absolute():
+            path = self.data_dir / path
+        if not path.is_file():
+            raise ValueError(f"snapshot coverage file is missing: {coverage_path}")
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        try:
+            stored_path = path.resolve().relative_to(self.data_dir.resolve()).as_posix()
+        except ValueError:
+            stored_path = str(path.resolve())
+        with self.transaction() as connection:
+            snapshot = connection.execute(
+                "SELECT snapshot_id FROM snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if snapshot is None:
+                raise ValueError(f"unknown snapshot: {snapshot_id}")
+            connection.execute(
+                """
+                UPDATE snapshots
+                SET coverage_path = ?, coverage_sha256 = ?
+                WHERE snapshot_id = ?
+                """,
+                (stored_path, digest, snapshot_id),
+            )
+        return {"coverage_path": stored_path, "coverage_sha256": digest}
 
     def update_snapshot_status(
         self,
@@ -4284,6 +4901,75 @@ class NationalStore:
                     timestamp,
                 ),
             )
+
+    def pin_snapshot_vector_config(
+        self,
+        snapshot_id: str,
+        *,
+        profile: str | None = None,
+        index_name: str | None = None,
+        model_name: str | None = None,
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+        chunking_version: str | None = None,
+        updated_at: str | None = None,
+    ) -> None:
+        del updated_at
+        assignments = [
+            "profile = COALESCE(?, profile)",
+            "vector_index_name = ?",
+            "vector_model_name = ?",
+            "vector_model_version = ?",
+            "vector_preprocessing = ?",
+            "vector_dimensions = ?",
+            "vector_chunking_version = ?",
+        ]
+        with self.transaction() as connection:
+            snapshot = connection.execute(
+                "SELECT snapshot_id FROM snapshots WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            if snapshot is None:
+                raise ValueError(f"unknown snapshot: {snapshot_id}")
+            connection.execute(
+                f"UPDATE snapshots SET {', '.join(assignments)} WHERE snapshot_id = ?",
+                (
+                    profile,
+                    index_name,
+                    model_name,
+                    model_version,
+                    preprocessing,
+                    int(dimensions) if dimensions is not None else None,
+                    chunking_version,
+                    snapshot_id,
+                ),
+            )
+
+    def get_pinned_snapshot_vector_index(
+        self,
+        snapshot_id: str,
+    ) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT vi.*
+                FROM snapshots s
+                JOIN snapshot_vector_indexes vi
+                  ON vi.snapshot_id = s.snapshot_id
+                 AND vi.mode = 'hybrid'
+                 AND vi.model_version = s.vector_model_version
+                 AND vi.preprocessing = s.vector_preprocessing
+                 AND vi.dimensions = s.vector_dimensions
+                 AND vi.chunking_version = s.vector_chunking_version
+                 AND vi.index_name = s.vector_index_name
+                WHERE s.snapshot_id = ?
+                ORDER BY vi.updated_at DESC, vi.rowid DESC
+                LIMIT 1
+                """,
+                (snapshot_id,),
+            ).fetchone()
+        return self._dict(row)
 
     def get_snapshot_vector_index(
         self,

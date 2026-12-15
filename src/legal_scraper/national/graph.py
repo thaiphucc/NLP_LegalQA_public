@@ -229,11 +229,136 @@ def _constraint_statements() -> tuple[tuple[str, str, str], ...]:
         ("provision_id_unique", "Provision", "provision_id"),
         ("passage_id_unique", "Passage", "passage_id"),
         ("snapshot_id_unique", "Snapshot", "snapshot_id"),
+        (
+            "snapshot_document_key_unique",
+            "SnapshotDocument",
+            "snapshot_document_key",
+        ),
         ("organization_key_unique", "Organization", "organ_key"),
         ("field_key_unique", "Field", "field_key"),
         ("region_key_unique", "Region", "region_key"),
         ("unresolved_reference_key_unique", "UnresolvedReference", "reference_key"),
     )
+
+
+def _ensure_snapshot_documents(
+    snapshot_id: str,
+    graph: Mapping[str, Any],
+) -> dict[str, Any]:
+    augmented = dict(graph)
+    existing_edges = dict(graph.get("edges") or {})
+    for name in (
+        "snapshot_document",
+        "snapshot_document_revision",
+        "snapshot_document_document",
+    ):
+        existing_edges.setdefault(name, [])
+    documents = {
+        str(row.get("document_id") or ""): dict(row)
+        for row in graph.get("documents", [])
+        if str(row.get("document_id") or "")
+    }
+    source_mappings_by_document: dict[str, list[dict[str, Any]]] = {}
+    for edge in existing_edges.get("source_document_map", []):
+        document_id = str(edge.get("document_id") or "")
+        source_mappings_by_document.setdefault(document_id, []).append(dict(edge))
+    if not graph.get("snapshot_documents"):
+        snapshot_documents: list[dict[str, Any]] = []
+        snapshot_document_edges: list[dict[str, Any]] = []
+        snapshot_document_revision_edges: list[dict[str, Any]] = []
+        snapshot_document_document_edges: list[dict[str, Any]] = []
+        for revision in graph.get("revisions", []):
+            revision_id = str(revision.get("revision_id") or "")
+            document_id = str(revision.get("document_id") or "")
+            document = documents.get(document_id) or {}
+            source = str(revision.get("source") or "")
+            source_id = str(revision.get("source_id") or "")
+            title = str(revision.get("title") or document.get("title") or "")
+            number = revision.get("document_number") or document.get("canonical_number")
+            mappings = source_mappings_by_document.get(document_id, [])
+            confidence_values = [
+                float(item.get("confidence") or 1.0) for item in mappings
+            ] or [1.0]
+            display_label = title or number or source_id
+            key = f"{snapshot_id}:{revision_id}"
+            snapshot_documents.append(
+                {
+                    "snapshot_document_key": key,
+                    "snapshot_id": snapshot_id,
+                    "revision_id": revision_id,
+                    "document_id": document_id,
+                    "source": source,
+                    "source_id": source_id,
+                    "canonical_number": document.get("canonical_number") or number,
+                    "normalized_number": document.get("normalized_number"),
+                    "document_number": revision.get("document_number"),
+                    "title": title,
+                    "display_label": display_label,
+                    "issue_date": document.get("issue_date")
+                    or revision.get("issue_date"),
+                    "effect_date": document.get("effect_date")
+                    or revision.get("effect_date"),
+                    "expire_date": document.get("expire_date")
+                    or revision.get("expire_date"),
+                    "doc_group": revision.get("doc_group")
+                    or document.get("doc_group"),
+                    "doc_type": revision.get("doc_type") or document.get("doc_type"),
+                    "effect_status": revision.get("effect_status")
+                    or document.get("effect_status"),
+                    "jurisdiction": revision.get("jurisdiction")
+                    or document.get("jurisdiction"),
+                    "level": revision.get("level") or document.get("level"),
+                    "organs_json": revision.get("organs_json") or "[]",
+                    "fields_json": revision.get("fields_json") or "[]",
+                    "regions_json": revision.get("regions_json") or "[]",
+                    "metadata_hash": "",
+                    "legal_content_hash": revision.get("legal_content_hash"),
+                    "parsed_hash": revision.get("parsed_hash"),
+                    "parser_version": revision.get("parser_version"),
+                    "response_hash": revision.get("response_hash"),
+                    "legal_object_path": revision.get("object_path"),
+                    "parsed_object_path": revision.get("parsed_object_path"),
+                    "legal_revision_id": revision.get("legal_revision_id")
+                    or revision_id,
+                    "document_current_revision_id": document.get(
+                        "current_revision_id"
+                    ),
+                    "active_parsed_revision_id": document.get(
+                        "current_revision_id"
+                    ),
+                    "selected_revision_id": revision_id,
+                    "is_current": bool(revision.get("is_current")),
+                    "source_confidence": max(confidence_values),
+                }
+            )
+            snapshot_document_edges.append(
+                {
+                    "snapshot_id": snapshot_id,
+                    "snapshot_document_key": key,
+                }
+            )
+            snapshot_document_revision_edges.append(
+                {
+                    "snapshot_document_key": key,
+                    "revision_id": revision_id,
+                    "document_id": document_id,
+                }
+            )
+            snapshot_document_document_edges.append(
+                {
+                    "snapshot_document_key": key,
+                    "document_id": document_id,
+                }
+            )
+        augmented["snapshot_documents"] = sorted(
+            snapshot_documents,
+            key=lambda item: str(item["snapshot_document_key"]),
+        )
+        existing_edges["snapshot_document"] = snapshot_document_edges
+        existing_edges["snapshot_document_revision"] = snapshot_document_revision_edges
+        existing_edges["snapshot_document_document"] = snapshot_document_document_edges
+    augmented["edges"] = existing_edges
+    return augmented
 
 
 class GraphPublisher:
@@ -291,13 +416,16 @@ class GraphPublisher:
         name: str,
         query: str,
         rows: Sequence[Mapping[str, Any]],
+        **params: Any,
     ) -> int:
         if not rows:
             return 0
         total = 0
         for batch in iter_batches(rows, max_rows=self.max_rows, max_bytes=self.max_bytes):
             matched = session.execute_write(
-                lambda tx, b=batch: int(tx.run(query, rows=b).single()["matched"])
+                lambda tx, b=batch, p=params: int(
+                    tx.run(query, rows=b, **p).single()["matched"]
+                )
             )
             if matched != len(batch):
                 raise ImportVerificationError(
@@ -306,36 +434,154 @@ class GraphPublisher:
             total += matched
         return total
 
-    def _delete_revision_children(self, session: Any, revision_id: str) -> None:
-        session.execute_write(
-            lambda tx: tx.run(
-                """
-                MATCH (r:Revision {revision_id: $revision_id})-[:HAS_PROVISION]->(:Provision)
-                      -[:HAS_PASSAGE]->(:Passage)-[:HAS_CHUNK]->(c:PassageChunk)
-                DETACH DELETE c
-                """,
-                revision_id=revision_id,
-            ).consume()
+    def _write_snapshot_document_layer(
+        self,
+        session: Any,
+        snapshot_id: str,
+        graph: Mapping[str, Any],
+    ) -> None:
+        snapshot_documents = list(graph.get("snapshot_documents", []))
+        if not snapshot_documents:
+            return
+        self._write_nodes(
+            session,
+            "SnapshotDocument",
+            "snapshot_document_key",
+            snapshot_documents,
         )
-        session.execute_write(
-            lambda tx: tx.run(
-                """
-                MATCH (r:Revision {revision_id: $revision_id})-[:HAS_PROVISION]->(p:Provision)
-                MATCH (p)-[:HAS_PASSAGE]->(pa:Passage)
-                DETACH DELETE pa
-                """,
-                revision_id=revision_id,
-            ).consume()
+        edges = graph.get("edges", {})
+        self._write_relationship(
+            session,
+            "snapshot_document",
+            """
+            UNWIND $rows AS row
+            MATCH (s:Snapshot {snapshot_id: row.snapshot_id})
+            MATCH (sd:SnapshotDocument {snapshot_document_key: row.snapshot_document_key})
+            MERGE (s)-[:HAS_SNAPSHOT_DOCUMENT]->(sd)
+            RETURN count(*) AS matched
+            """,
+            edges.get("snapshot_document", []),
         )
-        session.execute_write(
-            lambda tx: tx.run(
-                """
-                MATCH (r:Revision {revision_id: $revision_id})-[:HAS_PROVISION]->(p:Provision)
-                DETACH DELETE p
-                """,
-                revision_id=revision_id,
-            ).consume()
+        self._write_relationship(
+            session,
+            "snapshot_document_revision",
+            """
+            UNWIND $rows AS row
+            MATCH (sd:SnapshotDocument {snapshot_document_key: row.snapshot_document_key})
+            MATCH (r:Revision {revision_id: row.revision_id})
+            MERGE (sd)-[:HAS_REVISION]->(r)
+            RETURN count(*) AS matched
+            """,
+            edges.get("snapshot_document_revision", []),
         )
+        self._write_relationship(
+            session,
+            "snapshot_document_document",
+            """
+            UNWIND $rows AS row
+            MATCH (sd:SnapshotDocument {snapshot_document_key: row.snapshot_document_key})
+            MATCH (d:Document {document_id: row.document_id})
+            MERGE (sd)-[:REPRESENTS]->(d)
+            RETURN count(*) AS matched
+            """,
+            edges.get("snapshot_document_document", []),
+        )
+        self._write_relationship(
+            session,
+            "source_document_map",
+            """
+            UNWIND $rows AS row
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                  -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument {document_id: row.document_id})
+            MATCH (src:SourceDocument {source_key: row.source_key})
+            MERGE (sd)-[rel:SOURCE_MAPPING]->(src)
+            SET rel.match_basis = row.match_basis,
+                rel.confidence = row.confidence,
+                rel.link_status = coalesce(row.link_status, 'linked')
+            RETURN count(*) AS matched
+            """,
+            edges.get("source_document_map", []),
+            snapshot_id=snapshot_id,
+        )
+        self._write_relationship(
+            session,
+            "source_document_revision",
+            """
+            UNWIND $rows AS row
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                  -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument {revision_id: row.revision_id})
+            MATCH (src:SourceDocument {source_key: row.source_key})
+            MERGE (sd)-[:SOURCE_OF_REVISION]->(src)
+            RETURN count(*) AS matched
+            """,
+            edges.get("source_document_revision", []),
+            snapshot_id=snapshot_id,
+        )
+        metadata_edges = (
+            (
+                "document_organization",
+                "document_id",
+                "ISSUED_BY",
+                "Organization",
+                "organ_key",
+                "document",
+            ),
+            (
+                "document_field",
+                "document_id",
+                "HAS_FIELD",
+                "Field",
+                "field_key",
+                "document",
+            ),
+            (
+                "document_region",
+                "document_id",
+                "APPLIES_TO_REGION",
+                "Region",
+                "region_key",
+                "document",
+            ),
+            (
+                "revision_organization",
+                "revision_id",
+                "ISSUED_BY",
+                "Organization",
+                "organ_key",
+                "revision",
+            ),
+            (
+                "revision_field",
+                "revision_id",
+                "HAS_FIELD",
+                "Field",
+                "field_key",
+                "revision",
+            ),
+            (
+                "revision_region",
+                "revision_id",
+                "APPLIES_TO_REGION",
+                "Region",
+                "region_key",
+                "revision",
+            ),
+        )
+        for edge_name, match_field, rel_type, label, key_field, scope in metadata_edges:
+            self._write_relationship(
+                session,
+                edge_name,
+                f"""
+                UNWIND $rows AS row
+                MATCH (s:Snapshot {{snapshot_id: $snapshot_id}})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument {{{match_field}: row.{match_field}}})
+                MATCH (target:{label} {{{key_field}: row.{key_field}}})
+                MERGE (sd)-[rel:{rel_type} {{metadata_scope: '{scope}'}}]->(target)
+                RETURN count(*) AS matched
+                """,
+                edges.get(edge_name, []),
+                snapshot_id=snapshot_id,
+            )
 
     def _ensure_and_verify_indexes(
         self,
@@ -430,9 +676,9 @@ class GraphPublisher:
     ) -> tuple[dict[str, int], dict[str, int]]:
         node_queries: dict[str, str] = {
             "documents": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      <-[:HAS_REVISION]-(d:Document)
-                RETURN count(DISTINCT d) AS total
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+                RETURN count(DISTINCT sd.document_id) AS total
             """,
             "revisions": """
                 MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(r:Revision)
@@ -459,24 +705,33 @@ class GraphPublisher:
                   AND c.chunking_version = s.vector_chunking_version
                 RETURN count(DISTINCT c) AS total
             """,
-            "source_documents": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      <-[:HAS_REVISION]-(:Document)<-[:MAPS_TO]-(sd:SourceDocument)
+            "snapshot_documents": """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
                 RETURN count(DISTINCT sd) AS total
             """,
+            "source_documents": """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[:SOURCE_MAPPING]->(src:SourceDocument)
+                RETURN count(DISTINCT src) AS total
+            """,
             "organizations": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[:ISSUED_BY]->(o:Organization)
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:ISSUED_BY {metadata_scope: 'revision'}]->(o:Organization)
                 RETURN count(DISTINCT o) AS total
             """,
             "fields": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[:HAS_FIELD]->(f:Field)
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:HAS_FIELD {metadata_scope: 'revision'}]->(f:Field)
                 RETURN count(DISTINCT f) AS total
             """,
             "regions": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[:APPLIES_TO_REGION]->(reg:Region)
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:APPLIES_TO_REGION {metadata_scope: 'revision'}]->(reg:Region)
                 RETURN count(DISTINCT reg) AS total
             """,
             "unresolved_references": """
@@ -488,6 +743,23 @@ class GraphPublisher:
         relationship_queries: dict[str, str] = {
             "snapshot_revision": """
                 MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[r:CONTAINS]->(:Revision)
+                RETURN count(r) AS total
+            """,
+            "snapshot_document": """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[r:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                RETURN count(r) AS total
+            """,
+            "snapshot_document_revision": """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+                      -[r:HAS_REVISION]->(:Revision)
+                RETURN count(r) AS total
+            """,
+            "snapshot_document_document": """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+                      -[r:REPRESENTS]->(:Document)
                 RETURN count(r) AS total
             """,
             "document_revision": """
@@ -522,43 +794,51 @@ class GraphPublisher:
                 RETURN count(r) AS total
             """,
             "source_document_map": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      <-[:HAS_REVISION]-(:Document)<-[r:MAPS_TO]-(:SourceDocument)
-                RETURN count(DISTINCT r) AS total
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:SOURCE_MAPPING]->(:SourceDocument)
+                RETURN count(r) AS total
             """,
             "source_document_revision": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      <-[r:SOURCE_OF]-(:SourceDocument)
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:SOURCE_OF_REVISION]->(:SourceDocument)
                 RETURN count(r) AS total
             """,
             "document_organization": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      <-[:HAS_REVISION]-(d:Document)-[r:ISSUED_BY]->(:Organization)
-                RETURN count(DISTINCT r) AS total
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:ISSUED_BY {metadata_scope: 'document'}]->(:Organization)
+                RETURN count(r) AS total
             """,
             "document_field": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      <-[:HAS_REVISION]-(d:Document)-[r:HAS_FIELD]->(:Field)
-                RETURN count(DISTINCT r) AS total
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:HAS_FIELD {metadata_scope: 'document'}]->(:Field)
+                RETURN count(r) AS total
             """,
             "document_region": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      <-[:HAS_REVISION]-(d:Document)-[r:APPLIES_TO_REGION]->(:Region)
-                RETURN count(DISTINCT r) AS total
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:APPLIES_TO_REGION {metadata_scope: 'document'}]->(:Region)
+                RETURN count(r) AS total
             """,
             "revision_organization": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[r:ISSUED_BY]->(:Organization)
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:ISSUED_BY {metadata_scope: 'revision'}]->(:Organization)
                 RETURN count(r) AS total
             """,
             "revision_field": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[r:HAS_FIELD]->(:Field)
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:HAS_FIELD {metadata_scope: 'revision'}]->(:Field)
                 RETURN count(r) AS total
             """,
             "revision_region": """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(:Revision)
-                      -[r:APPLIES_TO_REGION]->(:Region)
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                      -[:HAS_SNAPSHOT_DOCUMENT]->(:SnapshotDocument)
+                      -[r:APPLIES_TO_REGION {metadata_scope: 'revision'}]->(:Region)
                 RETURN count(r) AS total
             """,
         }
@@ -618,6 +898,7 @@ class GraphPublisher:
             )
         vector_props = {
             "vector_index_name": None,
+            "vector_model_name": None,
             "vector_model_version": None,
             "vector_preprocessing": None,
             "vector_dimensions": None,
@@ -628,6 +909,7 @@ class GraphPublisher:
                 "vector_index_name": str(
                     vector_index.get("index_name") or VECTOR_INDEX_NAME
                 ),
+                "vector_model_name": str(vector_index.get("model_name") or ""),
                 "vector_model_version": str(vector_index.get("model_version") or ""),
                 "vector_preprocessing": str(vector_index.get("preprocessing") or ""),
                 "vector_dimensions": int(vector_index.get("dimensions") or 0),
@@ -638,8 +920,23 @@ class GraphPublisher:
         self.verify_store_identity()
         self._ensure_constraints()
         snapshot_id = str(manifest["snapshot_id"])
-        graph = dict(manifest["graph"])
+        graph = _ensure_snapshot_documents(snapshot_id, dict(manifest["graph"]))
         expected = dict(manifest["expected_counts"])
+        if "snapshot_documents" not in expected:
+            expected["snapshot_documents"] = len(
+                graph.get("snapshot_documents", [])
+            )
+        expected_relationships = dict(expected.get("relationships") or {})
+        for edge_name in (
+            "snapshot_document",
+            "snapshot_document_revision",
+            "snapshot_document_document",
+        ):
+            expected_relationships.setdefault(
+                edge_name,
+                len(graph.get("edges", {}).get(edge_name, [])),
+            )
+        expected["relationships"] = expected_relationships
         started_at = _now_iso(now)
         publish_run_id = uuid.uuid4().hex
         resumed = False
@@ -662,6 +959,7 @@ class GraphPublisher:
                         raise SnapshotImmutableError(
                             "ready snapshot already has a different manifest hash"
                         )
+                    self._write_snapshot_document_layer(session, snapshot_id, graph)
                     counts_actual, rel_actual = self._verify_snapshot_counts(session, snapshot_id, expected)
                     index_states = self._ensure_and_verify_indexes(
                         session, profile, vector_index
@@ -701,9 +999,11 @@ class GraphPublisher:
                             SET s.status = 'publishing',
                                 s.publish_run_id = $publish_run_id,
                                 s.manifest_hash = $manifest_hash,
+                                s.metadata_hash = $metadata_hash,
                                 s.resumed_at = $resumed_at,
                                 s.profile = $profile,
                                 s.vector_index_name = $vector_index_name,
+                                s.vector_model_name = $vector_model_name,
                                 s.vector_model_version = $vector_model_version,
                                 s.vector_preprocessing = $vector_preprocessing,
                                 s.vector_dimensions = $vector_dimensions,
@@ -712,6 +1012,7 @@ class GraphPublisher:
                             snapshot_id=snapshot_id,
                             publish_run_id=publish_run_id,
                             manifest_hash=manifest_hash,
+                            metadata_hash=str(manifest.get("metadata_hash") or ""),
                             resumed_at=_now_iso(now),
                             profile=profile,
                             **vector_props,
@@ -727,9 +1028,11 @@ class GraphPublisher:
                         SET s.status = 'publishing',
                             s.publish_run_id = $publish_run_id,
                             s.manifest_hash = $manifest_hash,
+                            s.metadata_hash = $metadata_hash,
                             s.profile = $profile,
                             s.created_at = $created_at,
                             s.vector_index_name = $vector_index_name,
+                            s.vector_model_name = $vector_model_name,
                             s.vector_model_version = $vector_model_version,
                             s.vector_preprocessing = $vector_preprocessing,
                             s.vector_dimensions = $vector_dimensions,
@@ -738,6 +1041,7 @@ class GraphPublisher:
                         snapshot_id=snapshot_id,
                         publish_run_id=publish_run_id,
                         manifest_hash=manifest_hash,
+                        metadata_hash=str(manifest.get("metadata_hash") or ""),
                         profile=profile,
                         created_at=_now_iso(now),
                         **vector_props,
@@ -770,6 +1074,14 @@ class GraphPublisher:
                 existing_row = existing_revisions.get(revision_id)
                 if (
                     existing_row is not None
+                    and existing_row.get("parsed_hash") != expected_parsed_hash
+                ):
+                    raise ImportVerificationError(
+                        "revision content differs for immutable revision: "
+                        f"{revision_id}"
+                    )
+                if (
+                    existing_row is not None
                     and existing_row.get("parsed_hash") == expected_parsed_hash
                     and existing_row.get("ingested_hash") == expected_parsed_hash
                 ):
@@ -777,8 +1089,6 @@ class GraphPublisher:
                 else:
                     changed_ids.add(revision_id)
                     updated_revisions.append(revision_id)
-                    if existing_row is not None:
-                        self._delete_revision_children(session, revision_id)
 
             self._write_nodes(session, "Document", "document_id", graph.get("documents", []))
             self._write_nodes(
@@ -845,44 +1155,6 @@ class GraphPublisher:
             if interrupt_after == "provisions":
                 raise PublishInterrupted(snapshot_id, publish_run_id, "provisions")
 
-            document_ids = [
-                str(row["document_id"])
-                for row in graph.get("documents", [])
-                if row.get("document_id")
-            ]
-            for batch in iter_batches(
-                ({"document_id": item} for item in document_ids),
-                max_rows=self.max_rows,
-                max_bytes=self.max_bytes,
-            ):
-                session.execute_write(
-                    lambda tx, b=batch: tx.run(
-                        """
-                        UNWIND $rows AS row
-                        MATCH (d:Document {document_id: row.document_id})
-                        OPTIONAL MATCH (d)-[r:HAS_FIELD|ISSUED_BY|APPLIES_TO_REGION]->()
-                        DELETE r
-                        """,
-                        rows=b,
-                    ).consume()
-                )
-            for batch in iter_batches(
-                ({"revision_id": item} for item in revision_ids),
-                max_rows=self.max_rows,
-                max_bytes=self.max_bytes,
-            ):
-                session.execute_write(
-                    lambda tx, b=batch: tx.run(
-                        """
-                        UNWIND $rows AS row
-                        MATCH (r:Revision {revision_id: row.revision_id})
-                        OPTIONAL MATCH (r)-[rel:HAS_FIELD|ISSUED_BY|APPLIES_TO_REGION]->()
-                        DELETE rel
-                        """,
-                        rows=b,
-                    ).consume()
-                )
-
             edges = graph.get("edges", {})
             edge_queries: dict[str, str] = {
                 "snapshot_revision": """
@@ -927,64 +1199,6 @@ class GraphPublisher:
                     MERGE (pa)-[:HAS_CHUNK]->(c)
                     RETURN count(*) AS matched
                 """,
-                "source_document_map": """
-                    UNWIND $rows AS row
-                    MATCH (sd:SourceDocument {source_key: row.source_key})
-                    MATCH (d:Document {document_id: row.document_id})
-                    MERGE (sd)-[rel:MAPS_TO]->(d)
-                    SET rel.match_basis = row.match_basis,
-                        rel.confidence = row.confidence
-                    RETURN count(*) AS matched
-                """,
-                "source_document_revision": """
-                    UNWIND $rows AS row
-                    MATCH (sd:SourceDocument {source_key: row.source_key})
-                    MATCH (r:Revision {revision_id: row.revision_id})
-                    MERGE (sd)-[:SOURCE_OF]->(r)
-                    RETURN count(*) AS matched
-                """,
-                "document_organization": """
-                    UNWIND $rows AS row
-                    MATCH (d:Document {document_id: row.document_id})
-                    MATCH (o:Organization {organ_key: row.organ_key})
-                    MERGE (d)-[:ISSUED_BY]->(o)
-                    RETURN count(*) AS matched
-                """,
-                "document_field": """
-                    UNWIND $rows AS row
-                    MATCH (d:Document {document_id: row.document_id})
-                    MATCH (f:Field {field_key: row.field_key})
-                    MERGE (d)-[:HAS_FIELD]->(f)
-                    RETURN count(*) AS matched
-                """,
-                "document_region": """
-                    UNWIND $rows AS row
-                    MATCH (d:Document {document_id: row.document_id})
-                    MATCH (reg:Region {region_key: row.region_key})
-                    MERGE (d)-[:APPLIES_TO_REGION]->(reg)
-                    RETURN count(*) AS matched
-                """,
-                "revision_organization": """
-                    UNWIND $rows AS row
-                    MATCH (r:Revision {revision_id: row.revision_id})
-                    MATCH (o:Organization {organ_key: row.organ_key})
-                    MERGE (r)-[:ISSUED_BY]->(o)
-                    RETURN count(*) AS matched
-                """,
-                "revision_field": """
-                    UNWIND $rows AS row
-                    MATCH (r:Revision {revision_id: row.revision_id})
-                    MATCH (f:Field {field_key: row.field_key})
-                    MERGE (r)-[:HAS_FIELD]->(f)
-                    RETURN count(*) AS matched
-                """,
-                "revision_region": """
-                    UNWIND $rows AS row
-                    MATCH (r:Revision {revision_id: row.revision_id})
-                    MATCH (reg:Region {region_key: row.region_key})
-                    MERGE (r)-[:APPLIES_TO_REGION]->(reg)
-                    RETURN count(*) AS matched
-                """,
             }
             relationship_actual: dict[str, int] = {}
             for name, query in edge_queries.items():
@@ -994,6 +1208,7 @@ class GraphPublisher:
                     query,
                     edges.get(name, []),
                 )
+            self._write_snapshot_document_layer(session, snapshot_id, graph)
 
             unresolved_nodes = graph.get("unresolved_references", [])
             if unresolved_nodes:
@@ -1036,28 +1251,6 @@ class GraphPublisher:
                     revision_links,
                 )
 
-            document_rows = graph.get("documents", [])
-            if document_rows:
-                session.execute_write(
-                    lambda tx: tx.run(
-                        """
-                        UNWIND $rows AS row
-                        MATCH (d:Document {document_id: row.document_id})-[:HAS_REVISION]->(r:Revision)
-                        WHERE r.revision_id <> row.current_revision_id
-                        SET r.is_current = false,
-                            r.superseded_by = row.current_revision_id
-                        """,
-                        rows=[
-                            {
-                                "document_id": row["document_id"],
-                                "current_revision_id": row.get("current_revision_id"),
-                            }
-                            for row in document_rows
-                            if row.get("current_revision_id")
-                        ],
-                    ).consume()
-                )
-
             index_states = self._ensure_and_verify_indexes(
                 session, profile, vector_index
             )
@@ -1073,11 +1266,13 @@ class GraphPublisher:
                     MATCH (s:Snapshot {snapshot_id: $snapshot_id})
                     SET s.status = 'ready',
                         s.ready_at = $ready_at,
-                        s.manifest_hash = $manifest_hash
+                        s.manifest_hash = $manifest_hash,
+                        s.metadata_hash = $metadata_hash
                     """,
                     snapshot_id=snapshot_id,
                     ready_at=_now_iso(now),
                     manifest_hash=manifest_hash,
+                    metadata_hash=str(manifest.get("metadata_hash") or ""),
                 ).consume()
             )
 
@@ -1137,35 +1332,66 @@ def read_with_guard(
     with driver.session() as session:
         transaction = session.begin_transaction()
         try:
+            guard_query = """
+                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                RETURN s.status AS status,
+                       s.publish_run_id AS publish_run_id,
+                       s.manifest_hash AS manifest_hash,
+                       s.metadata_hash AS metadata_hash,
+                       s.profile AS profile,
+                       s.vector_index_name AS vector_index_name,
+                       s.vector_model_name AS vector_model_name,
+                       s.vector_model_version AS vector_model_version,
+                       s.vector_preprocessing AS vector_preprocessing,
+                       s.vector_dimensions AS vector_dimensions,
+                       s.vector_chunking_version AS vector_chunking_version
+            """
             before = transaction.run(
-                """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
-                RETURN s.status AS status,
-                       s.publish_run_id AS publish_run_id,
-                       s.manifest_hash AS manifest_hash
-                """,
-                snapshot_id=snapshot_id,
-            ).single()
-            if before is None or before["status"] != "ready":
-                raise SnapshotNotReadyError(
-                    f"snapshot {snapshot_id} is not ready for reading"
-                )
-            token = (before["publish_run_id"], before["manifest_hash"])
-            result = work(transaction)
-            after = transaction.run(
-                """
-                MATCH (s:Snapshot {snapshot_id: $snapshot_id})
-                RETURN s.status AS status,
-                       s.publish_run_id AS publish_run_id,
-                       s.manifest_hash AS manifest_hash
-                """,
+                guard_query,
                 snapshot_id=snapshot_id,
             ).single()
             if (
-                after is None
-                or after["status"] != "ready"
-                or (after["publish_run_id"], after["manifest_hash"]) != token
+                before is None
+                or before["status"] != "ready"
+                or not before["manifest_hash"]
             ):
+                raise SnapshotNotReadyError(
+                    f"snapshot {snapshot_id} is not ready for reading"
+                )
+            token = (
+                before["publish_run_id"],
+                before["manifest_hash"],
+                before["metadata_hash"],
+                before["profile"],
+                before["vector_index_name"],
+                before["vector_model_name"],
+                before["vector_model_version"],
+                before["vector_preprocessing"],
+                before["vector_dimensions"],
+                before["vector_chunking_version"],
+            )
+            result = work(transaction)
+            after = transaction.run(
+                guard_query,
+                snapshot_id=snapshot_id,
+            ).single()
+            if after is None or after["status"] != "ready":
+                raise SnapshotNotReadyError(
+                    f"snapshot {snapshot_id} changed during read"
+                )
+            after_token = (
+                after["publish_run_id"],
+                after["manifest_hash"],
+                after["metadata_hash"],
+                after["profile"],
+                after["vector_index_name"],
+                after["vector_model_name"],
+                after["vector_model_version"],
+                after["vector_preprocessing"],
+                after["vector_dimensions"],
+                after["vector_chunking_version"],
+            )
+            if after_token != token:
                 raise SnapshotNotReadyError(
                     f"snapshot {snapshot_id} changed during read"
                 )

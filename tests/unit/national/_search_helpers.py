@@ -98,32 +98,57 @@ class LocalSearchBackend:
             snapshot_id = snapshot["snapshot_id"]
             records: list[PassageRecord] = []
             documents: dict[str, DocumentSummary] = {}
-            for revision_id in self.store.list_snapshot_revisions(snapshot_id):
-                parsed_rev = self.store.get_parsed_revision(revision_id)
-                legal_rev = self.store.get_legal_revision(revision_id)
-                if parsed_rev is None or legal_rev is None:
-                    continue
-                document_id = parsed_rev.get("document_id") or legal_rev.get("document_id")
-                document = self.store.get_document(str(document_id))
-                if document is None:
-                    continue
-                canonical_number = document.get("canonical_number") or legal_rev.get("document_number")
-                normalized_number = document.get("normalized_number") or normalize_document_number(
-                    canonical_number
+            metadata_rows = self.store.list_snapshot_revision_metadata(snapshot_id)
+            if not metadata_rows:
+                raise SearchBackendError(
+                    f"snapshot {snapshot_id} has no frozen metadata; run migrate-snapshots"
                 )
-                fields = tuple(_json_list(legal_rev.get("fields_json")))
-                issuers = tuple(_json_list(legal_rev.get("organs_json")))
-                region_rows = self.store.get_document_regions(str(document_id))
+            for row in metadata_rows:
+                revision_id = str(row["revision_id"])
+                metadata = row["metadata"]
+                document = metadata.get("document") or {}
+                revision = metadata.get("revision") or {}
+                collections = metadata.get("collections") or {}
+                document_id = str(
+                    metadata.get("document_id")
+                    or document.get("document_id")
+                    or ""
+                )
+                if not document_id:
+                    continue
+                canonical_number = (
+                    document.get("canonical_number")
+                    or revision.get("document_number")
+                )
+                normalized_number = (
+                    document.get("normalized_number")
+                    or normalize_document_number(canonical_number)
+                )
+                fields = tuple(
+                    str(item) for item in (revision.get("fields") or [])
+                )
+                issuers = tuple(
+                    str(item) for item in (revision.get("organs") or [])
+                )
                 regions = tuple(
-                    str(row["region_code"]) for row in region_rows
-                ) or tuple(_json_list(legal_rev.get("regions_json")))
-                title = legal_rev.get("title") or document.get("title") or ""
-                documents[str(document_id)] = DocumentSummary(
-                    document_id=str(document_id),
+                    str(item) for item in (revision.get("regions") or [])
+                ) or tuple(
+                    str(region.get("region_code"))
+                    for region in (collections.get("regions") or [])
+                    if region.get("region_code")
+                )
+                title = str(
+                    revision.get("title") or document.get("title") or ""
+                )
+                jurisdiction = revision.get("jurisdiction") or document.get(
+                    "jurisdiction"
+                )
+                documents[document_id] = DocumentSummary(
+                    document_id=document_id,
                     canonical_number=canonical_number,
                     normalized_number=normalized_number,
                     title=title,
-                    jurisdiction=document.get("jurisdiction"),
+                    jurisdiction=jurisdiction,
                 )
                 for span in self.store.list_spans(revision_id):
                     records.append(
@@ -131,16 +156,24 @@ class LocalSearchBackend:
                             passage_id=str(span["span_id"]),
                             span_id=str(span["span_id"]),
                             revision_id=revision_id,
-                            document_id=str(document_id),
+                            document_id=document_id,
                             snapshot_id=snapshot_id,
-                            source=str(parsed_rev["source"]),
-                            source_id=str(parsed_rev["source_id"]),
-                            document_number=legal_rev.get("document_number"),
+                            source=str(
+                                metadata.get("source")
+                                or revision.get("source")
+                                or ""
+                            ),
+                            source_id=str(
+                                metadata.get("source_id")
+                                or revision.get("source_id")
+                                or ""
+                            ),
+                            document_number=revision.get("document_number"),
                             title=title,
                             issuers=issuers,
                             fields=fields,
                             regions=regions,
-                            jurisdiction=document.get("jurisdiction"),
+                            jurisdiction=jurisdiction,
                             section_id=str(span["section_id"]),
                             structural_path=str(span["structural_path"]),
                             kind=str(span["kind"]),
@@ -152,7 +185,7 @@ class LocalSearchBackend:
                             table_title=span.get("table_title"),
                             table_units=tuple(_json_list(span.get("table_units_json"))),
                             review_required=bool(span.get("review_required")),
-                            legal_content_hash=parsed_rev["legal_content_hash"],
+                            legal_content_hash=revision.get("legal_content_hash"),
                             score=0.0,
                         )
                     )

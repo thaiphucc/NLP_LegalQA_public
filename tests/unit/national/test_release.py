@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -23,6 +25,8 @@ from legal_scraper.national.release import (
     build_manifest,
     create_backup,
     load_manifest,
+    migrate_snapshots,
+    migrate_snapshots_check,
     restore_backup,
     verify_backup,
     verify_manifest,
@@ -56,6 +60,7 @@ def _store_with_snapshot(
     tmp_path: Path,
     *,
     missing_parent: bool = False,
+    coverage_path: str | Path | None = None,
 ) -> tuple[NationalStore, SourceDocument, str, str]:
     store = NationalStore(tmp_path)
     document = _document("<p>Điều 1. Phạm vi</p><p>Nội dung gốc.</p>")
@@ -79,8 +84,300 @@ def _store_with_snapshot(
         parsed = dataclasses.replace(parsed, spans=parsed.spans + (extra,))
     store_parsed_document(store, parsed)
     snapshot_id = "snapshot-unit-1"
-    store.create_snapshot(snapshot_id, [stored.revision_id])
+    store.create_snapshot(
+        snapshot_id,
+        [stored.revision_id],
+        coverage_path=None if coverage_path is None else str(coverage_path),
+    )
     return store, document, stored.revision_id, snapshot_id
+
+
+def _canonical_sha256(payload: object) -> str:
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _legacy_v1_snapshot(
+    tmp_path: Path,
+    *,
+    drop_metadata_table: bool = False,
+) -> tuple[NationalStore, str, bytes, bytes]:
+    store, _, _, snapshot_id = _store_with_snapshot(tmp_path)
+    current = build_manifest(store, snapshot_id, profile="fulltext")
+    payload = {
+        "manifest_version": 1,
+        "snapshot_id": snapshot_id,
+        "created_at": current["created_at"],
+        "revisions": current["revisions"],
+        "graph": current["graph"],
+        "expected_counts": current["expected_counts"],
+    }
+    manifest_bytes = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    sha_bytes = (hashlib.sha256(manifest_bytes).hexdigest() + "\n").encode("utf-8")
+    release_dir = store.releases_dir / snapshot_id
+    release_dir.mkdir(parents=True, exist_ok=True)
+    (release_dir / "manifest.json").write_bytes(manifest_bytes)
+    (release_dir / "manifest.sha256").write_bytes(sha_bytes)
+    with store.transaction() as connection:
+        connection.execute(
+            "DELETE FROM snapshot_revision_metadata WHERE snapshot_id = ?",
+            (snapshot_id,),
+        )
+        connection.execute(
+            "UPDATE snapshots SET metadata_hash = NULL WHERE snapshot_id = ?",
+            (snapshot_id,),
+        )
+        if drop_metadata_table:
+            connection.execute("DROP TABLE snapshot_revision_metadata")
+    return store, snapshot_id, manifest_bytes, sha_bytes
+
+
+def test_snapshot_creation_freezes_document_metadata(tmp_path: Path) -> None:
+    store, document, revision_id, snapshot_id = _store_with_snapshot(tmp_path)
+
+    rows = store.list_snapshot_revision_metadata(snapshot_id)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["snapshot_id"] == snapshot_id
+    assert row["revision_id"] == revision_id
+    assert row["metadata_hash"] == _canonical_sha256(row["metadata"])
+    assert row["metadata"]["document"]["title"] == "Luật Đường bộ"
+    assert row["metadata"]["revision"]["revision_id"] == revision_id
+    snapshot = store.get_snapshot(snapshot_id)
+    assert snapshot is not None
+    expected_snapshot_hash = _canonical_sha256(
+        [
+            {
+                "revision_id": item["revision_id"],
+                "metadata_hash": item["metadata_hash"],
+            }
+            for item in sorted(rows, key=lambda item: item["revision_id"])
+        ]
+    )
+    assert snapshot["metadata_hash"] == expected_snapshot_hash
+
+    second_snapshot_id = "snapshot-unit-2"
+    store.create_snapshot(second_snapshot_id, [revision_id])
+    second_rows = store.list_snapshot_revision_metadata(second_snapshot_id)
+    assert second_rows[0]["metadata"] == row["metadata"]
+    assert second_rows[0]["metadata_hash"] == row["metadata_hash"]
+    assert store.get_snapshot(second_snapshot_id)["metadata_hash"] == snapshot["metadata_hash"]
+
+    manifest = build_manifest(store, snapshot_id, profile="fulltext")
+    assert manifest["manifest_version"] == 2
+    assert manifest["metadata_hash"] == snapshot["metadata_hash"]
+    assert manifest["graph"]["documents"][0]["title"] == "Luật Đường bộ"
+    assert (
+        manifest["graph"]["snapshot_documents"][0]["metadata_hash"]
+        == row["metadata_hash"]
+    )
+    verify_manifest(store, manifest)
+
+    document_id = row["document_id"]
+    store.update_document_metadata(
+        document_id,
+        record=dataclasses.replace(
+            document,
+            title="Luật Đường bộ (đã sửa)",
+            doc_group="Văn bản khác",
+        ),
+        normalized_number="35/2024/qh15",
+    )
+    updated_document = store.get_document(document_id)
+    assert updated_document is not None
+    assert updated_document["title"] == "Luật Đường bộ (đã sửa)"
+    assert updated_document["doc_group"] == "Văn bản khác"
+
+    assert store.list_snapshot_revision_metadata(snapshot_id) == rows
+    manifest_after = build_manifest(store, snapshot_id, profile="fulltext")
+    assert manifest_after == manifest
+    verify_manifest(store, manifest_after)
+
+
+def test_snapshot_coverage_copy_hash_and_tamper_detection(tmp_path: Path) -> None:
+    original_coverage = tmp_path / "runs" / "run-1" / "coverage.json"
+    original_coverage.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = json.dumps(
+        {"run_id": "run-1", "revisions": 1},
+        ensure_ascii=False,
+        sort_keys=True,
+    ).encode("utf-8")
+    original_coverage.write_bytes(original_bytes)
+
+    store, _, _, snapshot_id = _store_with_snapshot(
+        tmp_path,
+        coverage_path="runs/run-1/coverage.json",
+    )
+    copied_path = store.releases_dir / snapshot_id / "coverage.json"
+    assert copied_path.read_bytes() == original_bytes
+    assert original_coverage.read_bytes() == original_bytes
+    expected_sha = hashlib.sha256(original_bytes).hexdigest()
+
+    snapshot = store.get_snapshot(snapshot_id)
+    assert snapshot is not None
+    assert snapshot["coverage_path"] == f"releases/{snapshot_id}/coverage.json"
+    assert snapshot["coverage_sha256"] == expected_sha
+    assert snapshot["metadata_hash"]
+
+    manifest = build_manifest(store, snapshot_id, profile="fulltext")
+    assert manifest["manifest_version"] == 2
+    assert manifest["metadata_hash"] == snapshot["metadata_hash"]
+    assert manifest["coverage_path"] == snapshot["coverage_path"]
+    assert manifest["coverage_sha256"] == expected_sha
+    verify_manifest(store, manifest)
+
+    copied_path.write_bytes(original_bytes + b"\n")
+    assert original_coverage.read_bytes() == original_bytes
+    with pytest.raises(ReleaseManifestError, match="coverage"):
+        verify_manifest(store, manifest)
+
+
+def test_migrate_snapshots_readonly_check_backfill_and_artifacts(
+    tmp_path: Path,
+) -> None:
+    check_store, check_snapshot_id, check_manifest_bytes, _ = _legacy_v1_snapshot(
+        tmp_path / "check",
+        drop_metadata_table=True,
+    )
+    with sqlite3.connect(check_store.catalog_path) as connection:
+        tables_before = sorted(
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        )
+        snapshot_before = connection.execute(
+            "SELECT * FROM snapshots WHERE snapshot_id = ?",
+            (check_snapshot_id,),
+        ).fetchone()
+        migrations_before = connection.execute(
+            "SELECT version, applied_at FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    assert "snapshot_revision_metadata" not in tables_before
+
+    check = migrate_snapshots_check(check_store.data_dir)
+    assert check["mode"] == "check"
+    assert check["read_only"] is True
+    assert check["snapshot_count"] == 1
+    assert check["would_migrate"] == 1
+    assert check["already_migrated"] == 0
+    assert check["errors"] == []
+    check_entry = check["snapshots"][0]
+    assert check_entry["snapshot_id"] == check_snapshot_id
+    assert check_entry["status"] == "would_migrate"
+    assert check_entry["manifest_hash"] == hashlib.sha256(
+        check_manifest_bytes
+    ).hexdigest()
+    assert check_entry["metadata_rows"] == 1
+    assert len(check_entry["metadata_hash"]) == 64
+
+    with sqlite3.connect(check_store.catalog_path) as connection:
+        tables_after = sorted(
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        )
+        snapshot_after = connection.execute(
+            "SELECT * FROM snapshots WHERE snapshot_id = ?",
+            (check_snapshot_id,),
+        ).fetchone()
+        migrations_after = connection.execute(
+            "SELECT version, applied_at FROM schema_migrations ORDER BY version"
+        ).fetchall()
+    assert tables_after == tables_before
+    assert "snapshot_revision_metadata" not in tables_after
+    assert snapshot_after == snapshot_before
+    assert migrations_after == migrations_before
+
+    store, snapshot_id, manifest_bytes, sha_bytes = _legacy_v1_snapshot(
+        tmp_path / "migrate"
+    )
+    pre_check = migrate_snapshots_check(store.data_dir)
+    assert pre_check["would_migrate"] == 1
+    result = migrate_snapshots(store)
+    assert result["migrated"] == 1
+    assert result["already_migrated"] == 0
+    entry = result["snapshots"][0]
+    assert entry["snapshot_id"] == snapshot_id
+    assert entry["status"] == "migrated"
+    assert entry["manifest_hash"] == hashlib.sha256(manifest_bytes).hexdigest()
+    assert entry["metadata_rows"] == 1
+
+    rows = store.list_snapshot_revision_metadata(snapshot_id)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["metadata_hash"] == _canonical_sha256(row["metadata"])
+    snapshot = store.get_snapshot(snapshot_id)
+    assert snapshot is not None
+    assert snapshot["metadata_hash"] == entry["metadata_hash"]
+    assert snapshot["metadata_hash"] == _canonical_sha256(
+        [
+            {
+                "revision_id": item["revision_id"],
+                "metadata_hash": item["metadata_hash"],
+            }
+            for item in sorted(rows, key=lambda item: item["revision_id"])
+        ]
+    )
+    assert snapshot["profile"] == "fulltext"
+    release_dir = store.releases_dir / snapshot_id
+    assert (release_dir / "manifest.json").read_bytes() == manifest_bytes
+    assert (release_dir / "manifest.sha256").read_bytes() == sha_bytes
+
+    migrated_manifest = build_manifest(store, snapshot_id, profile="fulltext")
+    assert migrated_manifest["manifest_version"] == 2
+    assert migrated_manifest["metadata_hash"] == snapshot["metadata_hash"]
+    verify_manifest(store, migrated_manifest)
+
+    rerun = migrate_snapshots(store)
+    assert rerun["migrated"] == 0
+    assert rerun["already_migrated"] == 1
+    assert rerun["snapshots"][0]["status"] == "already_migrated"
+    assert (release_dir / "manifest.json").read_bytes() == manifest_bytes
+    assert (release_dir / "manifest.sha256").read_bytes() == sha_bytes
+    post_check = migrate_snapshots_check(store.data_dir)
+    assert post_check["would_migrate"] == 0
+    assert post_check["already_migrated"] == 1
+    assert post_check["errors"] == []
+
+    tamper_store, tamper_snapshot_id, tampered_bytes, _ = _legacy_v1_snapshot(
+        tmp_path / "tamper"
+    )
+    tamper_release_dir = tamper_store.releases_dir / tamper_snapshot_id
+    (tamper_release_dir / "manifest.json").write_bytes(tampered_bytes + b" ")
+    tampered_check = migrate_snapshots_check(tamper_store.data_dir)
+    assert tampered_check["would_migrate"] == 0
+    assert tampered_check["already_migrated"] == 0
+    assert len(tampered_check["errors"]) == 1
+    assert "manifest hash mismatch" in tampered_check["errors"][0]["error"]
+    with pytest.raises(ReleaseManifestError, match="manifest hash mismatch"):
+        migrate_snapshots(tamper_store)
+    assert tamper_store.list_snapshot_revision_metadata(tamper_snapshot_id) == []
+    tampered_snapshot = tamper_store.get_snapshot(tamper_snapshot_id)
+    assert tampered_snapshot is not None
+    assert tampered_snapshot["metadata_hash"] is None
+
+    (tamper_release_dir / "manifest.json").write_bytes(tampered_bytes)
+    (tamper_release_dir / "manifest.sha256").unlink()
+    missing_check = migrate_snapshots_check(tamper_store.data_dir)
+    assert missing_check["would_migrate"] == 0
+    assert len(missing_check["errors"]) == 1
+    assert "manifest files missing" in missing_check["errors"][0]["error"]
+    with pytest.raises(ReleaseManifestError, match="manifest files missing"):
+        migrate_snapshots(tamper_store)
 
 
 def test_manifest_is_immutable_and_verifies_objects_and_counts(tmp_path: Path) -> None:

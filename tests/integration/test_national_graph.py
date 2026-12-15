@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import os
 import uuid
 from datetime import date, datetime, timezone
@@ -431,6 +432,80 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
     assert resumed.counts_actual["passage_chunks"] >= 1
 
 
+def _snapshot_document_state(driver: object, snapshot_id: str) -> dict[str, object]:
+    """Read the snapshot-scoped metadata layer under a guarded snapshot read."""
+
+    def read(tx):
+        metadata_rows = tx.run(
+            """
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                  -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+            RETURN sd { .* } AS snapshot_document
+            """,
+            snapshot_id=snapshot_id,
+        ).data()
+        links = tx.run(
+            """
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                  -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+            OPTIONAL MATCH (sd)-[:HAS_REVISION]->(r:Revision)
+            OPTIONAL MATCH (sd)-[:REPRESENTS]->(d:Document)
+            OPTIONAL MATCH (sd)-[:SOURCE_MAPPING]->(mapped:SourceDocument)
+            OPTIONAL MATCH (sd)-[:SOURCE_OF_REVISION]->(source:SourceDocument)
+            RETURN collect(DISTINCT r.revision_id) AS revision_ids,
+                   collect(DISTINCT d.document_id) AS document_ids,
+                   collect(DISTINCT mapped.source_key) AS source_mappings,
+                   collect(DISTINCT source.source_key) AS source_revisions
+            """,
+            snapshot_id=snapshot_id,
+        ).single()
+        region_rows = tx.run(
+            """
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                  -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+                  -[rel:APPLIES_TO_REGION]->(reg:Region)
+            RETURN rel.metadata_scope AS scope,
+                   reg.region_code AS region_code
+            ORDER BY scope, region_code
+            """,
+            snapshot_id=snapshot_id,
+        ).data()
+        owners = tx.run(
+            """
+            MATCH (snapshot:Snapshot)-[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+            WHERE sd.snapshot_id = $snapshot_id
+            RETURN collect(DISTINCT snapshot.snapshot_id) AS snapshot_ids
+            """,
+            snapshot_id=snapshot_id,
+        ).single()
+        return {
+            "documents": [
+                dict(row["snapshot_document"]) for row in metadata_rows
+            ],
+            "revision_ids": sorted(
+                str(value) for value in links["revision_ids"] if value
+            ),
+            "document_ids": sorted(
+                str(value) for value in links["document_ids"] if value
+            ),
+            "source_mappings": sorted(
+                str(value) for value in links["source_mappings"] if value
+            ),
+            "source_revisions": sorted(
+                str(value) for value in links["source_revisions"] if value
+            ),
+            "region_edges": [
+                (str(row["scope"]), str(row["region_code"]))
+                for row in region_rows
+            ],
+            "owner_snapshot_ids": sorted(
+                str(value) for value in owners["snapshot_ids"] if value
+            ),
+        }
+
+    return read_with_guard(driver, snapshot_id, read)
+
+
 def test_republish_reconciles_changed_document_regions_without_stale_edges(
     tmp_path: Path,
     graph_connection: object,
@@ -438,13 +513,14 @@ def test_republish_reconciles_changed_document_regions_without_stale_edges(
     driver, _ = graph_connection
     store = NationalStore(tmp_path / "store")
     now = datetime(2026, 12, 15, tzinfo=timezone.utc)
-    _, document_id, revision_id = _prepare_document(
+    document, document_id, revision_id = _prepare_document(
         store,
         content=(
             "<p>Điều 1. Phạm vi</p>"
             "<p>1. Nội dung cần kiểm tra vùng địa bàn.</p>"
         ),
     )
+    source_key = f"{document.source}:{document.source_id}"
     store.update_document_scope(
         document_id,
         jurisdiction="Quận 7",
@@ -461,10 +537,6 @@ def test_republish_reconciles_changed_document_regions_without_stale_edges(
         store_id=TEST_STORE_ID,
         profile="fulltext",
     )
-    assert first.status == "ready"
-    assert first.counts_actual["regions"] == 1
-    assert first.relationships_actual["document_region"] == 1
-    assert first.relationships_actual["revision_region"] == 1
 
     store.update_document_scope(
         document_id,
@@ -482,10 +554,6 @@ def test_republish_reconciles_changed_document_regions_without_stale_edges(
         store_id=TEST_STORE_ID,
         profile="fulltext",
     )
-    assert second.status == "ready"
-    assert second.counts_actual["regions"] == 1
-    assert second.relationships_actual["document_region"] == 1
-    assert second.relationships_actual["revision_region"] == 1
 
     store.update_document_scope(
         document_id,
@@ -503,7 +571,167 @@ def test_republish_reconciles_changed_document_regions_without_stale_edges(
         store_id=TEST_STORE_ID,
         profile="fulltext",
     )
-    assert third.status == "ready"
-    assert third.counts_actual["regions"] == 0
-    assert third.relationships_actual["document_region"] == 0
-    assert third.relationships_actual["revision_region"] == 0
+
+    expectations = (
+        (
+            first_snapshot,
+            first,
+            "Quận 7",
+            "local",
+            ["Quận 7"],
+            [("document", "Quận 7"), ("revision", "Quận 7")],
+            1,
+            1,
+        ),
+        (
+            second_snapshot,
+            second,
+            "Quận 6",
+            "local",
+            ["Quận 6"],
+            [("document", "Quận 6"), ("revision", "Quận 6")],
+            1,
+            1,
+        ),
+        (
+            third_snapshot,
+            third,
+            None,
+            "central",
+            [],
+            [],
+            0,
+            0,
+        ),
+    )
+    metadata_hashes: list[str] = []
+    for (
+        snapshot_id,
+        report,
+        jurisdiction,
+        level,
+        regions,
+        region_edges,
+        document_region_count,
+        revision_region_count,
+    ) in expectations:
+        assert report.status == "ready"
+        assert report.counts_expected["snapshot_documents"] == 1
+        assert report.counts_actual["snapshot_documents"] == 1
+        assert report.counts_actual["revisions"] == 1
+        assert report.counts_actual["regions"] == len(regions)
+        assert report.relationships_expected["snapshot_document"] == 1
+        assert report.relationships_actual["snapshot_document"] == 1
+        assert report.relationships_expected["snapshot_document_revision"] == 1
+        assert report.relationships_actual["snapshot_document_revision"] == 1
+        assert report.relationships_expected["snapshot_document_document"] == 1
+        assert report.relationships_actual["snapshot_document_document"] == 1
+        assert report.relationships_expected["document_region"] == document_region_count
+        assert report.relationships_actual["document_region"] == document_region_count
+        assert report.relationships_expected["revision_region"] == revision_region_count
+        assert report.relationships_actual["revision_region"] == revision_region_count
+        assert report.relationships_actual["source_document_map"] == 1
+        assert report.relationships_actual["source_document_revision"] == 1
+        assert report.relationships_actual["document_organization"] == 1
+        assert report.relationships_actual["revision_organization"] == 1
+        assert report.relationships_actual["document_field"] == 1
+        assert report.relationships_actual["revision_field"] == 1
+        assert report.counts_actual["passages"] == report.counts_expected["passages"]
+
+        state = _snapshot_document_state(driver, snapshot_id)
+        snapshot_documents = state["documents"]
+        assert len(snapshot_documents) == 1
+        snapshot_document = snapshot_documents[0]
+        assert snapshot_document["snapshot_document_key"] == f"{snapshot_id}:{revision_id}"
+        assert snapshot_document["snapshot_id"] == snapshot_id
+        assert snapshot_document["revision_id"] == revision_id
+        assert snapshot_document["document_id"] == document_id
+        assert snapshot_document.get("jurisdiction") == jurisdiction
+        assert snapshot_document["level"] == level
+        assert json.loads(snapshot_document["regions_json"]) == regions
+        assert snapshot_document["metadata_hash"]
+        metadata_hashes.append(str(snapshot_document["metadata_hash"]))
+        assert state["revision_ids"] == [revision_id]
+        assert state["document_ids"] == [document_id]
+        assert state["source_mappings"] == [source_key]
+        assert state["source_revisions"] == [source_key]
+        assert state["region_edges"] == region_edges
+        assert state["owner_snapshot_ids"] == [snapshot_id]
+        assert sum(
+            1 for scope, _ in state["region_edges"] if scope == "document"
+        ) == report.relationships_actual["document_region"]
+        assert sum(
+            1 for scope, _ in state["region_edges"] if scope == "revision"
+        ) == report.relationships_actual["revision_region"]
+
+    assert len(set(metadata_hashes)) == 3
+
+    frozen_regions = {
+        snapshot_id: store.list_snapshot_revision_metadata(snapshot_id)[0]["metadata"][
+            "revision"
+        ]["regions"]
+        for snapshot_id in (first_snapshot, second_snapshot, third_snapshot)
+    }
+    assert frozen_regions == {
+        first_snapshot: ["Quận 7"],
+        second_snapshot: ["Quận 6"],
+        third_snapshot: [],
+    }
+
+    with driver.session() as session:
+        keys = sorted(
+            str(row["snapshot_document_key"])
+            for row in session.run(
+                """
+                MATCH (sd:SnapshotDocument {revision_id: $revision_id})
+                RETURN sd.snapshot_document_key AS snapshot_document_key
+                """,
+                revision_id=revision_id,
+            ).data()
+        )
+    assert keys == sorted(
+        f"{snapshot_id}:{revision_id}"
+        for snapshot_id in (first_snapshot, second_snapshot, third_snapshot)
+    )
+
+    assert get_revision(driver, revision_id) is not None
+    assert get_document_current_revision(driver, document_id) == revision_id
+    passages_by_snapshot = [
+        list_snapshot_passages(driver, snapshot_id)
+        for snapshot_id in (first_snapshot, second_snapshot, third_snapshot)
+    ]
+    assert passages_by_snapshot[0]
+    assert len(passages_by_snapshot[0]) == first.counts_actual["passages"]
+    assert passages_by_snapshot[0] == passages_by_snapshot[1] == passages_by_snapshot[2]
+
+    store.update_document_scope(
+        document_id,
+        jurisdiction="Quận 5",
+        level="local",
+        region_codes=("Quận 5",),
+        now=now,
+    )
+    before_replay = _snapshot_document_state(driver, first_snapshot)
+    replayed = publish(
+        first_snapshot,
+        store=store,
+        driver=driver,
+        store_id=TEST_STORE_ID,
+        profile="fulltext",
+    )
+    assert replayed.status == "ready"
+    assert replayed.publish_run_id == first.publish_run_id
+    assert replayed.manifest_hash == first.manifest_hash
+    assert replayed.manifest_path == first.manifest_path
+    assert replayed.updated_revisions == 0
+    assert replayed.unchanged_revisions == 1
+    assert replayed.counts_actual["snapshot_documents"] == 1
+    assert replayed.relationships_actual["snapshot_document"] == 1
+    assert replayed.relationships_actual["document_region"] == 1
+    assert replayed.relationships_actual["revision_region"] == 1
+    after_replay = _snapshot_document_state(driver, first_snapshot)
+    assert after_replay == before_replay
+    assert after_replay["region_edges"] == [
+        ("document", "Quận 7"),
+        ("revision", "Quận 7"),
+    ]

@@ -31,14 +31,27 @@ from legal_scraper.national.vectors import snapshot_hybrid_manifest_data
 
 logger = logging.getLogger(__name__)
 
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 EDGE_NAMES = (
     "snapshot_revision",
+    "snapshot_document",
+    "snapshot_document_revision",
+    "snapshot_document_document",
     "document_revision",
     "revision_provision",
     "provision_parent",
     "provision_passage",
     "passage_chunk",
+    "source_document_map",
+    "source_document_revision",
+    "document_organization",
+    "document_field",
+    "document_region",
+    "revision_organization",
+    "revision_field",
+    "revision_region",
+)
+METADATA_EDGE_NAMES = (
     "source_document_map",
     "source_document_revision",
     "document_organization",
@@ -143,6 +156,9 @@ def _edge(edges: dict[str, list[dict[str, Any]]], name: str, row: dict[str, Any]
 def _finalize_edges(edges: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
     key_fields: dict[str, tuple[str, ...]] = {
         "snapshot_revision": ("snapshot_id", "revision_id"),
+        "snapshot_document": ("snapshot_id", "snapshot_document_key"),
+        "snapshot_document_revision": ("snapshot_document_key", "revision_id"),
+        "snapshot_document_document": ("snapshot_document_key", "document_id"),
         "document_revision": ("document_id", "revision_id"),
         "revision_provision": ("revision_id", "provision_id"),
         "provision_parent": ("parent_provision_id", "child_provision_id"),
@@ -165,9 +181,15 @@ def _finalize_edges(edges: dict[str, list[dict[str, Any]]]) -> dict[str, list[di
 
 def _expected_counts(graph: Mapping[str, Any]) -> dict[str, Any]:
     edges = graph["edges"]
-    revision_organ_keys = {edge["organ_key"] for edge in edges["revision_organization"]}
-    revision_field_keys = {edge["field_key"] for edge in edges["revision_field"]}
-    revision_region_keys = {edge["region_key"] for edge in edges["revision_region"]}
+    revision_organ_keys = {
+        edge["organ_key"] for edge in edges.get("revision_organization", [])
+    }
+    revision_field_keys = {
+        edge["field_key"] for edge in edges.get("revision_field", [])
+    }
+    revision_region_keys = {
+        edge["region_key"] for edge in edges.get("revision_region", [])
+    }
     counts = {
         "documents": len(graph["documents"]),
         "revisions": len(graph["revisions"]),
@@ -178,108 +200,101 @@ def _expected_counts(graph: Mapping[str, Any]) -> dict[str, Any]:
         "fields": len(revision_field_keys),
         "regions": len(revision_region_keys),
         "unresolved_references": len(graph["unresolved_references"]),
-        "relationships": {name: len(edges[name]) for name in EDGE_NAMES},
+        "relationships": {
+            name: len(edges[name])
+            for name in EDGE_NAMES
+            if name in edges or "snapshot_documents" in graph
+        },
     }
+    if "snapshot_documents" in graph:
+        counts["snapshot_documents"] = len(graph["snapshot_documents"])
     if "passage_chunks" in graph:
         counts["passage_chunks"] = len(graph["passage_chunks"])
     return counts
 
 
-def build_manifest(
+def _load_frozen_snapshot_metadata(
     store: NationalStore,
     snapshot_id: str,
-    *,
-    profile: str = "fulltext",
-) -> dict[str, Any]:
-    if profile not in ALLOWED_PROFILES:
-        raise ValueError(f"unsupported national publish profile: {profile}")
+) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     snapshot = store.get_snapshot(snapshot_id)
     if snapshot is None:
         raise ReleaseManifestError(f"unknown snapshot: {snapshot_id}")
-    revision_ids = store.list_snapshot_revisions(snapshot_id)
-    if not revision_ids:
-        raise ReleaseManifestError(f"snapshot has no parsed revisions: {snapshot_id}")
+    revision_ids = set(store.list_snapshot_revisions(snapshot_id))
+    rows = store.list_snapshot_revision_metadata(snapshot_id)
+    if not rows:
+        raise ReleaseManifestError(
+            f"snapshot frozen metadata is missing: {snapshot_id}; run migrate-snapshots"
+        )
+    by_revision: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        revision_id = str(row.get("revision_id") or "")
+        if revision_id in by_revision:
+            raise ReleaseManifestError(
+                f"duplicate frozen metadata row for revision: {revision_id}"
+            )
+        metadata = row.get("metadata")
+        if not isinstance(metadata, Mapping):
+            raise ReleaseManifestError(
+                f"invalid frozen metadata shape for revision: {revision_id}"
+            )
+        computed = _sha256_bytes(_canonical_json_bytes(metadata))
+        if computed != str(row.get("metadata_hash") or ""):
+            raise ReleaseManifestError(
+                f"frozen metadata hash mismatch for revision: {revision_id}"
+            )
+        by_revision[revision_id] = row
+    if set(by_revision) != revision_ids:
+        raise ReleaseManifestError(
+            "snapshot frozen metadata does not match snapshot revisions"
+        )
+    snapshot_hash = _sha256_bytes(
+        _canonical_json_bytes(
+            [
+                {
+                    "revision_id": revision_id,
+                    "metadata_hash": str(by_revision[revision_id]["metadata_hash"]),
+                }
+                for revision_id in sorted(by_revision)
+            ]
+        )
+    )
+    if str(snapshot.get("metadata_hash") or "") != snapshot_hash:
+        raise ReleaseManifestError(
+            f"snapshot metadata hash mismatch for snapshot: {snapshot_id}"
+        )
+    return (
+        snapshot,
+        [by_revision[revision_id] for revision_id in sorted(by_revision)],
+        snapshot_hash,
+    )
 
+
+def _metadata_graph_from_rows(
+    snapshot_id: str,
+    metadata_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
     documents: dict[str, dict[str, Any]] = {}
     source_documents: dict[str, dict[str, Any]] = {}
     revisions: dict[str, dict[str, Any]] = {}
-    provisions: dict[str, dict[str, Any]] = {}
-    passages: dict[str, dict[str, Any]] = {}
     organizations: dict[str, dict[str, Any]] = {}
     fields: dict[str, dict[str, Any]] = {}
     regions: dict[str, dict[str, Any]] = {}
-    unresolved: dict[str, dict[str, Any]] = {}
+    snapshot_documents: list[dict[str, Any]] = []
     edges: dict[str, list[dict[str, Any]]] = {name: [] for name in EDGE_NAMES}
 
-    for revision_id in sorted(revision_ids):
-        parsed_rev = store.get_parsed_revision(revision_id)
-        if parsed_rev is None:
-            raise ReleaseManifestError(f"missing persisted revision: {revision_id}")
-        legal_revision_id = str(
-            parsed_rev.get("legal_revision_id") or revision_id
-        )
-        legal_rev = store.get_legal_revision(legal_revision_id)
-        if legal_rev is None:
-            raise ReleaseManifestError(f"missing persisted revision: {revision_id}")
-        document_id = parsed_rev.get("document_id") or legal_rev.get("document_id")
+    for row in sorted(metadata_rows, key=lambda item: str(item["revision_id"])):
+        revision_id = str(row["revision_id"])
+        metadata = row["metadata"]
+        document = metadata.get("document") or {}
+        revision = metadata.get("revision") or {}
+        collections = metadata.get("collections") or {}
+        document_id = str(metadata.get("document_id") or document.get("document_id") or "")
         if not document_id:
-            raise ReleaseManifestError(f"revision lacks document_id: {revision_id}")
-        document = store.get_document(str(document_id))
-        if document is None:
-            raise ReleaseManifestError(f"missing document for revision: {revision_id}")
-        active_parsed = store.get_active_parsed_revision(legal_revision_id)
-        current_parsed_id = (
-            str(active_parsed["revision_id"])
-            if active_parsed is not None
-            else str(document.get("current_revision_id") or "")
-        )
-
-        fields_json = str(legal_rev.get("fields_json") or "[]")
-        organs_json = str(legal_rev.get("organs_json") or "[]")
-        regions_json = str(legal_rev.get("regions_json") or "[]")
-        revision_fields = _parse_json_list(fields_json, field_name="fields_json")
-        revision_organs = _parse_json_list(organs_json, field_name="organs_json")
-        revision_regions = _parse_json_list(regions_json, field_name="regions_json")
-
-        revision_row = {
-            "revision_id": revision_id,
-            "document_id": document_id,
-            "source": parsed_rev["source"],
-            "source_id": parsed_rev["source_id"],
-            "legal_content_hash": parsed_rev["legal_content_hash"],
-            "parsed_hash": parsed_rev["parsed_hash"],
-            "parser_version": parsed_rev["parser_version"],
-            "document_number": legal_rev.get("document_number"),
-            "title": legal_rev.get("title") or "",
-            "issue_date": legal_rev.get("issue_date"),
-            "effect_date": legal_rev.get("effect_date"),
-            "expire_date": legal_rev.get("expire_date"),
-            "doc_group": legal_rev.get("doc_group"),
-            "doc_type": legal_rev.get("doc_type"),
-            "effect_status": legal_rev.get("effect_status"),
-            "fields_json": fields_json,
-            "organs_json": organs_json,
-            "regions_json": regions_json,
-            "jurisdiction": legal_rev.get("jurisdiction"),
-            "level": legal_rev.get("level"),
-            "object_path": legal_rev["object_path"],
-            "parsed_object_path": parsed_rev["object_path"],
-            "legal_revision_id": legal_revision_id,
-            "is_current": current_parsed_id == revision_id,
-        }
-        revisions[revision_id] = revision_row
-        _edge(
-            edges,
-            "snapshot_revision",
-            {"snapshot_id": snapshot_id, "revision_id": revision_id},
-        )
-        _edge(
-            edges,
-            "document_revision",
-            {"document_id": document_id, "revision_id": revision_id},
-        )
-
-        documents[str(document_id)] = {
+            raise ReleaseManifestError(
+                f"frozen metadata lacks document_id: {revision_id}"
+            )
+        document_row = {
             "document_id": document_id,
             "canonical_number": document.get("canonical_number"),
             "normalized_number": document.get("normalized_number"),
@@ -293,14 +308,72 @@ def build_manifest(
             "effect_status": document.get("effect_status"),
             "jurisdiction": document.get("jurisdiction"),
             "level": document.get("level"),
-            "current_revision_id": current_parsed_id,
+            "current_revision_id": document.get("current_revision_id"),
             "missing_fields_json": document.get("missing_fields_json") or "[]",
-            "updated_at": document.get("updated_at"),
         }
+        previous_document = documents.get(document_id)
+        if previous_document is not None and _canonical_json_bytes(
+            previous_document
+        ) != _canonical_json_bytes(document_row):
+            raise ReleaseManifestError(
+                f"conflicting frozen document metadata for {document_id}"
+            )
+        documents[document_id] = document_row
 
-        document_fields = store.get_document_fields(str(document_id))
-        document_organs = store.get_document_organs(str(document_id))
-        document_regions = store.get_document_regions(str(document_id))
+        revision_fields = [
+            str(item) for item in (revision.get("fields") or [])
+        ]
+        revision_organs = [
+            str(item) for item in (revision.get("organs") or [])
+        ]
+        revision_regions = [
+            str(item) for item in (revision.get("regions") or [])
+        ]
+        source = str(metadata.get("source") or revision.get("source") or "")
+        source_id = str(metadata.get("source_id") or revision.get("source_id") or "")
+        revision_row = {
+            "revision_id": revision_id,
+            "document_id": document_id,
+            "source": source,
+            "source_id": source_id,
+            "legal_content_hash": revision.get("legal_content_hash"),
+            "parsed_hash": revision.get("parsed_hash"),
+            "parser_version": revision.get("parser_version"),
+            "document_number": revision.get("document_number"),
+            "title": revision.get("title") or "",
+            "issue_date": revision.get("issue_date"),
+            "effect_date": revision.get("effect_date"),
+            "expire_date": revision.get("expire_date"),
+            "doc_group": revision.get("doc_group"),
+            "doc_type": revision.get("doc_type"),
+            "effect_status": revision.get("effect_status"),
+            "fields_json": json.dumps(revision_fields, ensure_ascii=False),
+            "organs_json": json.dumps(revision_organs, ensure_ascii=False),
+            "regions_json": json.dumps(revision_regions, ensure_ascii=False),
+            "jurisdiction": revision.get("jurisdiction"),
+            "level": revision.get("level"),
+            "object_path": revision.get("object_path"),
+            "parsed_object_path": revision.get("parsed_object_path"),
+            "legal_revision_id": revision.get("legal_revision_id")
+            or metadata.get("legal_revision_id"),
+            "is_current": bool(revision.get("is_current")),
+            "metadata_hash": str(row["metadata_hash"]),
+        }
+        revisions[revision_id] = revision_row
+        _edge(
+            edges,
+            "snapshot_revision",
+            {"snapshot_id": snapshot_id, "revision_id": revision_id},
+        )
+        _edge(
+            edges,
+            "document_revision",
+            {"document_id": document_id, "revision_id": revision_id},
+        )
+
+        document_fields = [str(item) for item in (collections.get("fields") or [])]
+        document_organs = [str(item) for item in (collections.get("organs") or [])]
+        document_regions = list(collections.get("regions") or [])
         for field_name in document_fields:
             field_key = _normal_key(field_name)
             fields.setdefault(field_key, {"field_key": field_key, "name": field_name})
@@ -311,7 +384,10 @@ def build_manifest(
             )
         for organ_name in document_organs:
             organ_key = _normal_key(organ_name)
-            organizations.setdefault(organ_key, {"organ_key": organ_key, "name": organ_name})
+            organizations.setdefault(
+                organ_key,
+                {"organ_key": organ_key, "name": organ_name},
+            )
             _edge(
                 edges,
                 "document_organization",
@@ -319,7 +395,9 @@ def build_manifest(
             )
         region_rows_by_code: dict[str, list[dict[str, Any]]] = {}
         for region in document_regions:
-            code = str(region["region_code"])
+            code = str(region.get("region_code") or "")
+            if not code:
+                continue
             valid_from = str(region.get("valid_from") or "")
             region_key = f"{document_id}:{code}:{valid_from}"
             region_row = {
@@ -337,17 +415,37 @@ def build_manifest(
                 {"document_id": document_id, "region_key": region_key},
             )
 
-        revision_source_key = f"{parsed_rev['source']}:{parsed_rev['source_id']}"
-        source_rows = store.list_source_documents(str(document_id))
-        found_revision_source = False
-        for source_row in source_rows:
-            source_key = f"{source_row['source']}:{source_row['source_id']}"
+        source_mappings = [dict(item) for item in (metadata.get("source_mappings") or [])]
+        if not any(
+            str(item.get("source") or "") == source
+            and str(item.get("source_id") or "") == source_id
+            for item in source_mappings
+        ):
+            source_mappings.append(
+                {
+                    "source": source,
+                    "source_id": source_id,
+                    "match_basis": "revision_source",
+                    "confidence": 1.0,
+                    "link_status": "linked",
+                }
+            )
+        source_mappings.sort(
+            key=lambda item: (
+                str(item.get("source") or ""),
+                str(item.get("source_id") or ""),
+            )
+        )
+        for mapping in source_mappings:
+            mapping_source = str(mapping.get("source") or "")
+            mapping_source_id = str(mapping.get("source_id") or "")
+            source_key = f"{mapping_source}:{mapping_source_id}"
             source_documents.setdefault(
                 source_key,
                 {
                     "source_key": source_key,
-                    "source": source_row["source"],
-                    "source_id": source_row["source_id"],
+                    "source": mapping_source,
+                    "source_id": mapping_source_id,
                 },
             )
             _edge(
@@ -356,40 +454,26 @@ def build_manifest(
                 {
                     "source_key": source_key,
                     "document_id": document_id,
-                    "match_basis": source_row.get("match_basis") or "recorded",
-                    "confidence": float(source_row.get("confidence") or 1.0),
-                },
-            )
-            if source_key == revision_source_key:
-                found_revision_source = True
-        if not found_revision_source:
-            source_documents.setdefault(
-                revision_source_key,
-                {
-                    "source_key": revision_source_key,
-                    "source": parsed_rev["source"],
-                    "source_id": parsed_rev["source_id"],
-                },
-            )
-            _edge(
-                edges,
-                "source_document_map",
-                {
-                    "source_key": revision_source_key,
-                    "document_id": document_id,
-                    "match_basis": "revision_source",
-                    "confidence": 1.0,
+                    "match_basis": mapping.get("match_basis") or "recorded",
+                    "confidence": float(mapping.get("confidence") or 1.0),
+                    "link_status": mapping.get("link_status") or "linked",
                 },
             )
         _edge(
             edges,
             "source_document_revision",
-            {"source_key": revision_source_key, "revision_id": revision_id},
+            {
+                "source_key": f"{source}:{source_id}",
+                "revision_id": revision_id,
+            },
         )
 
         for organ_name in revision_organs:
             organ_key = _normal_key(organ_name)
-            organizations.setdefault(organ_key, {"organ_key": organ_key, "name": organ_name})
+            organizations.setdefault(
+                organ_key,
+                {"organ_key": organ_key, "name": organ_name},
+            )
             _edge(
                 edges,
                 "revision_organization",
@@ -403,13 +487,15 @@ def build_manifest(
                 "revision_field",
                 {"revision_id": revision_id, "field_key": field_key},
             )
-        revision_date = legal_rev.get("effect_date") or legal_rev.get("issue_date") or ""
+        revision_date = (
+            revision.get("effect_date") or revision.get("issue_date") or ""
+        )
         for region_code in revision_regions:
             candidates = region_rows_by_code.get(region_code) or []
             if candidates:
                 chosen = next(
-                    (row for row in candidates if row["valid_from"] == revision_date),
-                    sorted(candidates, key=lambda row: row["valid_from"])[0],
+                    (item for item in candidates if item["valid_from"] == revision_date),
+                    sorted(candidates, key=lambda item: item["valid_from"])[0],
                 )
             else:
                 region_key = f"{document_id}:{region_code}:"
@@ -427,6 +513,140 @@ def build_manifest(
                 {"revision_id": revision_id, "region_key": chosen["region_key"]},
             )
 
+        selected = metadata.get("selected_revision") or {}
+        provenance = metadata.get("provenance") or {}
+        title = revision_row["title"] or document_row["title"]
+        number = revision_row["document_number"] or document_row["canonical_number"]
+        display_label = title or number or source_id
+        confidence_values = [
+            float(item.get("confidence") or 1.0) for item in source_mappings
+        ] or [1.0]
+        snapshot_document_key = f"{snapshot_id}:{revision_id}"
+        snapshot_documents.append(
+            {
+                "snapshot_document_key": snapshot_document_key,
+                "snapshot_id": snapshot_id,
+                "revision_id": revision_id,
+                "document_id": document_id,
+                "source": source,
+                "source_id": source_id,
+                "canonical_number": document_row["canonical_number"] or number,
+                "normalized_number": document_row["normalized_number"],
+                "document_number": revision_row["document_number"],
+                "title": title,
+                "display_label": display_label,
+                "issue_date": document_row["issue_date"]
+                or revision_row["issue_date"],
+                "effect_date": document_row["effect_date"]
+                or revision_row["effect_date"],
+                "expire_date": document_row["expire_date"]
+                or revision_row["expire_date"],
+                "doc_group": revision_row["doc_group"] or document_row["doc_group"],
+                "doc_type": revision_row["doc_type"] or document_row["doc_type"],
+                "effect_status": revision_row["effect_status"]
+                or document_row["effect_status"],
+                "jurisdiction": revision_row["jurisdiction"]
+                or document_row["jurisdiction"],
+                "level": revision_row["level"] or document_row["level"],
+                "organs_json": revision_row["organs_json"],
+                "fields_json": revision_row["fields_json"],
+                "regions_json": revision_row["regions_json"],
+                "metadata_hash": str(row["metadata_hash"]),
+                "legal_content_hash": revision_row["legal_content_hash"],
+                "parsed_hash": revision_row["parsed_hash"],
+                "parser_version": revision_row["parser_version"],
+                "response_hash": provenance.get("response_hash")
+                or revision.get("response_hash"),
+                "legal_object_path": revision_row["object_path"],
+                "parsed_object_path": revision_row["parsed_object_path"],
+                "legal_revision_id": revision_row["legal_revision_id"],
+                "document_current_revision_id": selected.get(
+                    "document_current_revision_id"
+                )
+                or document_row["current_revision_id"],
+                "active_parsed_revision_id": selected.get(
+                    "active_parsed_revision_id"
+                )
+                or document_row["current_revision_id"],
+                "selected_revision_id": selected.get("revision_id") or revision_id,
+                "is_current": revision_row["is_current"],
+                "source_confidence": max(confidence_values),
+            }
+        )
+        _edge(
+            edges,
+            "snapshot_document",
+            {
+                "snapshot_id": snapshot_id,
+                "snapshot_document_key": snapshot_document_key,
+            },
+        )
+        _edge(
+            edges,
+            "snapshot_document_revision",
+            {
+                "snapshot_document_key": snapshot_document_key,
+                "revision_id": revision_id,
+                "document_id": document_id,
+            },
+        )
+        _edge(
+            edges,
+            "snapshot_document_document",
+            {
+                "snapshot_document_key": snapshot_document_key,
+                "document_id": document_id,
+            },
+        )
+
+    return {
+        "documents": [documents[key] for key in sorted(documents)],
+        "source_documents": [source_documents[key] for key in sorted(source_documents)],
+        "revisions": [revisions[key] for key in sorted(revisions)],
+        "organizations": [organizations[key] for key in sorted(organizations)],
+        "fields": [fields[key] for key in sorted(fields)],
+        "regions": [regions[key] for key in sorted(regions)],
+        "snapshot_documents": sorted(
+            snapshot_documents,
+            key=lambda item: str(item["snapshot_document_key"]),
+        ),
+        "edges": _finalize_edges(edges),
+    }
+
+
+def build_manifest(
+    store: NationalStore,
+    snapshot_id: str,
+    *,
+    profile: str = "fulltext",
+) -> dict[str, Any]:
+    if profile not in ALLOWED_PROFILES:
+        raise ValueError(f"unsupported national publish profile: {profile}")
+    snapshot, metadata_rows, metadata_hash = _load_frozen_snapshot_metadata(
+        store,
+        snapshot_id,
+    )
+    metadata_graph = _metadata_graph_from_rows(snapshot_id, metadata_rows)
+    revisions = list(metadata_graph["revisions"])
+    provisions: dict[str, dict[str, Any]] = {}
+    passages: dict[str, dict[str, Any]] = {}
+    unresolved: dict[str, dict[str, Any]] = {}
+    edges: dict[str, list[dict[str, Any]]] = {
+        name: list(metadata_graph["edges"].get(name, []))
+        for name in EDGE_NAMES
+    }
+
+    for revision_row in revisions:
+        revision_id = str(revision_row["revision_id"])
+        parsed_rev = store.get_parsed_revision(revision_id)
+        if parsed_rev is None:
+            raise ReleaseManifestError(f"missing persisted revision: {revision_id}")
+        legal_revision_id = str(
+            parsed_rev.get("legal_revision_id") or revision_id
+        )
+        legal_rev = store.get_legal_revision(legal_revision_id)
+        if legal_rev is None:
+            raise ReleaseManifestError(f"missing persisted revision: {revision_id}")
         spans = store.list_spans(revision_id)
         span_ids = {str(span["span_id"]) for span in spans}
         for span in spans:
@@ -434,9 +654,9 @@ def build_manifest(
             provision_row = {
                 "provision_id": span_id,
                 "revision_id": revision_id,
-                "document_id": document_id,
-                "source": span["source"],
-                "source_id": span["source_id"],
+                "document_id": revision_row["document_id"],
+                "source": revision_row["source"],
+                "source_id": revision_row["source_id"],
                 "section_id": span["section_id"],
                 "kind": span["kind"],
                 "label": span.get("label"),
@@ -457,9 +677,9 @@ def build_manifest(
                 "passage_id": span_id,
                 "span_id": span_id,
                 "revision_id": revision_id,
-                "document_id": document_id,
-                "source": span["source"],
-                "source_id": span["source_id"],
+                "document_id": revision_row["document_id"],
+                "source": revision_row["source"],
+                "source_id": revision_row["source_id"],
                 "text": span["text"],
                 "heading": span.get("heading"),
                 "structural_path": span["structural_path"],
@@ -471,8 +691,8 @@ def build_manifest(
                 "table_title": span.get("table_title"),
                 "table_units_json": span.get("table_units_json") or "[]",
                 "review_required": bool(span.get("review_required")),
-                "legal_content_hash": parsed_rev["legal_content_hash"],
-                "parsed_hash": parsed_rev["parsed_hash"],
+                "legal_content_hash": revision_row["legal_content_hash"],
+                "parsed_hash": revision_row["parsed_hash"],
                 "searchable": True,
             }
             provisions[span_id] = provision_row
@@ -517,7 +737,6 @@ def build_manifest(
                         "status": "unresolved",
                     }
 
-    ordered_revisions = [revisions[key] for key in sorted(revisions)]
     vector_index: dict[str, Any] | None = None
     chunk_rows: list[dict[str, Any]] = []
     if profile == "hybrid":
@@ -568,10 +787,12 @@ def build_manifest(
                     "revision_id": revision_id,
                 },
             )
+
     graph = {
-        "documents": [documents[key] for key in sorted(documents)],
-        "source_documents": [source_documents[key] for key in sorted(source_documents)],
-        "revisions": ordered_revisions,
+        "documents": metadata_graph["documents"],
+        "source_documents": metadata_graph["source_documents"],
+        "snapshot_documents": metadata_graph["snapshot_documents"],
+        "revisions": revisions,
         "provisions": [
             provisions[key]
             for key in sorted(
@@ -594,21 +815,29 @@ def build_manifest(
                 ),
             )
         ],
-        "organizations": [organizations[key] for key in sorted(organizations)],
-        "fields": [fields[key] for key in sorted(fields)],
-        "regions": [regions[key] for key in sorted(regions)],
+        "organizations": metadata_graph["organizations"],
+        "fields": metadata_graph["fields"],
+        "regions": metadata_graph["regions"],
         "edges": _finalize_edges(edges),
         "unresolved_references": [unresolved[key] for key in sorted(unresolved)],
     }
     if profile == "hybrid":
         graph["passage_chunks"] = chunk_rows
+    coverage_path = snapshot.get("coverage_path")
+    coverage_sha256 = snapshot.get("coverage_sha256")
+    if coverage_path and not coverage_sha256:
+        raise ReleaseManifestError(
+            f"snapshot coverage hash missing for snapshot: {snapshot_id}"
+        )
     manifest = {
         "manifest_version": MANIFEST_VERSION,
         "snapshot_id": snapshot_id,
         "created_at": snapshot.get("created_at"),
         "profile": profile,
-        "coverage_path": snapshot.get("coverage_path"),
-        "revisions": ordered_revisions,
+        "metadata_hash": metadata_hash,
+        "coverage_path": coverage_path,
+        "coverage_sha256": coverage_sha256,
+        "revisions": revisions,
         "graph": graph,
         "expected_counts": _expected_counts(graph),
     }
@@ -629,6 +858,78 @@ def verify_manifest(store: NationalStore, manifest: Mapping[str, Any]) -> None:
     graph = manifest.get("graph")
     if not isinstance(graph, Mapping):
         raise ReleaseManifestError("manifest missing graph section")
+    manifest_version = int(manifest.get("manifest_version") or 1)
+    if manifest_version not in {1, 2}:
+        raise ReleaseManifestError(
+            f"unsupported manifest version: {manifest_version}"
+        )
+    if manifest_version == 2:
+        profile_value = str(manifest.get("profile") or "")
+        if profile_value not in ALLOWED_PROFILES:
+            raise ReleaseManifestError("manifest has an invalid profile")
+        _, metadata_rows, metadata_hash = _load_frozen_snapshot_metadata(
+            store,
+            snapshot_id,
+        )
+        if str(manifest.get("metadata_hash") or "") != metadata_hash:
+            raise ReleaseManifestError(
+                "manifest metadata hash does not match frozen snapshot metadata"
+            )
+        expected_metadata_graph = _metadata_graph_from_rows(
+            snapshot_id,
+            metadata_rows,
+        )
+        for key in (
+            "documents",
+            "source_documents",
+            "snapshot_documents",
+            "revisions",
+            "organizations",
+            "fields",
+            "regions",
+        ):
+            if graph.get(key) != expected_metadata_graph.get(key):
+                raise ReleaseManifestError(
+                    f"manifest graph metadata differs from frozen metadata: {key}"
+                )
+        manifest_edges = graph.get("edges")
+        if not isinstance(manifest_edges, Mapping):
+            raise ReleaseManifestError("manifest graph edges are invalid")
+        for edge_name in METADATA_EDGE_NAMES:
+            if manifest_edges.get(edge_name) != expected_metadata_graph["edges"].get(
+                edge_name
+            ):
+                raise ReleaseManifestError(
+                    f"manifest metadata edges differ from frozen metadata: {edge_name}"
+                )
+        coverage_path = manifest.get("coverage_path")
+        coverage_sha256 = manifest.get("coverage_sha256")
+        if coverage_path:
+            if not coverage_sha256:
+                raise ReleaseManifestError(
+                    "manifest coverage path lacks a coverage hash"
+                )
+            coverage_file = Path(str(coverage_path))
+            if not coverage_file.is_absolute():
+                coverage_file = store.data_dir / coverage_file
+            try:
+                actual_coverage_hash = _sha256_file(coverage_file)
+            except OSError as exc:
+                raise ReleaseManifestError(
+                    f"manifest coverage file is missing: {coverage_path}"
+                ) from exc
+            if actual_coverage_hash != str(coverage_sha256):
+                raise ReleaseManifestError("manifest coverage hash mismatch")
+            if snapshot.get("coverage_sha256") and str(
+                snapshot.get("coverage_sha256")
+            ) != str(coverage_sha256):
+                raise ReleaseManifestError(
+                    "manifest coverage hash does not match snapshot coverage"
+                )
+        elif coverage_sha256:
+            raise ReleaseManifestError(
+                "manifest coverage hash requires a coverage path"
+            )
     provisions_by_revision: dict[str, set[str]] = {}
     passages_by_revision: dict[str, set[str]] = {}
     for row in graph.get("provisions", []):
@@ -704,6 +1005,627 @@ def verify_manifest(store: NationalStore, manifest: Mapping[str, Any]) -> None:
     expected = _expected_counts(graph)
     if expected != manifest.get("expected_counts"):
         raise ReleaseManifestError("manifest expected counts do not match manifest rows")
+
+
+def _manifest_v1_metadata_rows(
+    payload: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    if int(payload.get("manifest_version") or 1) != 1:
+        raise ReleaseManifestError(
+            "migrate-snapshots requires a manifest v1 artifact"
+        )
+    graph = payload.get("graph")
+    if not isinstance(graph, Mapping):
+        raise ReleaseManifestError("manifest v1 is missing graph data")
+    edges = graph.get("edges")
+    if not isinstance(edges, Mapping):
+        raise ReleaseManifestError("manifest v1 is missing edges")
+
+    def _index_rows(
+        rows: Any,
+        key_field: str,
+        label: str,
+    ) -> dict[str, dict[str, Any]]:
+        if not isinstance(rows, list):
+            raise ReleaseManifestError(f"manifest v1 {label} must be a list")
+        indexed: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise ReleaseManifestError(f"manifest v1 {label} entry is invalid")
+            key = str(row.get(key_field) or "")
+            if not key:
+                raise ReleaseManifestError(
+                    f"manifest v1 {label} entry lacks {key_field}"
+                )
+            if key in indexed:
+                raise ReleaseManifestError(
+                    f"manifest v1 has duplicate {label} mapping: {key}"
+                )
+            indexed[key] = dict(row)
+        return indexed
+
+    documents = _index_rows(graph.get("documents", []), "document_id", "documents")
+    revisions = _index_rows(graph.get("revisions", []), "revision_id", "revisions")
+    source_documents = _index_rows(
+        graph.get("source_documents", []),
+        "source_key",
+        "source_documents",
+    )
+    organizations = _index_rows(
+        graph.get("organizations", []),
+        "organ_key",
+        "organizations",
+    )
+    fields = _index_rows(graph.get("fields", []), "field_key", "fields")
+    regions = _index_rows(graph.get("regions", []), "region_key", "regions")
+
+    source_to_documents: dict[str, set[str]] = {}
+    source_map_edges: list[dict[str, Any]] = []
+    for raw_edge in edges.get("source_document_map", []):
+        if not isinstance(raw_edge, Mapping):
+            raise ReleaseManifestError("manifest v1 source mapping edge is invalid")
+        source_key = str(raw_edge.get("source_key") or "")
+        document_id = str(raw_edge.get("document_id") or "")
+        if source_key not in source_documents or document_id not in documents:
+            raise ReleaseManifestError(
+                "manifest v1 source mapping references an unknown identifier"
+            )
+        source_to_documents.setdefault(source_key, set()).add(document_id)
+        source_map_edges.append(dict(raw_edge))
+    if any(len(values) > 1 for values in source_to_documents.values()):
+        raise ReleaseManifestError(
+            "manifest v1 source identifier maps to multiple documents"
+        )
+
+    def _edges_by(
+        name: str,
+        field_name: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for raw_edge in edges.get(name, []):
+            if not isinstance(raw_edge, Mapping):
+                raise ReleaseManifestError(
+                    f"manifest v1 {name} edge is invalid"
+                )
+            key = str(raw_edge.get(field_name) or "")
+            grouped.setdefault(key, []).append(dict(raw_edge))
+        return grouped
+
+    document_organ_edges = _edges_by("document_organization", "document_id")
+    document_field_edges = _edges_by("document_field", "document_id")
+    document_region_edges = _edges_by("document_region", "document_id")
+    revision_organ_edges = _edges_by("revision_organization", "revision_id")
+    revision_field_edges = _edges_by("revision_field", "revision_id")
+    revision_region_edges = _edges_by("revision_region", "revision_id")
+    source_revision_edges = _edges_by(
+        "source_document_revision",
+        "revision_id",
+    )
+
+    entries: list[dict[str, Any]] = []
+    for revision_id in sorted(revisions):
+        revision = revisions[revision_id]
+        document_id = str(revision.get("document_id") or "")
+        if document_id not in documents:
+            raise ReleaseManifestError(
+                f"manifest v1 revision {revision_id} maps to an unknown document"
+            )
+        document = documents[document_id]
+        revision_organs: list[str] = []
+        for edge in revision_organ_edges.get(revision_id, []):
+            organ_key = str(edge.get("organ_key") or "")
+            if organ_key not in organizations:
+                raise ReleaseManifestError(
+                    f"manifest v1 revision {revision_id} maps to an unknown organization"
+                )
+            revision_organs.append(str(organizations[organ_key].get("name") or organ_key))
+        revision_fields: list[str] = []
+        for edge in revision_field_edges.get(revision_id, []):
+            field_key = str(edge.get("field_key") or "")
+            if field_key not in fields:
+                raise ReleaseManifestError(
+                    f"manifest v1 revision {revision_id} maps to an unknown field"
+                )
+            revision_fields.append(str(fields[field_key].get("name") or field_key))
+        revision_regions: list[str] = []
+        for edge in revision_region_edges.get(revision_id, []):
+            region_key = str(edge.get("region_key") or "")
+            if region_key not in regions:
+                raise ReleaseManifestError(
+                    f"manifest v1 revision {revision_id} maps to an unknown region"
+                )
+            revision_regions.append(
+                str(regions[region_key].get("region_code") or "")
+            )
+        document_organs: list[str] = []
+        for edge in document_organ_edges.get(document_id, []):
+            organ_key = str(edge.get("organ_key") or "")
+            if organ_key not in organizations:
+                raise ReleaseManifestError(
+                    f"manifest v1 document {document_id} maps to an unknown organization"
+                )
+            document_organs.append(
+                str(organizations[organ_key].get("name") or organ_key)
+            )
+        document_fields: list[str] = []
+        for edge in document_field_edges.get(document_id, []):
+            field_key = str(edge.get("field_key") or "")
+            if field_key not in fields:
+                raise ReleaseManifestError(
+                    f"manifest v1 document {document_id} maps to an unknown field"
+                )
+            document_fields.append(str(fields[field_key].get("name") or field_key))
+        document_regions: list[dict[str, Any]] = []
+        for edge in document_region_edges.get(document_id, []):
+            region_key = str(edge.get("region_key") or "")
+            if region_key not in regions:
+                raise ReleaseManifestError(
+                    f"manifest v1 document {document_id} maps to an unknown region"
+                )
+            region = regions[region_key]
+            document_regions.append(
+                {
+                    "region_code": str(region.get("region_code") or ""),
+                    "valid_from": str(region.get("valid_from") or ""),
+                    "valid_to": region.get("valid_to"),
+                }
+            )
+
+        source_mappings: list[dict[str, Any]] = []
+        seen_source_keys: set[str] = set()
+        for edge in source_map_edges:
+            if str(edge.get("document_id") or "") != document_id:
+                continue
+            source_key = str(edge.get("source_key") or "")
+            source_row = source_documents[source_key]
+            source_mappings.append(
+                {
+                    "source": str(source_row.get("source") or ""),
+                    "source_id": str(source_row.get("source_id") or ""),
+                    "match_basis": str(edge.get("match_basis") or "recorded"),
+                    "confidence": float(edge.get("confidence") or 1.0),
+                    "link_status": str(edge.get("link_status") or "linked"),
+                }
+            )
+            seen_source_keys.add(source_key)
+        revision_source = str(revision.get("source") or "")
+        revision_source_id = str(revision.get("source_id") or "")
+        revision_source_key = f"{revision_source}:{revision_source_id}"
+        source_revision_keys = {
+            str(edge.get("source_key") or "")
+            for edge in source_revision_edges.get(revision_id, [])
+        }
+        if source_revision_keys and source_revision_keys != {revision_source_key}:
+            raise ReleaseManifestError(
+                f"manifest v1 revision {revision_id} source mapping is ambiguous"
+            )
+        if revision_source_key not in seen_source_keys:
+            if revision_source_key not in source_documents:
+                source_documents[revision_source_key] = {
+                    "source_key": revision_source_key,
+                    "source": revision_source,
+                    "source_id": revision_source_id,
+                }
+            source_mappings.append(
+                {
+                    "source": revision_source,
+                    "source_id": revision_source_id,
+                    "match_basis": "revision_source",
+                    "confidence": 1.0,
+                    "link_status": "linked",
+                }
+            )
+        source_mappings.sort(key=lambda item: (item["source"], item["source_id"]))
+        document_fields.sort()
+        document_organs.sort()
+        document_regions.sort(
+            key=lambda item: (
+                item["region_code"],
+                item["valid_from"],
+                str(item["valid_to"] or ""),
+            )
+        )
+        revision_fields.sort()
+        revision_organs.sort()
+        revision_regions.sort()
+        fields_json = str(revision.get("fields_json") or "[]")
+        organs_json = str(revision.get("organs_json") or "[]")
+        regions_json = str(revision.get("regions_json") or "[]")
+        if not revision_fields and fields_json:
+            revision_fields = _parse_json_list(
+                fields_json,
+                field_name="fields_json",
+            )
+        if not revision_organs and organs_json:
+            revision_organs = _parse_json_list(
+                organs_json,
+                field_name="organs_json",
+            )
+        if not revision_regions and regions_json:
+            revision_regions = _parse_json_list(
+                regions_json,
+                field_name="regions_json",
+            )
+        metadata = {
+            "document_id": document_id,
+            "revision_id": revision_id,
+            "legal_revision_id": str(
+                revision.get("legal_revision_id") or revision_id
+            ),
+            "source": revision_source,
+            "source_id": revision_source_id,
+            "document": {
+                "document_id": document_id,
+                "canonical_number": document.get("canonical_number"),
+                "normalized_number": document.get("normalized_number"),
+                "title": document.get("title") or "",
+                "source_title": document.get("source_title") or "",
+                "issue_date": document.get("issue_date"),
+                "effect_date": document.get("effect_date"),
+                "expire_date": document.get("expire_date"),
+                "doc_group": document.get("doc_group"),
+                "doc_type": document.get("doc_type"),
+                "effect_status": document.get("effect_status"),
+                "jurisdiction": document.get("jurisdiction"),
+                "level": document.get("level"),
+                "current_revision_id": document.get("current_revision_id"),
+                "missing_fields_json": document.get("missing_fields_json") or "[]",
+            },
+            "revision": {
+                "revision_id": revision_id,
+                "document_id": document_id,
+                "source": revision_source,
+                "source_id": revision_source_id,
+                "legal_content_hash": revision.get("legal_content_hash"),
+                "parsed_hash": revision.get("parsed_hash"),
+                "parser_version": revision.get("parser_version"),
+                "document_number": revision.get("document_number"),
+                "title": revision.get("title") or "",
+                "issue_date": revision.get("issue_date"),
+                "effect_date": revision.get("effect_date"),
+                "expire_date": revision.get("expire_date"),
+                "doc_group": revision.get("doc_group"),
+                "doc_type": revision.get("doc_type"),
+                "effect_status": revision.get("effect_status"),
+                "fields": revision_fields,
+                "organs": revision_organs,
+                "regions": revision_regions,
+                "jurisdiction": revision.get("jurisdiction"),
+                "level": revision.get("level"),
+                "object_path": revision.get("object_path"),
+                "parsed_object_path": revision.get("parsed_object_path"),
+                "legal_revision_id": str(
+                    revision.get("legal_revision_id") or revision_id
+                ),
+                "response_hash": revision.get("response_hash"),
+                "is_current": bool(revision.get("is_current")),
+            },
+            "collections": {
+                "organs": document_organs,
+                "fields": document_fields,
+                "regions": document_regions,
+            },
+            "source_mappings": source_mappings,
+            "provenance": {
+                "parser_version": revision.get("parser_version"),
+                "legal_content_hash": revision.get("legal_content_hash"),
+                "parsed_hash": revision.get("parsed_hash"),
+                "response_hash": revision.get("response_hash"),
+                "legal_object_path": revision.get("object_path"),
+                "parsed_object_path": revision.get("parsed_object_path"),
+            },
+            "selected_revision": {
+                "revision_id": revision_id,
+                "legal_revision_id": str(
+                    revision.get("legal_revision_id") or revision_id
+                ),
+                "document_current_revision_id": document.get(
+                    "current_revision_id"
+                ),
+                "active_parsed_revision_id": document.get(
+                    "current_revision_id"
+                ),
+            },
+        }
+        metadata_hash = _sha256_bytes(_canonical_json_bytes(metadata))
+        entries.append(
+            {
+                "revision_id": revision_id,
+                "document_id": document_id,
+                "metadata": metadata,
+                "metadata_hash": metadata_hash,
+            }
+        )
+    if not entries:
+        raise ReleaseManifestError("manifest v1 has no revisions to migrate")
+    return entries
+
+
+def _read_manifest_artifact_files(
+    data_dir: Path,
+    snapshot_id: str,
+) -> tuple[dict[str, Any], str]:
+    release_dir = data_dir / "releases" / snapshot_id
+    manifest_path = release_dir / "manifest.json"
+    sha_path = release_dir / "manifest.sha256"
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        recorded_hash = sha_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ReleaseManifestError(
+            f"manifest files missing for {snapshot_id}"
+        ) from exc
+    actual_hash = _sha256_bytes(manifest_bytes)
+    if actual_hash != recorded_hash:
+        raise ReleaseManifestError(f"manifest hash mismatch for {snapshot_id}")
+    try:
+        payload = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReleaseManifestError(f"manifest JSON invalid for {snapshot_id}") from exc
+    if not isinstance(payload, dict):
+        raise ReleaseManifestError("manifest payload must be an object")
+    return payload, actual_hash
+
+
+def migrate_snapshots_check(data_dir: str | Path) -> dict[str, Any]:
+    base = Path(data_dir).expanduser().resolve()
+    catalog = base / "catalog.sqlite3"
+    if not catalog.is_file():
+        raise ReleaseManifestError(f"catalog database is missing: {catalog}")
+    uri = f"file:{catalog.as_posix()}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    connection.row_factory = sqlite3.Row
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    try:
+        tables = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "snapshots" not in tables:
+            raise ReleaseManifestError("catalog has no snapshots table")
+        snapshot_columns = {
+            str(row["name"])
+            for row in connection.execute("PRAGMA table_info(snapshots)").fetchall()
+        }
+        metadata_table = "snapshot_revision_metadata" in tables
+        snapshots = connection.execute(
+            "SELECT * FROM snapshots ORDER BY created_at, snapshot_id"
+        ).fetchall()
+        for snapshot_row in snapshots:
+            snapshot = dict(snapshot_row)
+            snapshot_id = str(snapshot["snapshot_id"])
+            try:
+                existing_rows: list[dict[str, Any]] = []
+                if metadata_table:
+                    existing_rows = [
+                        dict(row)
+                        for row in connection.execute(
+                            """
+                            SELECT revision_id, metadata_json, metadata_hash
+                            FROM snapshot_revision_metadata
+                            WHERE snapshot_id = ?
+                            ORDER BY revision_id
+                            """,
+                            (snapshot_id,),
+                        ).fetchall()
+                    ]
+                metadata_hash = (
+                    snapshot.get("metadata_hash")
+                    if "metadata_hash" in snapshot_columns
+                    else None
+                )
+                if existing_rows and metadata_hash:
+                    for row in existing_rows:
+                        metadata = json.loads(str(row["metadata_json"]))
+                        computed = _sha256_bytes(_canonical_json_bytes(metadata))
+                        if computed != str(row["metadata_hash"]):
+                            raise ReleaseManifestError(
+                                f"frozen metadata hash mismatch for {row['revision_id']}"
+                            )
+                    entry_hash = _sha256_bytes(
+                        _canonical_json_bytes(
+                            [
+                                {
+                                    "revision_id": str(row["revision_id"]),
+                                    "metadata_hash": str(row["metadata_hash"]),
+                                }
+                                for row in sorted(
+                                    existing_rows,
+                                    key=lambda item: str(item["revision_id"]),
+                                )
+                            ]
+                        )
+                    )
+                    if entry_hash != str(metadata_hash):
+                        raise ReleaseManifestError(
+                            f"snapshot metadata hash mismatch for {snapshot_id}"
+                        )
+                    results.append(
+                        {
+                            "snapshot_id": snapshot_id,
+                            "status": "already_migrated",
+                            "metadata_rows": len(existing_rows),
+                            "metadata_hash": str(metadata_hash),
+                        }
+                    )
+                    continue
+                payload, manifest_hash = _read_manifest_artifact_files(
+                    base,
+                    snapshot_id,
+                )
+                entries = _manifest_v1_metadata_rows(payload)
+                revision_ids = {
+                    str(row["revision_id"])
+                    for row in connection.execute(
+                        "SELECT revision_id FROM snapshot_revisions WHERE snapshot_id = ?",
+                        (snapshot_id,),
+                    ).fetchall()
+                }
+                if revision_ids != {item["revision_id"] for item in entries}:
+                    raise ReleaseManifestError(
+                        "manifest v1 revisions do not match snapshot revisions"
+                    )
+                snapshot_hash = _sha256_bytes(
+                    _canonical_json_bytes(
+                        [
+                            {
+                                "revision_id": item["revision_id"],
+                                "metadata_hash": item["metadata_hash"],
+                            }
+                            for item in sorted(
+                                entries,
+                                key=lambda row: row["revision_id"],
+                            )
+                        ]
+                    )
+                )
+                results.append(
+                    {
+                        "snapshot_id": snapshot_id,
+                        "status": "would_migrate",
+                        "manifest_hash": manifest_hash,
+                        "metadata_rows": len(entries),
+                        "metadata_hash": snapshot_hash,
+                    }
+                )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "snapshot_id": snapshot_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+    finally:
+        connection.close()
+    return {
+        "mode": "check",
+        "data_dir": str(base),
+        "snapshot_count": len(results) + len(errors),
+        "would_migrate": sum(
+            1 for item in results if item["status"] == "would_migrate"
+        ),
+        "already_migrated": sum(
+            1 for item in results if item["status"] == "already_migrated"
+        ),
+        "snapshots": results,
+        "errors": errors,
+        "read_only": True,
+    }
+
+
+def migrate_snapshots(
+    store: NationalStore,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    snapshots = store.list_snapshots()
+    for snapshot in snapshots:
+        snapshot_id = str(snapshot["snapshot_id"])
+        existing_rows = store.list_snapshot_revision_metadata(snapshot_id)
+        try:
+            if existing_rows and snapshot.get("metadata_hash"):
+                for row in existing_rows:
+                    computed = _sha256_bytes(
+                        _canonical_json_bytes(row["metadata"])
+                    )
+                    if computed != str(row["metadata_hash"]):
+                        raise ReleaseManifestError(
+                            f"frozen metadata hash mismatch for {row['revision_id']}"
+                        )
+                entry_hash = _sha256_bytes(
+                    _canonical_json_bytes(
+                        [
+                            {
+                                "revision_id": str(row["revision_id"]),
+                                "metadata_hash": str(row["metadata_hash"]),
+                            }
+                            for row in sorted(
+                                existing_rows,
+                                key=lambda item: str(item["revision_id"]),
+                            )
+                        ]
+                    )
+                )
+                if entry_hash != str(snapshot.get("metadata_hash")):
+                    raise ReleaseManifestError(
+                        f"snapshot metadata hash mismatch for {snapshot_id}"
+                    )
+                results.append(
+                    {
+                        "snapshot_id": snapshot_id,
+                        "status": "already_migrated",
+                        "metadata_rows": len(existing_rows),
+                        "metadata_hash": entry_hash,
+                    }
+                )
+                continue
+            payload, manifest_hash = _read_manifest_artifact_files(
+                store.data_dir,
+                snapshot_id,
+            )
+            entries = _manifest_v1_metadata_rows(payload)
+            revision_ids = set(store.list_snapshot_revisions(snapshot_id))
+            if revision_ids != {item["revision_id"] for item in entries}:
+                raise ReleaseManifestError(
+                    "manifest v1 revisions do not match snapshot revisions"
+                )
+            snapshot_hash = store.save_snapshot_metadata_rows(
+                snapshot_id,
+                entries,
+                now=now,
+            )
+            profile = str(payload.get("profile") or "fulltext")
+            vector_index = (
+                dict(payload.get("vector_index") or {})
+                if profile == "hybrid"
+                else {}
+            )
+            if vector_index:
+                store.pin_snapshot_vector_config(
+                    snapshot_id,
+                    profile=profile,
+                    index_name=str(vector_index.get("index_name") or ""),
+                    model_name=str(vector_index.get("model_name") or ""),
+                    model_version=str(vector_index.get("model_version") or ""),
+                    preprocessing=str(vector_index.get("preprocessing") or ""),
+                    dimensions=int(vector_index.get("dimensions") or 0),
+                    chunking_version=str(vector_index.get("chunking_version") or ""),
+                )
+            else:
+                store.pin_snapshot_vector_config(
+                    snapshot_id,
+                    profile=profile,
+                    index_name=None,
+                    model_name=None,
+                    model_version=None,
+                    preprocessing=None,
+                    dimensions=None,
+                    chunking_version=None,
+                )
+            results.append(
+                {
+                    "snapshot_id": snapshot_id,
+                    "status": "migrated",
+                    "manifest_hash": manifest_hash,
+                    "metadata_rows": len(entries),
+                    "metadata_hash": snapshot_hash,
+                }
+            )
+        except Exception as exc:
+            raise ReleaseManifestError(
+                f"migrate snapshot {snapshot_id} failed: {exc}"
+            ) from exc
+    return {
+        "migrated": sum(1 for item in results if item["status"] == "migrated"),
+        "already_migrated": sum(
+            1 for item in results if item["status"] == "already_migrated"
+        ),
+        "snapshots": results,
+    }
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -811,6 +1733,39 @@ def publish(
     try:
         publisher = GraphPublisher(driver, effective_store_id)
         publisher.verify_store_identity()
+        manifest_path_on_disk = store.releases_dir / snapshot_id / "manifest.json"
+        sha_path_on_disk = store.releases_dir / snapshot_id / "manifest.sha256"
+        published_artifact_exists = (
+            manifest_path_on_disk.is_file() and sha_path_on_disk.is_file()
+        )
+        if str(snapshot.get("status") or "") == "ready" and published_artifact_exists:
+            artifact = load_manifest(store, snapshot_id)
+            payload = artifact.payload
+            if str(payload.get("snapshot_id") or "") != snapshot_id:
+                raise ReleaseManifestError(
+                    "published manifest snapshot id does not match snapshot"
+                )
+            manifest_profile = str(payload.get("profile") or "fulltext")
+            if manifest_profile != profile:
+                raise ReleaseManifestError(
+                    "published snapshot manifest profile differs from requested profile"
+                )
+            manifest_revision_ids = {
+                str(row["revision_id"]) for row in payload.get("revisions", [])
+            }
+            if manifest_revision_ids != set(store.list_snapshot_revisions(snapshot_id)):
+                raise ReleaseManifestError(
+                    "published manifest revisions do not match snapshot revisions"
+                )
+            verify_manifest(store, payload)
+            report = publisher.publish_manifest(
+                payload,
+                artifact.manifest_hash,
+                profile=profile,
+                interrupt_after=interrupt_after,
+                now=now,
+            )
+            return dataclasses.replace(report, manifest_path=str(artifact.path))
         manifest = build_manifest(store, snapshot_id, profile=profile)
         verify_manifest(store, manifest)
         artifact = write_manifest(store, manifest)
@@ -836,10 +1791,147 @@ def publish(
             coverage_path=snapshot.get("coverage_path"),
             now=now,
         )
+        if profile == "hybrid":
+            vector_index = dict(manifest.get("vector_index") or {})
+            store.pin_snapshot_vector_config(
+                snapshot_id,
+                profile="hybrid",
+                index_name=str(vector_index.get("index_name") or ""),
+                model_name=str(vector_index.get("model_name") or ""),
+                model_version=str(vector_index.get("model_version") or ""),
+                preprocessing=str(vector_index.get("preprocessing") or ""),
+                dimensions=int(vector_index.get("dimensions") or 0),
+                chunking_version=str(vector_index.get("chunking_version") or ""),
+            )
+        else:
+            store.pin_snapshot_vector_config(
+                snapshot_id,
+                profile="fulltext",
+                index_name=None,
+                model_name=None,
+                model_version=None,
+                preprocessing=None,
+                dimensions=None,
+                chunking_version=None,
+            )
         return dataclasses.replace(report, manifest_path=str(artifact.path))
     finally:
         if owned_driver:
             driver.close()
+
+
+def activate_snapshot(
+    store: NationalStore,
+    snapshot_id: str,
+    *,
+    driver: Any = None,
+    store_id: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    snapshot = store.get_snapshot(snapshot_id)
+    if snapshot is None:
+        raise ReleaseManifestError(f"unknown snapshot: {snapshot_id}")
+    if str(snapshot.get("status") or "") != "ready":
+        raise ReleaseManifestError(
+            f"snapshot is not ready for activation: {snapshot_id}"
+        )
+    artifact = load_manifest(store, snapshot_id)
+    manifest = artifact.payload
+    if str(manifest.get("snapshot_id") or "") != snapshot_id:
+        raise ReleaseManifestError(
+            "manifest snapshot id does not match activation target"
+        )
+    manifest_revision_ids = {
+        str(row.get("revision_id") or "") for row in manifest.get("revisions", [])
+    }
+    if manifest_revision_ids != set(store.list_snapshot_revisions(snapshot_id)):
+        raise ReleaseManifestError(
+            "manifest revisions do not match activation target revisions"
+        )
+    verify_manifest(store, manifest)
+    coverage_path = snapshot.get("coverage_path")
+    if not coverage_path:
+        raise ReleaseManifestError(
+            f"snapshot coverage is missing for activation: {snapshot_id}"
+        )
+    coverage_file = Path(str(coverage_path))
+    if not coverage_file.is_absolute():
+        coverage_file = store.data_dir / coverage_file
+    try:
+        coverage_hash = _sha256_file(coverage_file)
+    except OSError as exc:
+        raise ReleaseManifestError(
+            f"snapshot coverage file is missing: {coverage_path}"
+        ) from exc
+    expected_coverage_hash = snapshot.get("coverage_sha256") or manifest.get(
+        "coverage_sha256"
+    )
+    if expected_coverage_hash and coverage_hash != str(expected_coverage_hash):
+        raise ReleaseManifestError("snapshot coverage hash mismatch before activation")
+
+    owned_driver = False
+    if driver is None:
+        config = load_national_config()
+        if store_id is not None and store_id != config.store_id:
+            raise GraphConfigError("store_id does not match NATIONAL_STORE_ID")
+        effective_store_id = config.store_id
+        driver = config.create_driver()
+        owned_driver = True
+    else:
+        effective_store_id = str(
+            store_id or os.environ.get("NATIONAL_STORE_ID", "")
+        ).strip()
+        if not effective_store_id:
+            raise GraphConfigError("store_id is required when driver is supplied")
+    try:
+        publisher = GraphPublisher(driver, effective_store_id)
+        publisher.verify_store_identity()
+        from legal_scraper.national.graph import assert_snapshot_ready
+
+        state = assert_snapshot_ready(driver, snapshot_id)
+        if str(state.get("manifest_hash") or "") != artifact.manifest_hash:
+            raise ReleaseManifestError(
+                "published graph manifest hash does not match activation target"
+            )
+        profile = str(manifest.get("profile") or "fulltext")
+        if str(state.get("profile") or "") != profile:
+            raise ReleaseManifestError(
+                "published graph profile does not match activation target"
+            )
+        vector_index = (
+            dict(manifest.get("vector_index") or {})
+            if profile == "hybrid"
+            else None
+        )
+        with publisher._session() as session:
+            publisher._verify_snapshot_counts(
+                session,
+                snapshot_id,
+                dict(manifest.get("expected_counts") or {}),
+            )
+            indexes = publisher._ensure_and_verify_indexes(
+                session,
+                profile,
+                vector_index,
+            )
+        publisher.verify_store_identity()
+    finally:
+        if owned_driver:
+            driver.close()
+    result = store.set_active_snapshot(
+        snapshot_id,
+        manifest_hash=artifact.manifest_hash,
+        now=now,
+    )
+    result.update(
+        {
+            "status": "ready",
+            "manifest_hash": artifact.manifest_hash,
+            "coverage_sha256": coverage_hash,
+            "indexes": indexes,
+        }
+    )
+    return result
 
 
 def create_backup(

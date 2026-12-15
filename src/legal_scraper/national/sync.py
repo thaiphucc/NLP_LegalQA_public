@@ -10,6 +10,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from legal_scraper.national.catalog import (
@@ -1168,6 +1169,133 @@ def create_snapshot_from_store(
     return effective_id, revision_ids
 
 
+def _comparable_coverage(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for key in (
+        "generated_at",
+        "run_id",
+        "sync_rounds",
+        "last_successful_sync",
+    ):
+        payload.pop(key, None)
+    stages = payload.get("stages")
+    if isinstance(stages, dict):
+        stages.pop("publish", None)
+    partitions = payload.get("partitions")
+    if isinstance(partitions, list):
+        for partition in partitions:
+            if isinstance(partition, dict):
+                partition.pop("run_id", None)
+                partition.pop("updated_at", None)
+    return payload
+
+
+def _snapshot_coverage_matches(
+    store: NationalStore,
+    snapshot: Mapping[str, Any],
+    coverage_path: str | None,
+) -> bool:
+    current_path: Path | None = None
+    if coverage_path:
+        current_path = Path(str(coverage_path))
+        if not current_path.is_absolute():
+            current_path = store.data_dir / current_path
+        if not current_path.is_file():
+            return False
+    snapshot_coverage = snapshot.get("coverage_path")
+    snapshot_path: Path | None = None
+    if snapshot_coverage:
+        snapshot_path = Path(str(snapshot_coverage))
+        if not snapshot_path.is_absolute():
+            snapshot_path = store.data_dir / snapshot_path
+        if not snapshot_path.is_file():
+            return False
+    if current_path is None or snapshot_path is None:
+        return current_path is None and snapshot_path is None
+    current_payload = _comparable_coverage(current_path)
+    snapshot_payload = _comparable_coverage(snapshot_path)
+    return (
+        current_payload is not None
+        and snapshot_payload is not None
+        and current_payload == snapshot_payload
+    )
+
+
+def _snapshot_reusable(
+    store: NationalStore,
+    candidate: Mapping[str, Any],
+    *,
+    current_revision_ids: Sequence[str],
+    current_metadata_hash: str,
+    coverage_path: str | None,
+    profile: str,
+    require_ready_profile: bool,
+) -> bool:
+    candidate_id = str(candidate.get("snapshot_id") or "")
+    if not candidate_id:
+        return False
+    if set(store.list_snapshot_revisions(candidate_id)) != set(current_revision_ids):
+        return False
+    if str(candidate.get("metadata_hash") or "") != current_metadata_hash:
+        return False
+    candidate_profile = candidate.get("profile")
+    if require_ready_profile:
+        if str(candidate_profile or "") != profile:
+            return False
+    elif candidate_profile not in (None, profile):
+        return False
+    if not _snapshot_coverage_matches(store, candidate, coverage_path):
+        return False
+    if profile == "hybrid":
+        from legal_scraper.national.vectors import embedding_spec_from_env
+
+        expected = embedding_spec_from_env()
+        pinned = {
+            "vector_index_name": str(candidate.get("vector_index_name") or ""),
+            "vector_model_name": str(candidate.get("vector_model_name") or ""),
+            "vector_model_version": str(candidate.get("vector_model_version") or ""),
+            "vector_preprocessing": str(candidate.get("vector_preprocessing") or ""),
+            "vector_dimensions": candidate.get("vector_dimensions"),
+            "vector_chunking_version": str(
+                candidate.get("vector_chunking_version") or ""
+            ),
+        }
+        has_any = any(
+            value not in (None, "") for value in pinned.values()
+        )
+        if has_any and (
+            pinned["vector_index_name"] != expected.index_name
+            or pinned["vector_model_name"] != expected.model_name
+            or pinned["vector_model_version"] != expected.model_version
+            or pinned["vector_preprocessing"] != expected.preprocessing
+            or int(pinned["vector_dimensions"] or 0) != int(expected.dimensions)
+            or pinned["vector_chunking_version"] != expected.chunking_signature
+        ):
+            return False
+    return True
+
+
+def _activate_if_published(
+    store: NationalStore,
+    snapshot_id: str,
+    *,
+    now: datetime | None,
+) -> dict[str, Any] | None:
+    manifest_file = store.releases_dir / snapshot_id / "manifest.json"
+    if not manifest_file.is_file():
+        return None
+    if store.get_active_snapshot_id() == snapshot_id:
+        return None
+    from legal_scraper.national.release import activate_snapshot as release_activate
+
+    return release_activate(store, snapshot_id, now=now)
+
+
 def _publish_summary(report: Any) -> dict[str, Any]:
     keys = (
         "snapshot_id",
@@ -1753,24 +1881,24 @@ def run_sync_plan(
                         {"task_id": "publish", "error": "no_parsed_revisions"}
                     )
                 else:
-                    ready_snapshots = store.list_snapshots("ready")
-                    latest_ready = ready_snapshots[-1] if ready_snapshots else None
-                    latest_ready_coverage = (
-                        str(latest_ready.get("coverage_path") or "")
-                        if latest_ready is not None
-                        else ""
+                    current_metadata_hash = (
+                        store.current_snapshot_metadata_hash(current_ids)
                     )
-                    coverage_valid = bool(
-                        latest_ready_coverage
-                        and (store.data_dir / latest_ready_coverage).is_file()
+                    ready_snapshots = store.list_snapshots("ready")
+                    latest_ready = (
+                        ready_snapshots[-1] if ready_snapshots else None
                     )
                     if (
                         latest_ready is not None
-                        and coverage_valid
-                        and set(
-                            store.list_snapshot_revisions(str(latest_ready["snapshot_id"]))
+                        and _snapshot_reusable(
+                            store,
+                            latest_ready,
+                            current_revision_ids=current_ids,
+                            current_metadata_hash=current_metadata_hash,
+                            coverage_path=latest_coverage_path,
+                            profile=profile,
+                            require_ready_profile=True,
                         )
-                        == set(current_ids)
                     ):
                         resolved_snapshot_id = str(latest_ready["snapshot_id"])
                         publish_summary = {
@@ -1779,26 +1907,35 @@ def run_sync_plan(
                             "reason": "snapshot_up_to_date",
                             "profile": profile,
                         }
+                        activation = _activate_if_published(
+                            store,
+                            resolved_snapshot_id,
+                            now=now,
+                        )
+                        if activation is not None:
+                            publish_summary["activation"] = activation
                     else:
                         reusable: list[dict[str, Any]] = []
                         for candidate in store.list_snapshots():
-                            if candidate.get("status") not in {"pending", "publishing"}:
+                            if candidate.get("status") not in {
+                                "pending",
+                                "publishing",
+                            }:
                                 continue
-                            candidate_id = str(candidate["snapshot_id"])
-                            if (
-                                set(store.list_snapshot_revisions(candidate_id))
-                                == set(current_ids)
+                            if _snapshot_reusable(
+                                store,
+                                candidate,
+                                current_revision_ids=current_ids,
+                                current_metadata_hash=current_metadata_hash,
+                                coverage_path=latest_coverage_path,
+                                profile=profile,
+                                require_ready_profile=False,
                             ):
                                 reusable.append(candidate)
                         if reusable:
-                            resolved_snapshot_id = str(reusable[-1]["snapshot_id"])
-                            if latest_coverage_path:
-                                store.update_snapshot_status(
-                                    resolved_snapshot_id,
-                                    "pending",
-                                    coverage_path=latest_coverage_path,
-                                    now=now,
-                                )
+                            resolved_snapshot_id = str(
+                                reusable[-1]["snapshot_id"]
+                            )
                         else:
                             resolved_snapshot_id, _ = create_snapshot_from_store(
                                 store,
@@ -1845,10 +1982,28 @@ def run_sync_plan(
                             "ready",
                             now=now,
                         )
+                        if profile == "fulltext":
+                            store.pin_snapshot_vector_config(
+                                resolved_snapshot_id,
+                                profile="fulltext",
+                                index_name=None,
+                                model_name=None,
+                                model_version=None,
+                                preprocessing=None,
+                                dimensions=None,
+                                chunking_version=None,
+                            )
                         store.mark_published_for_snapshot(
                             resolved_snapshot_id,
                             now=now,
                         )
+                        activation = _activate_if_published(
+                            store,
+                            resolved_snapshot_id,
+                            now=now,
+                        )
+                        if activation is not None:
+                            publish_summary["activation"] = activation
         if blocked:
             status = "blocked"
             run_error: str | None = "source_blocked"

@@ -159,6 +159,15 @@ def classify_intent(query: str) -> str:
 
 
 def latest_ready_snapshot(store: NationalStore) -> str | None:
+    getter = getattr(store, "get_active_snapshot_id", None)
+    if callable(getter):
+        active = getter()
+        if not active:
+            return None
+        snapshot = store.get_snapshot(str(active))
+        if snapshot is None or snapshot.get("status") != "ready":
+            return None
+        return str(active)
     snapshots = store.list_snapshots(status="ready")
     if not snapshots:
         return None

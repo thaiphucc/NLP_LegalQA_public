@@ -377,14 +377,14 @@ class Neo4jSearchBackend:
         rows = self._query(
             snapshot_id,
             """
-            MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(r:Revision)
-                  <-[:HAS_REVISION]-(d:Document)
-            WHERE d.normalized_number IN $numbers
-            RETURN DISTINCT d.document_id AS document_id,
-                   coalesce(d.canonical_number, r.document_number) AS canonical_number,
-                   d.normalized_number AS normalized_number,
-                   coalesce(d.title, r.title, '') AS title,
-                   coalesce(r.jurisdiction, d.jurisdiction) AS jurisdiction
+            MATCH (s:Snapshot {snapshot_id: $snapshot_id})
+                  -[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument)
+            WHERE sd.normalized_number IN $numbers
+            RETURN DISTINCT sd.document_id AS document_id,
+                   coalesce(sd.canonical_number, sd.document_number) AS canonical_number,
+                   sd.normalized_number AS normalized_number,
+                   coalesce(sd.title, '') AS title,
+                   sd.jurisdiction AS jurisdiction
             ORDER BY document_id
             """,
             numbers=list(normalized_numbers),
@@ -405,14 +405,14 @@ class Neo4jSearchBackend:
                p.span_id AS span_id,
                p.revision_id AS revision_id,
                p.document_id AS document_id,
-               coalesce(p.source, r.source) AS source,
-               coalesce(p.source_id, r.source_id) AS source_id,
-               coalesce(r.document_number, d.canonical_number) AS document_number,
-               coalesce(r.title, d.title, '') AS title,
-               coalesce(r.organs_json, '[]') AS organs_json,
-               coalesce(r.fields_json, '[]') AS fields_json,
-               coalesce(r.regions_json, '[]') AS regions_json,
-               coalesce(r.jurisdiction, d.jurisdiction) AS jurisdiction,
+               coalesce(p.source, sd.source) AS source,
+               coalesce(p.source_id, sd.source_id) AS source_id,
+               coalesce(sd.document_number, sd.canonical_number) AS document_number,
+               coalesce(sd.title, '') AS title,
+               coalesce(sd.organs_json, '[]') AS organs_json,
+               coalesce(sd.fields_json, '[]') AS fields_json,
+               coalesce(sd.regions_json, '[]') AS regions_json,
+               sd.jurisdiction AS jurisdiction,
                coalesce(p.section_id, '') AS section_id,
                coalesce(p.structural_path, '') AS structural_path,
                coalesce(p.kind, '') AS kind,
@@ -424,12 +424,12 @@ class Neo4jSearchBackend:
                p.table_title AS table_title,
                coalesce(p.table_units_json, '[]') AS table_units_json,
                coalesce(p.review_required, false) AS review_required,
-               coalesce(p.legal_content_hash, r.legal_content_hash) AS legal_content_hash
+               coalesce(p.legal_content_hash, sd.legal_content_hash) AS legal_content_hash
     """
 
     _PASSAGE_MATCH = """
         MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(r:Revision)
-        MATCH (r)<-[:HAS_REVISION]-(d:Document)
+        MATCH (s)-[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument {revision_id: r.revision_id})
         MATCH (r)-[:HAS_PROVISION]->(pr:Provision)-[:HAS_PASSAGE]->(p:Passage)
     """
 
@@ -447,7 +447,7 @@ class Neo4jSearchBackend:
         if not document_ids:
             return []
         query = self._PASSAGE_MATCH + """
-            WHERE r.document_id IN $document_ids
+            WHERE sd.document_id IN $document_ids
               AND ($article IS NULL OR p.structural_path CONTAINS ('/article:' + $article + '/')
                    OR p.structural_path ENDS WITH ('/article:' + $article)
                    OR p.structural_path CONTAINS ('/article:' + $article + '#'))
@@ -486,7 +486,7 @@ class Neo4jSearchBackend:
             CALL db.index.fulltext.queryNodes('national_passage_fulltext', $query, {limit: 1000})
             YIELD node AS p, score
         """ + self._PASSAGE_MATCH + """
-            WHERE ($document_ids IS NULL OR r.document_id IN $document_ids)
+            WHERE ($document_ids IS NULL OR sd.document_id IN $document_ids)
         """ + self._PASSAGE_RETURN + """,
                    score AS score
             ORDER BY score DESC, p.passage_id
@@ -570,9 +570,11 @@ class Neo4jSearchBackend:
             MATCH (s:Snapshot {snapshot_id: $snapshot_id})
             RETURN s.profile AS profile,
                    s.vector_index_name AS index_name,
+                   s.vector_model_name AS model_name,
                    s.vector_model_version AS model_version,
                    s.vector_preprocessing AS preprocessing,
-                   s.vector_dimensions AS dimensions
+                   s.vector_dimensions AS dimensions,
+                   s.vector_chunking_version AS chunking_version
             """,
         )
         if not rows:
@@ -584,9 +586,11 @@ class Neo4jSearchBackend:
             )
         expected = {
             "index_name": state.get("index_name"),
+            "model_name": state.get("model_name"),
             "model_version": state.get("model_version"),
             "preprocessing": state.get("preprocessing"),
             "dimensions": state.get("dimensions"),
+            "chunking_version": state.get("chunking_version"),
         }
         if any(value in (None, "") for value in expected.values()):
             raise VectorIndexNotReadyError(
@@ -595,9 +599,11 @@ class Neo4jSearchBackend:
         if spec is not None:
             if (
                 str(expected["index_name"]) != spec.index_name
+                or str(expected["model_name"]) != spec.model_name
                 or str(expected["model_version"]) != spec.model_version
                 or str(expected["preprocessing"]) != spec.preprocessing
                 or int(expected["dimensions"]) != int(spec.dimensions)
+                or str(expected["chunking_version"]) != spec.chunking_signature
             ):
                 raise VectorIndexNotReadyError(
                     "hybrid embedding spec does not match the published snapshot"
@@ -635,19 +641,24 @@ class Neo4jSearchBackend:
             YIELD node AS c, score
             MATCH (c)<-[:HAS_CHUNK]-(p:Passage)
             MATCH (s:Snapshot {snapshot_id: $snapshot_id})-[:CONTAINS]->(r:Revision)
-            MATCH (r)<-[:HAS_REVISION]-(d:Document)
+            MATCH (s)-[:HAS_SNAPSHOT_DOCUMENT]->(sd:SnapshotDocument {revision_id: r.revision_id})
             MATCH (r)-[:HAS_PROVISION]->(pr:Provision)-[:HAS_PASSAGE]->(p)
             WHERE p.revision_id = c.revision_id
               AND s.profile = 'hybrid'
+              AND s.vector_index_name = $index_name
+              AND c.model_version = s.vector_model_version
+              AND c.preprocessing = s.vector_preprocessing
+              AND c.dimensions = s.vector_dimensions
+              AND c.chunking_version = s.vector_chunking_version
               AND (
                 $model_version IS NULL
                 OR (
-                  c.model_version = $model_version
-                  AND c.preprocessing = $preprocessing
-                  AND c.dimensions = $dimensions
+                  s.vector_model_version = $model_version
+                  AND s.vector_preprocessing = $preprocessing
+                  AND s.vector_dimensions = $dimensions
                 )
               )
-              AND ($document_ids IS NULL OR r.document_id IN $document_ids)
+              AND ($document_ids IS NULL OR sd.document_id IN $document_ids)
             """
             + self._PASSAGE_RETURN
             + """,
@@ -863,25 +874,31 @@ def _resolve_hybrid_runtime(
             f"hybrid search is not ready for snapshot {snapshot_id}: backend lacks vector search"
         )
     record = None
-    if store is not None and hasattr(store, "get_snapshot_vector_index"):
-        record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+    if store is not None:
+        pinned_getter = getattr(store, "get_pinned_snapshot_vector_index", None)
+        if callable(pinned_getter):
+            record = pinned_getter(snapshot_id)
+        elif hasattr(store, "get_snapshot_vector_index"):
+            record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
     provider_spec = getattr(provider, "spec", None) if provider is not None else None
     effective_spec = spec or provider_spec
     if effective_spec is None and record is not None:
         effective_spec = embedding_spec_from_index_record(record)
     if effective_spec is None:
         effective_spec = embedding_spec_from_env()
-    if store is not None and hasattr(store, "get_snapshot_vector_index") and record is None:
+    if store is not None and record is None:
         raise VectorIndexNotReadyError(
             f"hybrid index is not ready for snapshot {snapshot_id}: missing vector metadata"
         )
     if record is not None:
         recorded = embedding_spec_from_index_record(record)
         if (
-            recorded.model_version != effective_spec.model_version
+            recorded.model_name != effective_spec.model_name
+            or recorded.model_version != effective_spec.model_version
             or recorded.preprocessing != effective_spec.preprocessing
             or int(recorded.dimensions) != int(effective_spec.dimensions)
             or recorded.index_name != effective_spec.index_name
+            or recorded.chunking_signature != effective_spec.chunking_signature
         ):
             raise VectorIndexNotReadyError(
                 "hybrid embedding spec does not match the snapshot vector index"
