@@ -258,6 +258,7 @@ def _duplicate_documents(
     document_id: str | None,
     jurisdiction: str | None,
     coverage: dict[str, Any],
+    mode: str = "lookup",
 ) -> tuple[list[Evidence] | None, Answer | None]:
     if document_id:
         return evidence, None
@@ -335,7 +336,7 @@ def _duplicate_documents(
             return filtered, None
     return None, _reply(
         snapshot_id=snapshot_id,
-        mode="lookup",
+        mode=mode,
         status="needs_clarification",
         reason="duplicate_document_number",
         coverage=coverage,
@@ -458,9 +459,23 @@ def _answer_applicability(
         store=store,
         document_id=question.document_id,
     )
-    usable = _usable_evidence(evidence)
+    filtered, clarification = _duplicate_documents(
+        store=store,
+        backend=backend,
+        snapshot_id=snapshot_id,
+        query=query,
+        evidence=evidence,
+        document_id=question.document_id,
+        jurisdiction=question.jurisdiction,
+        coverage=coverage,
+        mode="applicability",
+    )
+    if clarification is not None:
+        return clarification
+    assert filtered is not None
+    usable = _usable_evidence(filtered)
     if not usable:
-        if evidence:
+        if filtered:
             return _reply(
                 snapshot_id=snapshot_id,
                 mode="applicability",
@@ -475,23 +490,43 @@ def _answer_applicability(
             reason="no_evidence_in_snapshot",
             coverage=coverage,
         )
-    local_context = any(item.regions or item.jurisdiction for item in usable)
-    if local_context and not question.jurisdiction:
+    from legal_scraper.national.applicability import resolve_applicability
+
+    decision = resolve_applicability(
+        question,
+        filtered,
+        store=store,
+        snapshot_id=snapshot_id,
+    )
+    if decision.status == "needs_clarification":
         return _reply(
             snapshot_id=snapshot_id,
             mode="applicability",
             status="needs_clarification",
-            reason="missing_required_fields",
+            reason=decision.reason,
             coverage=coverage,
-            answer="Văn bản có phạm vi địa bàn; vui lòng cung cấp địa bàn áp dụng.",
-            missing_fields=("jurisdiction",),
+            answer=decision.answer,
+            missing_fields=decision.missing_fields,
+        )
+    if decision.status == "answered":
+        return _reply(
+            snapshot_id=snapshot_id,
+            mode="applicability",
+            status="answered",
+            reason=decision.reason,
+            coverage=coverage,
+            answer=decision.answer,
+            citations=decision.citations,
         )
     return _reply(
         snapshot_id=snapshot_id,
         mode="applicability",
         status="insufficient_evidence",
-        reason="applicability_rules_not_reviewed",
+        reason=decision.reason,
         coverage=coverage,
+        answer=decision.answer,
+        citations=(),
+        missing_fields=decision.missing_fields,
     )
 
 

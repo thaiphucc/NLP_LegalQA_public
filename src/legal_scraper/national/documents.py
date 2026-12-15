@@ -683,6 +683,14 @@ def store_document(
         object_path=legal_relative,
         now=timestamp,
     )
+    if revision_result.get("created_new"):
+        store.invalidate_review_dependencies(
+            document_id=document_id,
+            revision_id=str(revision_result["revision_id"]),
+            target_document_number=document.document_number,
+            reason="source_or_relation_changed",
+            now=timestamp,
+        )
     fetch_status, fetch_reason = _fetch_status(document)
     store.upsert_source_record_from_document(
         document,
