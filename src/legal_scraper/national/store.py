@@ -3639,6 +3639,57 @@ class NationalStore:
                 (json.dumps(payload, ensure_ascii=False, sort_keys=True), timestamp),
             )
 
+    def renew_sync_writer(
+        self,
+        writer_id: str,
+        *,
+        now: datetime | None = None,
+        lease_seconds: int = 3600,
+    ) -> str:
+        cleaned = str(writer_id).strip()
+        if not cleaned:
+            raise ValueError("writer_id must be non-empty")
+        if lease_seconds < 1:
+            raise ValueError("lease_seconds must be >= 1")
+        base = now or datetime.now(timezone.utc)
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=timezone.utc)
+        base = base.astimezone(timezone.utc)
+        timestamp = base.isoformat()
+        expires_at = (base + timedelta(seconds=lease_seconds)).isoformat()
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT value_json FROM sync_state WHERE key = 'writer_lock'"
+            ).fetchone()
+            if row is None:
+                raise SyncWriterBusyError("no active sync writer lease")
+            try:
+                current = json.loads(str(row["value_json"]))
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid sync writer lock state") from exc
+            if current.get("writer_id") != cleaned:
+                raise SyncWriterBusyError(
+                    f"sync writer lease is held by {current.get('writer_id')}"
+                )
+            current_expiry = str(current.get("expires_at") or "")
+            if not current_expiry or current_expiry <= timestamp:
+                raise SyncWriterBusyError("sync writer lease has expired")
+            payload = {
+                "writer_id": cleaned,
+                "acquired_at": current.get("acquired_at", timestamp),
+                "expires_at": expires_at,
+                "renewed_at": timestamp,
+            }
+            connection.execute(
+                """
+                UPDATE sync_state
+                SET value_json = ?, updated_at = ?
+                WHERE key = 'writer_lock'
+                """,
+                (json.dumps(payload, ensure_ascii=False, sort_keys=True), timestamp),
+            )
+        return expires_at
+
     def release_sync_writer(self, writer_id: str, *, now: datetime | None = None) -> bool:
         del now
         with self.transaction() as connection:

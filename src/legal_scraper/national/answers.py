@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
@@ -117,7 +117,7 @@ class Question:
     jurisdiction: str | None = None
     document_id: str | None = None
     snapshot_id: str | None = None
-    retrieval_mode: str = "fulltext"
+    retrieval_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -767,8 +767,17 @@ def _answer_impl(
         raise AnswerError("query must be non-empty")
     if question.mode not in {"lookup", "applicability"}:
         raise AnswerError("mode must be lookup or applicability")
-    if question.retrieval_mode not in {"fulltext", "hybrid"}:
+    if question.retrieval_mode is not None and question.retrieval_mode not in {
+        "fulltext",
+        "hybrid",
+    }:
         raise AnswerError("retrieval_mode must be fulltext or hybrid")
+    if question.retrieval_mode is None:
+        hybrid_record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+        question = replace(
+            question,
+            retrieval_mode="hybrid" if hybrid_record is not None else "fulltext",
+        )
     coverage = _coverage_limits(store, snapshot_id)
     intent = classify_intent(query)
     if question.mode == "lookup":

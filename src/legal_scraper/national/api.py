@@ -39,7 +39,7 @@ class QuestionRequest(BaseModel):
     as_of: date | None = None
     jurisdiction: str | None = Field(default=None, max_length=200)
     document_id: str | None = Field(default=None, max_length=200)
-    retrieval_mode: Literal["fulltext", "hybrid"] = "fulltext"
+    retrieval_mode: Literal["fulltext", "hybrid"] | None = None
 
     @field_validator("query")
     @classmethod

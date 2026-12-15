@@ -8,7 +8,7 @@ import logging
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
@@ -19,7 +19,7 @@ from legal_scraper.national.store import NationalStore
 logger = logging.getLogger(__name__)
 
 VECTOR_MODEL_NAME = "bkai-foundation-models/vietnamese-bi-encoder"
-VECTOR_MODEL_VERSION = "bkai-vietnamese-bi-encoder@main"
+VECTOR_MODEL_VERSION = "main"
 VECTOR_PREPROCESSING = "vi-pyvi-tokenize-v1"
 VECTOR_DIMENSIONS = 768
 VECTOR_INDEX_NAME = "national_passage_embedding"
@@ -181,7 +181,19 @@ def embedding_spec_from_index_record(record: Mapping[str, Any]) -> EmbeddingSpec
     )
 
 
-def _resolve_local_model_path(spec: EmbeddingSpec, model_path: str | Path | None) -> Path:
+def _is_mutable_model_version(version: str) -> bool:
+    cleaned = str(version or "").strip().casefold()
+    if cleaned in {"", "main", "master", "latest", "head"}:
+        return True
+    if "@" in cleaned:
+        return cleaned.rsplit("@", 1)[1] in {"", "main", "master", "latest", "head"}
+    return False
+
+
+def _resolve_local_model(
+    spec: EmbeddingSpec,
+    model_path: str | Path | None,
+) -> tuple[Path, str]:
     explicit = model_path or os.environ.get("NATIONAL_VECTOR_MODEL_PATH")
     if explicit:
         path = Path(explicit).expanduser().resolve()
@@ -193,7 +205,11 @@ def _resolve_local_model_path(spec: EmbeddingSpec, model_path: str | Path | None
             raise VectorIndexNotReadyError(
                 f"local embedding model directory lacks config.json: {path}"
             )
-        return path
+        if _is_mutable_model_version(spec.model_version):
+            raise VectorIndexNotReadyError(
+                "local embedding model directory requires an explicit immutable model_version"
+            )
+        return path, spec.model_version
     hf_hub_cache = os.environ.get("HUGGINGFACE_HUB_CACHE")
     if hf_hub_cache:
         hub = Path(hf_hub_cache).expanduser()
@@ -208,12 +224,17 @@ def _resolve_local_model_path(spec: EmbeddingSpec, model_path: str | Path | None
             f"local embedding model is not cached: {spec.model_name} ({spec.model_version})"
         )
     snapshot = None
-    ref_file = model_dir / "refs" / spec.model_version
+    ref_name = "main" if _is_mutable_model_version(spec.model_version) else spec.model_version
+    ref_file = model_dir / "refs" / ref_name
     if ref_file.is_file():
         candidate = snapshots / ref_file.read_text(encoding="utf-8").strip()
         if candidate.is_dir():
             snapshot = candidate
-    if snapshot is None and (snapshots / spec.model_version).is_dir():
+    if (
+        snapshot is None
+        and not _is_mutable_model_version(spec.model_version)
+        and (snapshots / spec.model_version).is_dir()
+    ):
         snapshot = snapshots / spec.model_version
     if snapshot is None:
         candidates = [item for item in snapshots.iterdir() if item.is_dir()]
@@ -223,7 +244,16 @@ def _resolve_local_model_path(spec: EmbeddingSpec, model_path: str | Path | None
         raise VectorIndexNotReadyError(
             f"local embedding model snapshot is missing: {spec.model_name} ({spec.model_version})"
         )
-    return snapshot
+    if _is_mutable_model_version(spec.model_version):
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", snapshot.name):
+            raise VectorIndexNotReadyError(
+                "cached embedding model snapshot has no immutable revision hash; "
+                "set an explicit model_version"
+            )
+        resolved_version = snapshot.name.casefold()
+    else:
+        resolved_version = spec.model_version
+    return snapshot, resolved_version
 
 
 def _validate_vector(vector: Sequence[float], dimensions: int) -> list[float]:
@@ -241,8 +271,9 @@ class LocalVietnameseEmbeddingProvider:
     """Local-only wrapper around the legacy VietnameseEmbeddings class."""
 
     def __init__(self, spec: EmbeddingSpec, model_path: str | Path | None = None) -> None:
-        self.spec = spec
-        self.model_path = _resolve_local_model_path(spec, model_path)
+        resolved_path, resolved_version = _resolve_local_model(spec, model_path)
+        self.spec = replace(spec, model_version=resolved_version)
+        self.model_path = resolved_path
         self._embeddings: Any = None
 
     def _load(self) -> Any:
@@ -418,15 +449,22 @@ def _chunk_id(
     return "vch_" + hashlib.sha256(raw).hexdigest()[:24]
 
 
-def chunk_passage(passage: Mapping[str, Any], *, spec: EmbeddingSpec) -> list[PassageChunkDraft]:
-    text = normalize_passage_text(str(passage.get("text") or ""))
-    chunks = structural_chunks(text, max_chars=spec.max_chunk_chars)
-    passage_id = str(passage.get("span_id") or passage.get("passage_id") or "")
-    revision_id = str(passage.get("revision_id") or "")
-    document_id = passage.get("document_id")
-    structural_path = str(passage.get("structural_path") or "")
+def _drafts_for_segment(
+    *,
+    passage_id: str,
+    revision_id: str,
+    document_id: str | None,
+    structural_path: str,
+    base_start: int,
+    segment_text: str,
+    start_index: int,
+    spec: EmbeddingSpec,
+) -> list[PassageChunkDraft]:
     drafts: list[PassageChunkDraft] = []
-    for index, (start, end, chunk_text) in enumerate(chunks):
+    for offset, (start, end, chunk_text) in enumerate(
+        structural_chunks(segment_text, max_chars=spec.max_chunk_chars)
+    ):
+        index = start_index + offset
         digest = input_hash_for(chunk_text)
         key = vector_key_for(digest, spec)
         drafts.append(
@@ -435,16 +473,142 @@ def chunk_passage(passage: Mapping[str, Any], *, spec: EmbeddingSpec) -> list[Pa
                 vector_key=key,
                 passage_id=passage_id,
                 revision_id=revision_id,
-                document_id=str(document_id) if document_id else None,
+                document_id=document_id,
                 chunk_index=index,
                 structural_path=structural_path,
-                start_offset=start,
-                end_offset=end,
+                start_offset=base_start + start,
+                end_offset=base_start + end,
                 text=chunk_text,
                 input_hash=digest,
             )
         )
     return drafts
+
+
+def chunk_passage(passage: Mapping[str, Any], *, spec: EmbeddingSpec) -> list[PassageChunkDraft]:
+    text = normalize_passage_text(str(passage.get("text") or ""))
+    passage_id = str(passage.get("span_id") or passage.get("passage_id") or "")
+    revision_id = str(passage.get("revision_id") or "")
+    document_id = passage.get("document_id")
+    structural_path = str(passage.get("structural_path") or "")
+    return _drafts_for_segment(
+        passage_id=passage_id,
+        revision_id=revision_id,
+        document_id=str(document_id) if document_id else None,
+        structural_path=structural_path,
+        base_start=0,
+        segment_text=text,
+        start_index=0,
+        spec=spec,
+    )
+
+
+def _gap_intervals(
+    text: str,
+    child_intervals: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    length = len(text)
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(
+        (max(0, start), min(length, end))
+        for start, end in child_intervals
+        if end > start
+    ):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for start, end in merged:
+        if start > cursor:
+            trimmed = _trim_bounds(text, cursor, start)
+            if trimmed[1] > trimmed[0]:
+                gaps.append(trimmed)
+        cursor = max(cursor, end)
+    if cursor < length:
+        trimmed = _trim_bounds(text, cursor, length)
+        if trimmed[1] > trimmed[0]:
+            gaps.append(trimmed)
+    return gaps
+
+
+def embedding_chunks_for_spans(
+    spans: Sequence[Mapping[str, Any]],
+    *,
+    revision_id: str,
+    spec: EmbeddingSpec,
+) -> tuple[list[PassageChunkDraft], int, int]:
+    """Chunk leaf bodies plus non-overlapping parent-only context intervals.
+
+    Parent spans are never embedded wholesale alongside their children, but their
+    headings, amendment lead-ins, and other parent-only text remain searchable via
+    gap intervals mapped to the parent span and offsets.
+    """
+    span_map = {
+        str(span.get("span_id")): span
+        for span in spans
+        if span.get("span_id")
+    }
+    children_by_parent: dict[str, list[Mapping[str, Any]]] = {}
+    for span in spans:
+        parent_id = span.get("parent_span_id")
+        if parent_id and str(parent_id) in span_map:
+            children_by_parent.setdefault(str(parent_id), []).append(span)
+    drafts: list[PassageChunkDraft] = []
+    passages_embedded = 0
+    skipped_parents = 0
+    for span in spans:
+        span_id = str(span.get("span_id") or "")
+        text = normalize_passage_text(str(span.get("text") or ""))
+        if not span_id or not text.strip():
+            continue
+        children = children_by_parent.get(span_id, [])
+        intervals: list[tuple[int, int]]
+        if children:
+            skipped_parents += 1
+            parent_start = int(span.get("start_offset") or 0)
+            parent_end = int(span.get("end_offset") or (parent_start + len(text)))
+            child_intervals: list[tuple[int, int]] = []
+            for child in children:
+                child_start = int(child.get("start_offset") or parent_start)
+                child_end = int(child.get("end_offset") or parent_end)
+                relative_start = max(0, min(len(text), child_start - parent_start))
+                relative_end = max(0, min(len(text), child_end - parent_start))
+                if relative_end > relative_start:
+                    child_intervals.append((relative_start, relative_end))
+            intervals = (
+                _gap_intervals(text, child_intervals)
+                if child_intervals
+                else [(0, len(text))]
+            )
+        else:
+            intervals = [(0, len(text))]
+        passage_id = span_id
+        document_id = span.get("document_id")
+        structural_path = str(span.get("structural_path") or "")
+        chunks: list[PassageChunkDraft] = []
+        next_index = 0
+        for start, end in intervals:
+            segment_text = text[start:end]
+            if not segment_text.strip():
+                continue
+            segment_chunks = _drafts_for_segment(
+                passage_id=passage_id,
+                revision_id=revision_id,
+                document_id=str(document_id) if document_id else None,
+                structural_path=structural_path,
+                base_start=start,
+                segment_text=segment_text,
+                start_index=next_index,
+                spec=spec,
+            )
+            chunks.extend(segment_chunks)
+            next_index += len(segment_chunks)
+        if chunks:
+            passages_embedded += 1
+            drafts.extend(chunks)
+    return drafts, passages_embedded, skipped_parents
 
 
 def select_embedding_spans(
@@ -493,6 +657,7 @@ def build_vector_index(
         raise VectorIndexError("embedding provider spec does not match requested spec")
     if provider is None:
         provider = create_local_embedding_provider(effective_spec, model_path=model_path)
+        effective_spec = provider.spec
 
     revision_ids = store.list_snapshot_revisions(snapshot_id)
     if not revision_ids:
@@ -505,20 +670,14 @@ def build_vector_index(
     for revision_id in revision_ids:
         spans = store.list_spans(revision_id)
         passages_considered += len(spans)
-        eligible, skipped = select_embedding_spans(spans)
+        chunks, embedded, skipped = embedding_chunks_for_spans(
+            spans,
+            revision_id=revision_id,
+            spec=effective_spec,
+        )
         skipped_parents += skipped
-        for span in eligible:
-            passage = {
-                "span_id": span.get("span_id"),
-                "revision_id": revision_id,
-                "document_id": span.get("document_id"),
-                "structural_path": span.get("structural_path"),
-                "text": span.get("text"),
-            }
-            chunks = chunk_passage(passage, spec=effective_spec)
-            if chunks:
-                passages_embedded += 1
-                drafts.extend(chunks)
+        passages_embedded += embedded
+        drafts.extend(chunks)
     if not drafts:
         raise VectorIndexNotReadyError(
             f"snapshot has no embeddable passages for hybrid mode: {snapshot_id}"
@@ -651,19 +810,25 @@ def snapshot_hybrid_manifest_data(
         raise VectorIndexNotReadyError(
             f"hybrid index is not ready for snapshot {snapshot_id}: no vector chunks"
         )
+    expected_chunk_ids: set[str] = set()
     required_passages: set[str] = set()
     for revision_id in store.list_snapshot_revisions(snapshot_id):
-        eligible, _ = select_embedding_spans(store.list_spans(revision_id))
-        required_passages.update(
-            str(span["span_id"]) for span in eligible if str(span.get("text") or "").strip()
+        expected_chunks, _, _ = embedding_chunks_for_spans(
+            store.list_spans(revision_id),
+            revision_id=revision_id,
+            spec=spec,
         )
-    covered_passages = {str(chunk["passage_id"]) for chunk in chunks}
-    missing = sorted(required_passages - covered_passages)
-    if missing:
+        expected_chunk_ids.update(chunk.chunk_id for chunk in expected_chunks)
+        required_passages.update(chunk.passage_id for chunk in expected_chunks)
+    chunks = [chunk for chunk in chunks if str(chunk["chunk_id"]) in expected_chunk_ids]
+    covered_chunks = {str(chunk["chunk_id"]) for chunk in chunks}
+    missing_chunks = sorted(expected_chunk_ids - covered_chunks)
+    if missing_chunks:
         raise VectorIndexNotReadyError(
             f"hybrid index is not ready for snapshot {snapshot_id}: "
-            f"{len(missing)} passage(s) lack vectors"
+            f"{len(missing_chunks)} chunk(s) lack vectors"
         )
+    covered_passages = {str(chunk["passage_id"]) for chunk in chunks}
     vector_index = {
         "index_name": spec.index_name,
         "model_name": spec.model_name,

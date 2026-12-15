@@ -28,6 +28,7 @@ from legal_scraper.national.vectors import (
     EmbeddingSpec,
     VectorIndexNotReadyError,
     build_vector_index,
+    create_local_embedding_provider,
     rrf_fuse_rankings,
 )
 
@@ -298,9 +299,8 @@ def test_identical_leaf_passages_share_one_embedded_vector(tmp_path: Path) -> No
     )
 
     assert report.chunks_total >= 2
-    assert report.unique_vector_keys == 1
-    assert report.computed_vectors == 1
-    assert report.reused_vectors == report.chunks_total - 1
+    assert report.computed_vectors == report.unique_vector_keys
+    assert report.reused_vectors == report.chunks_total - report.unique_vector_keys
     chunks = store.list_vector_chunks_for_snapshot(
         snapshot_id,
         model_version=spec.model_version,
@@ -308,10 +308,58 @@ def test_identical_leaf_passages_share_one_embedded_vector(tmp_path: Path) -> No
         dimensions=spec.dimensions,
         chunking_version=spec.chunking_signature,
     )
-    assert {chunk["vector_key"] for chunk in chunks} == {
-        chunk["vector_key"] for chunk in chunks[:1]
-    }
-    assert len({chunk["passage_id"] for chunk in chunks}) >= 2
+    quote_chunks = [
+        chunk
+        for chunk in chunks
+        if "Nội dung thay thế giống hệt." in chunk["text"]
+    ]
+    assert len(quote_chunks) == 2
+    assert len({chunk["passage_id"] for chunk in quote_chunks}) == 2
+    assert len({chunk["vector_key"] for chunk in quote_chunks}) == 1
+    embedded_texts = [
+        text for call in provider.document_calls for text in call
+    ]
+    assert embedded_texts.count('"Nội dung thay thế giống hệt."') == 1
+    parent_context_texts = [
+        chunk["text"]
+        for chunk in chunks
+        if chunk["passage_id"] not in {item["passage_id"] for item in quote_chunks}
+    ]
+    assert any("Điều 1. Sửa đổi khoản 1 Điều 3 như sau:" in text for text in parent_context_texts)
+    assert any("1. Sửa đổi khoản 1 Điều 3 như sau:" in text for text in parent_context_texts)
+    assert any("Điều 2. Sửa đổi khoản 1 Điều 4 như sau:" in text for text in parent_context_texts)
+    assert any("1. Sửa đổi khoản 1 Điều 4 như sau:" in text for text in parent_context_texts)
+
+
+def test_local_embedding_provider_requires_immutable_version_or_resolves_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_dir = tmp_path / "local-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(VectorIndexNotReadyError, match="immutable model_version"):
+        create_local_embedding_provider(_spec(model_version="main"), model_path=model_dir)
+    explicit = create_local_embedding_provider(
+        _spec(model_version="pinned-v1"),
+        model_path=model_dir,
+    )
+    assert explicit.spec.model_version == "pinned-v1"
+
+    commit = "a" * 40
+    hub = tmp_path / "hub"
+    model_cache = hub / "models--local--test-embedding"
+    snapshot = model_cache / "snapshots" / commit
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    refs = model_cache / "refs"
+    refs.mkdir()
+    (refs / "main").write_text(commit, encoding="utf-8")
+    monkeypatch.delenv("NATIONAL_VECTOR_MODEL_PATH", raising=False)
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(hub))
+    resolved = create_local_embedding_provider(_spec(model_version="main"))
+    assert resolved.spec.model_version == commit
+    assert resolved.model_path == snapshot.resolve()
 
 
 def test_fulltext_mode_needs_no_model_and_hybrid_missing_model_is_not_ready(
@@ -614,6 +662,58 @@ def test_hybrid_search_drops_foreign_stale_and_unknown_candidates(
     assert "AUTHORITATIVE WRONG" not in texts
     assert "MISSING TEXT" not in texts
     assert all(item.snapshot_id == snapshot_id for item in results)
+
+
+def test_answer_auto_uses_snapshot_hybrid_profile_for_lookup_and_applicability(
+    tmp_path: Path,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+    build_vector_index(store, snapshot_id, mode="hybrid", spec=spec, provider=provider)
+    backend = HybridLocalBackend(
+        store,
+        vector_plan={snapshot_id: ["Beta beta", "Alpha alpha"]},
+    )
+
+    lookup = answer(
+        Question(query="Alpha alpha quy định gì?", mode="lookup"),
+        store=store,
+        backend=backend,
+        snapshot_id=snapshot_id,
+        embedding_provider=provider,
+    )
+    assert lookup.status == "quoted"
+    assert backend.vector_calls
+    assert provider.query_calls
+
+    backend.vector_calls.clear()
+    provider.query_calls.clear()
+    direct = search(
+        "Alpha alpha",
+        snapshot_id=snapshot_id,
+        backend=backend,
+        store=store,
+        embedding_provider=provider,
+    )
+    assert direct
+    assert backend.vector_calls
+
+    backend.vector_calls.clear()
+    provider.query_calls.clear()
+    applicability = answer(
+        Question(
+            query="Alpha alpha còn áp dụng không?",
+            mode="applicability",
+            as_of=date(2026, 1, 1),
+        ),
+        store=store,
+        backend=backend,
+        snapshot_id=snapshot_id,
+        embedding_provider=provider,
+    )
+    assert applicability.status == "insufficient_evidence"
+    assert backend.vector_calls
 
 
 def test_hybrid_search_is_not_ready_when_index_or_model_is_missing(

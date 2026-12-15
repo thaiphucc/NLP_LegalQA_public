@@ -1126,10 +1126,18 @@ def search(
     store: Any = None,
     document_id: str | None = None,
     limit: int = 10,
-    search_mode: str = "fulltext",
+    search_mode: str | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     embedding_spec: EmbeddingSpec | None = None,
 ) -> list[Evidence]:
+    if search_mode is None:
+        hybrid_record = (
+            store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+            if store is not None
+            and hasattr(store, "get_snapshot_vector_index")
+            else None
+        )
+        search_mode = "hybrid" if hybrid_record is not None else "fulltext"
     owns_driver = False
     if backend is None:
         config = load_national_config()

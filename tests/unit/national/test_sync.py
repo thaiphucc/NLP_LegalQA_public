@@ -11,6 +11,7 @@ from typing import Sequence
 
 import pytest
 
+import legal_scraper.national.sync as sync_module
 from legal_scraper.national.applicability import approve_rule, register_rule
 from legal_scraper.national.coverage import build_coverage
 from legal_scraper.national.documents import SourceDocument
@@ -18,6 +19,8 @@ from legal_scraper.national.source import SourceBlockedError, SourceNotFoundErro
 from legal_scraper.national.store import NationalStore, SyncWriterBusyError
 from legal_scraper.national.sync import (
     SyncBatchReport,
+    SyncPlan,
+    SyncTask,
     plan_sync_round,
     recent_update_window,
     recheck_documents,
@@ -163,9 +166,64 @@ def test_single_writer_lease_blocks_concurrent_sync(tmp_path: Path) -> None:
             now=now + timedelta(seconds=30),
             lease_seconds=60,
         )
+    store.renew_sync_writer(
+        "writer-a",
+        now=now + timedelta(seconds=30),
+        lease_seconds=60,
+    )
+    # The original expiry was t0+60; renewal must still block a second writer at t0+70.
+    with pytest.raises(SyncWriterBusyError):
+        store.acquire_sync_writer(
+            "writer-b",
+            now=now + timedelta(seconds=70),
+            lease_seconds=60,
+        )
     store.release_sync_writer("writer-a")
-    store.acquire_sync_writer("writer-b", now=now, lease_seconds=60)
+    store.acquire_sync_writer(
+        "writer-b",
+        now=now + timedelta(seconds=70),
+        lease_seconds=60,
+    )
     store.release_sync_writer("writer-b")
+
+
+def test_failed_parse_is_retried_on_next_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    document = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung cần phân tích lại.</p>",
+        source_id="parse-retry",
+    )
+    original_parse = sync_module.parse_document
+
+    def fail_parse(*args, **kwargs):
+        raise RuntimeError("simulated parse failure")
+
+    monkeypatch.setattr(sync_module, "parse_document", fail_parse)
+    first = sync_documents(store, [document], now=now)
+    assert first.checked == 1
+    assert first.changed == 0
+    assert first.parsed == 0
+    assert len(first.errors) == 1
+    record = store.get_source_record("phapluat.gov.vn", "parse-retry")
+    assert record is not None and record["parse_status"] == "failed"
+    assert store.count_legal_revisions() == 1
+
+    monkeypatch.setattr(sync_module, "parse_document", original_parse)
+    second = sync_documents(store, [document], now=now + timedelta(minutes=1))
+    assert second.errors == ()
+    assert second.changed == 1
+    assert second.parsed == 1
+    assert second.results[0].reason == "parse_pending"
+    assert store.get_parsed_revision(second.results[0].revision_id) is not None
+
+    third = sync_documents(store, [document], now=now + timedelta(minutes=2))
+    assert third.changed == 0
+    assert third.parsed == 0
+    assert third.unchanged == 1
 
 
 def test_late_update_on_old_document_is_detected_and_unchanged_passage_keeps_vector(
@@ -376,6 +434,114 @@ def test_run_sync_plan_shares_one_portal_and_records_state(tmp_path: Path) -> No
     assert int(store.get_sync_state("rotation_index") or 0) == 1
     store.acquire_sync_writer("after-run", now=now, lease_seconds=60)
     store.release_sync_writer("after-run")
+
+
+def test_run_sync_plan_with_recheck_errors_does_not_update_success_timestamp(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    seed = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung cũ.</p>",
+        source_id="error-doc",
+        issue_date=date(2024, 6, 1),
+    )
+    sync_documents(store, [seed], now=now)
+    plan = plan_sync_round(
+        store,
+        now=now,
+        history_start=date(2024, 1, 1),
+        history_end=date(2025, 12, 31),
+        recheck_window_days=180,
+    )
+    portal = FakePortal({})
+
+    def fake_inventory(start, end, *, resume, portal, store, now=None):
+        portal.requests_made += 1
+        return {
+            "status": "completed",
+            "run_id": f"run-{start.isoformat()}",
+            "inventory": {"unique_source_ids": 1},
+        }
+
+    def failing_recheck(store_arg, portal_arg, source_ids, *, now=None):
+        return SyncBatchReport(
+            checked=len(source_ids),
+            changed=0,
+            unchanged=0,
+            parsed=0,
+            errors=({"source_id": "error-doc", "error": "source_not_found"},),
+        )
+
+    report = run_sync_plan(
+        store,
+        plan,
+        portal=portal,
+        writer_id="error-run",
+        now=now,
+        inventory_runner=fake_inventory,
+        recheck_runner=failing_recheck,
+    )
+
+    assert report.status == "failed"
+    assert report.errors
+    assert report.last_successful_sync is None
+    stored = store.get_sync_run(report.sync_id)
+    assert stored is not None
+    assert stored["status"] == "failed"
+    assert stored["error"]
+    assert store.latest_successful_sync() is None
+
+
+def test_run_sync_plan_uses_completion_timestamp_when_now_not_injected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = NationalStore(tmp_path)
+    start = datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc)
+    finish = datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc)
+    timestamps = iter([start, start, finish, finish])
+    monkeypatch.setattr(sync_module, "_now_utc", lambda now=None: next(timestamps))
+    plan = SyncPlan(
+        generated_at=start.isoformat(),
+        tasks=(
+            SyncTask(
+                task_id="recent:2026-12-08:2026-12-15",
+                kind="recent",
+                start=date(2026, 12, 8),
+                end=date(2026, 12, 15),
+                reason="recent_overlap_rescan",
+            ),
+        ),
+        recent_window=(date(2026, 12, 8), date(2026, 12, 15)),
+        history_cursor=date(2026, 12, 16),
+        rotation_index=0,
+    )
+    portal = FakePortal({})
+
+    def fake_inventory(start_date, end_date, *, resume, portal, store, now=None):
+        portal.requests_made += 1
+        return {
+            "status": "completed",
+            "run_id": "run-recent",
+            "inventory": {"unique_source_ids": 0},
+        }
+
+    report = run_sync_plan(
+        store,
+        plan,
+        portal=portal,
+        writer_id="clock-test",
+        now=None,
+        inventory_runner=fake_inventory,
+    )
+
+    stored = store.get_sync_run(report.sync_id)
+    assert stored is not None
+    assert stored["started_at"] == start.isoformat()
+    assert stored["finished_at"] == finish.isoformat()
+    assert stored["last_successful_sync"] == finish.isoformat()
+    assert report.last_successful_sync == finish.isoformat()
 
 
 def test_coverage_counts_multifield_documents_once_and_reports_reviewed_and_sync(

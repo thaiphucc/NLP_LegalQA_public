@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -22,7 +23,7 @@ from legal_scraper.national.source import (
     SourceBlockedError,
     SourceNotFoundError,
 )
-from legal_scraper.national.store import NationalStore
+from legal_scraper.national.store import NationalStore, SyncWriterBusyError
 
 
 logger = logging.getLogger(__name__)
@@ -286,6 +287,23 @@ def _document_response_hash(document: SourceDocument) -> str | None:
     return None
 
 
+def _parsed_revision_is_valid(store: NationalStore, revision_id: str | None) -> bool:
+    if not revision_id:
+        return False
+    parsed = store.get_parsed_revision(revision_id)
+    if parsed is None:
+        return False
+    object_path = store.data_dir / str(parsed.get("object_path") or "")
+    expected_hash = str(parsed.get("parsed_hash") or "")
+    if not expected_hash or not object_path.is_file():
+        return False
+    try:
+        actual_hash = hashlib.sha256(object_path.read_bytes()).hexdigest()
+    except OSError:
+        return False
+    return actual_hash == expected_hash
+
+
 def detect_document_change(
     store: NationalStore,
     document: SourceDocument,
@@ -316,6 +334,24 @@ def detect_document_change(
             source_id=document.source_id,
             changed=True,
             reason="content_changed",
+            document_id=document_id,
+            previous_revision_id=str(previous_revision_id) if previous_revision_id else None,
+            legal_content_hash=legal_hash,
+        )
+    source_record = store.get_source_record(document.source, document.source_id)
+    parse_failed = (
+        source_record is not None
+        and str(source_record.get("parse_status") or "") == "failed"
+    )
+    if parse_failed or not _parsed_revision_is_valid(
+        store,
+        str(previous_revision_id) if previous_revision_id else None,
+    ):
+        return DocumentChange(
+            source=document.source,
+            source_id=document.source_id,
+            changed=True,
+            reason="parse_pending",
             document_id=document_id,
             previous_revision_id=str(previous_revision_id) if previous_revision_id else None,
             legal_content_hash=legal_hash,
@@ -368,15 +404,34 @@ def sync_document(
             parsed=False,
             legal_content_hash=change.legal_content_hash,
         )
-    stored = store_document(store, document, now=now)
+    if change.reason == "parse_pending" and change.document_id and change.previous_revision_id:
+        document_id = change.document_id
+        revision_id = change.previous_revision_id
+        legal_content_hash = change.legal_content_hash
+        stored = None
+    else:
+        stored = store_document(store, document, now=now)
+        document_id = stored.document_id
+        revision_id = stored.revision_id
+        legal_content_hash = stored.legal_content_hash
     parsed = False
-    if change.reason in {"created", "content_changed"}:
-        parsed_document = parse_document(
-            document,
-            document_id=stored.document_id,
-            revision_id=stored.revision_id,
-        )
-        store_parsed_document(store, parsed_document, now=now)
+    if change.reason in {"created", "content_changed", "parse_pending"}:
+        try:
+            parsed_document = parse_document(
+                document,
+                document_id=document_id,
+                revision_id=revision_id,
+            )
+            store_parsed_document(store, parsed_document, now=now)
+        except Exception:
+            store.update_stage_status(
+                document.source,
+                document.source_id,
+                stage="parse",
+                status="failed",
+                now=now,
+            )
+            raise
         store.update_stage_status(
             document.source,
             document.source_id,
@@ -388,13 +443,13 @@ def sync_document(
     return DocumentSyncResult(
         source=document.source,
         source_id=document.source_id,
-        document_id=stored.document_id,
-        revision_id=stored.revision_id,
+        document_id=document_id,
+        revision_id=revision_id,
         previous_revision_id=change.previous_revision_id,
         changed=True,
         reason=change.reason,
         parsed=parsed,
-        legal_content_hash=stored.legal_content_hash,
+        legal_content_hash=legal_content_hash,
     )
 
 
@@ -540,13 +595,14 @@ def run_sync_plan(
     portal: Portal,
     writer_id: str = "sync",
     now: datetime | None = None,
+    lease_seconds: int = 3600,
     inventory_runner: Callable[..., Any] = inventory,
     recheck_runner: Callable[..., SyncBatchReport] | None = None,
     sitemap_scanner: Callable[..., int] | None = None,
 ) -> SyncRunReport:
     sync_id = "sync_" + uuid.uuid4().hex[:24]
     started = _now_utc(now)
-    store.acquire_sync_writer(writer_id, now=started)
+    store.acquire_sync_writer(writer_id, now=started, lease_seconds=lease_seconds)
     store.record_sync_run(
         sync_id=sync_id,
         writer_id=writer_id,
@@ -558,8 +614,42 @@ def run_sync_plan(
     task_reports: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     blocked = False
+    stop_heartbeat = threading.Event()
+    lease_errors: list[BaseException] = []
+    heartbeat_thread: threading.Thread | None = None
+    if now is None:
+        interval = max(1.0, min(float(lease_seconds) / 3.0, 60.0))
+
+        def _heartbeat() -> None:
+            while not stop_heartbeat.wait(interval):
+                try:
+                    store.renew_sync_writer(
+                        writer_id,
+                        lease_seconds=lease_seconds,
+                    )
+                except BaseException as exc:
+                    lease_errors.append(exc)
+                    logger.warning(
+                        "national_sync_lease_lost",
+                        extra={"error_type": type(exc).__name__},
+                    )
+                    return
+
+        heartbeat_thread = threading.Thread(
+            target=_heartbeat,
+            name="national-sync-lease",
+            daemon=True,
+        )
+        heartbeat_thread.start()
     try:
         for task in plan.tasks:
+            if lease_errors:
+                raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
+            store.renew_sync_writer(
+                writer_id,
+                now=_now_utc(now),
+                lease_seconds=lease_seconds,
+            )
             if task.kind in {"history", "recent"}:
                 coverage = inventory_runner(
                     task.start,
@@ -620,6 +710,13 @@ def run_sync_plan(
                         }
                     )
                     break
+                elif summary["status"] != "completed":
+                    errors.append(
+                        {
+                            "task_id": task.task_id,
+                            "status": summary["status"],
+                        }
+                    )
             elif task.kind == "recheck":
                 runner = recheck_runner or recheck_documents
                 batch = runner(store, portal, task.source_ids, now=now)
@@ -639,19 +736,30 @@ def run_sync_plan(
                 store.set_sync_state("rotation_index", rotation + 1, now=now)
             else:
                 raise ValueError(f"unsupported sync task kind: {task.kind}")
-        status = "blocked" if blocked else "completed"
+        if lease_errors:
+            raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
+        if blocked:
+            status = "blocked"
+            run_error: str | None = "source_blocked"
+        elif errors:
+            status = "failed"
+            run_error = f"{len(errors)} sync task error(s)"
+        else:
+            status = "completed"
+            run_error = None
         summary = {
             "tasks": task_reports,
             "requests_used": int(getattr(portal, "requests_made", 0) or 0),
             "error_count": len(errors),
         }
+        finished_at = _now_utc(now)
         store.finish_sync_run(
             sync_id,
             status=status,
             summary=summary,
-            error="source_blocked" if blocked else None,
-            finished_at=started,
-            now=started,
+            error=run_error,
+            finished_at=finished_at,
+            now=finished_at,
         )
         return SyncRunReport(
             sync_id=sync_id,
@@ -666,14 +774,21 @@ def run_sync_plan(
             "national_sync_run_failed",
             extra={"error_type": type(exc).__name__},
         )
+        finished_at = _now_utc(now)
         store.finish_sync_run(
             sync_id,
             status="failed",
             summary={"tasks": task_reports, "error_count": len(errors) + 1},
             error=f"{type(exc).__name__}: {exc}",
-            finished_at=started,
-            now=started,
+            finished_at=finished_at,
+            now=finished_at,
         )
         raise
     finally:
-        store.release_sync_writer(writer_id, now=started)
+        stop_heartbeat.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=2.0)
+        try:
+            store.release_sync_writer(writer_id, now=_now_utc(now))
+        except SyncWriterBusyError:
+            logger.warning("national_sync_release_lease_lost")
