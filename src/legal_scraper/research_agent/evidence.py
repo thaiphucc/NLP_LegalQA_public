@@ -1,0 +1,864 @@
+"""Hard evidence checks and strict semantic-verification parsing."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Literal, Protocol, cast
+
+from legal_scraper.research_agent.contracts import (
+    AmendmentRelation,
+    Claim,
+    Evidence,
+)
+
+_VERDICTS = frozenset({"supported", "contradicted", "insufficient"})
+_AMOUNT_SCALES = {
+    "nghìn": Decimal("1000"),
+    "ngàn": Decimal("1000"),
+    "triệu": Decimal("1000000"),
+    "tỷ": Decimal("1000000000"),
+    "tỉ": Decimal("1000000000"),
+}
+_LOCATOR_RE = re.compile(
+    r"(?:(?:điểm)\s+"
+    r"(?P<points>[a-zđ0-9]{1,4}(?:\s*(?:,|và)\s*(?:điểm\s+)?[a-zđ0-9]{1,4})*)"
+    r"(?:\s*,\s*|\s+))?"
+    r"(?:(?:khoản)\s+"
+    r"(?P<clauses>\d+[a-z]?(?:\s*(?:,|và)\s*(?:khoản\s+)?\d+[a-z]?)*)"
+    r"(?:\s*,\s*|\s+))?"
+    r"điều\s+(?P<articles>\d+[a-z]?(?:\s*(?:,|và)\s*(?:điều\s+)?\d+[a-z]?)*)",
+    re.IGNORECASE | re.UNICODE,
+)
+_DOCUMENT_RE = re.compile(
+    r"(?<![\w/])"
+    r"(\d{1,4}/\d{4}/[A-Za-zĐđÂâÊêÔôƠơƯư0-9]+(?:-[A-Za-zĐđÂâÊêÔôƠơƯư0-9]+)*)"
+    r"(?![\w/])",
+    re.UNICODE,
+)
+_POINT_SPLIT_RE = re.compile(r"\s*(?:,|và)\s*", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:,|và)\s*", re.IGNORECASE)
+_ARTICLE_SPLIT_RE = re.compile(r"\s*(?:,|và)\s*", re.IGNORECASE)
+_POINT_PREFIX_RE = re.compile(r"^điểm\s+", re.IGNORECASE)
+_CLAUSE_PREFIX_RE = re.compile(r"^khoản\s+", re.IGNORECASE)
+_ARTICLE_PREFIX_RE = re.compile(r"^điều\s+", re.IGNORECASE)
+_AMOUNT_RE = re.compile(
+    r"(?<![\w.,])"
+    r"(?P<number>\d{1,3}(?:[.,\s]\d{3})+|\d+(?:[.,]\d+)?)"
+    r"(?:\s*(?P<scale>nghìn|ngàn|triệu|tỷ|tỉ)(?!\w))?"
+    r"(?:\s*(?P<unit>đồng|vnđ|vnd|đ)(?!\w))?",
+    re.IGNORECASE | re.UNICODE,
+)
+_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
+_NUMERIC_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?!\d)")
+_WORD_DATE_RE = re.compile(
+    r"ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(\d{4})",
+    re.IGNORECASE | re.UNICODE,
+)
+_MONTH_YEAR_RE = re.compile(
+    r"tháng\s+(\d{1,2})\s*(?:/|năm\s*)\s*(\d{4})",
+    re.IGNORECASE | re.UNICODE,
+)
+_SUBJECT_PATTERNS: dict[str, re.Pattern[str]] = {
+    "pedestrian": re.compile(r"(?<!\w)người\s+đi\s+bộ(?!\w)", re.IGNORECASE),
+    "bicycle": re.compile(r"(?<!\w)xe\s+đạp(?:\s+điện)?(?!\w)", re.IGNORECASE),
+    "motorcycle": re.compile(
+        r"(?<!\w)(?:"
+        r"xe\s+máy(?!\s+chuyên\s+dùng)"
+        r"|xe\s+máy\s+điện"
+        r"|xe\s+mô\s+tô"
+        r"|mô\s+tô"
+        r"|xe\s+gắn\s+máy"
+        r")(?!\w)",
+        re.IGNORECASE,
+    ),
+    "car": re.compile(
+        r"(?<!\w)(?:"
+        r"xe\s+ô\s+tô"
+        r"|ô\s+tô"
+        r"|xe\s+hơi"
+        r"|xe\s+con"
+        r"|xe\s+tải"
+        r"|xe\s+khách"
+        r"|xe\s+buýt"
+        r"|xe\s+bán\s+tải"
+        r"|xe\s+đầu\s+kéo"
+        r")(?!\w)",
+        re.IGNORECASE,
+    ),
+}
+_AMENDMENT_TERMS = (
+    "bãi bỏ",
+    "hủy bỏ",
+    "sửa đổi",
+    "bổ sung",
+    "thay thế",
+    "thay đổi",
+    "đình chỉ",
+)
+_EFFECT_TERMS = ("hiệu lực", "có hiệu lực", "hiệu lực thi hành")
+_TRANSITION_TERMS = (
+    "chuyển tiếp",
+    "trước ngày",
+    "sau ngày",
+    "kể từ ngày",
+    "thời điểm",
+    "đã kết thúc",
+    "đang thực hiện",
+    "thực hiện hành vi",
+    "áp dụng",
+)
+_TRANSITION_CLAIM_TRIGGERS = (
+    "chuyển tiếp",
+    "trước ngày",
+    "sau ngày",
+    "kể từ ngày",
+    "thời điểm",
+    "đã kết thúc",
+    "đang thực hiện",
+)
+_ACTIVE_STATUS_TERMS = ("còn hiệu lực", "đang có hiệu lực")
+_INACTIVE_STATUS_TERMS = (
+    "hết hiệu lực",
+    "không còn hiệu lực",
+    "bị thay thế",
+    "bị bãi bỏ",
+    "ngưng hiệu lực",
+)
+
+
+class EvidenceSource(Protocol):
+    """Minimal run-scoped tool surface required for hard validation."""
+
+    def get_evidence(self, evidence_id: str) -> Evidence | None: ...
+
+    def observed_relations(self) -> list[AmendmentRelation]: ...
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    """A safe, content-free description of one failed hard check."""
+
+    code: str
+    claim_index: int
+    evidence_id: str | None = None
+
+
+Verdict = Literal["supported", "contradicted", "insufficient"]
+
+
+@dataclass(frozen=True)
+class SemanticVerdict:
+    """One parsed semantic-verification response."""
+
+    verdict: Verdict
+    evidence_ids: tuple[str, ...]
+
+
+class VerificationFormatError(ValueError):
+    """A verification response violated the strict JSON contract."""
+
+    code = "invalid_verification"
+
+    def __init__(self) -> None:
+        super().__init__("Invalid verification response.")
+
+
+@dataclass(frozen=True)
+class _ParsedUid:
+    document: str
+    article: str
+    clause: str | None
+    point: str | None
+    label: Literal["Article", "Clause", "Point"]
+
+
+@dataclass(frozen=True)
+class _LocatorMention:
+    article: str
+    clause: str | None
+    point: str | None
+    document: str | None
+
+
+def _normalize_text(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip().casefold()
+
+
+def _normalize_document(value: str) -> str:
+    return re.sub(r"\s+", "", value).casefold()
+
+
+def _normalize_value(value: str) -> str:
+    return value.strip().casefold()
+
+
+def parse_verification_response(
+    content: object,
+    allowed_evidence_ids: Collection[str],
+) -> SemanticVerdict:
+    """Parse the strict verification JSON without accepting extra fields."""
+
+    if not isinstance(content, str):
+        raise VerificationFormatError()
+    try:
+        payload = json.loads(content)
+    except (json.JSONDecodeError, TypeError):
+        raise VerificationFormatError() from None
+    if not isinstance(payload, dict) or set(payload) != {"verdict", "evidence_ids"}:
+        raise VerificationFormatError()
+    verdict = payload["verdict"]
+    if not isinstance(verdict, str) or verdict not in _VERDICTS:
+        raise VerificationFormatError()
+    identifiers = payload["evidence_ids"]
+    if not isinstance(identifiers, list) or any(
+        not isinstance(identifier, str) for identifier in identifiers
+    ):
+        raise VerificationFormatError()
+    if len(identifiers) != len(set(identifiers)):
+        raise VerificationFormatError()
+    allowed = set(allowed_evidence_ids)
+    if not set(identifiers) <= allowed:
+        raise VerificationFormatError()
+    if verdict in {"supported", "contradicted"} and not identifiers:
+        raise VerificationFormatError()
+    return SemanticVerdict(
+        verdict=cast(Verdict, verdict),
+        evidence_ids=tuple(identifiers),
+    )
+
+
+def validate_claims(
+    question: str,
+    claims: Sequence[Claim],
+    toolbox: EvidenceSource,
+) -> list[ValidationIssue]:
+    """Run every hard claim check that must not be bypassed by the verifier."""
+
+    issues: list[ValidationIssue] = []
+    seen_targets: set[tuple[str, int, str | None]] = set()
+
+    def add(code: str, claim_index: int, evidence_id: str | None = None) -> None:
+        key = (code, claim_index, evidence_id)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            issues.append(
+                ValidationIssue(
+                    code=code, claim_index=claim_index, evidence_id=evidence_id
+                )
+            )
+
+    for claim_index, claim in enumerate(claims):
+        _validate_one_claim(
+            question=question,
+            claim=claim,
+            claim_index=claim_index,
+            toolbox=toolbox,
+            add=add,
+        )
+    return issues
+
+
+def _validate_one_claim(
+    *,
+    question: str,
+    claim: Claim,
+    claim_index: int,
+    toolbox: EvidenceSource,
+    add: Callable[[str, int, str | None], None],
+) -> None:
+    cited: list[Evidence] = []
+    parsed_by_id: dict[str, _ParsedUid] = {}
+    for evidence_id in claim.evidence_ids:
+        evidence = toolbox.get_evidence(evidence_id)
+        if evidence is None:
+            add("unknown_evidence", claim_index, evidence_id)
+            continue
+        cited.append(evidence)
+        parsed = _parse_uid(evidence.uid)
+        if parsed is None or parsed.label != evidence.label:
+            add("uid_label_mismatch", claim_index, evidence_id)
+            continue
+        if evidence.document_number and _normalize_document(
+            parsed.document
+        ) != _normalize_document(evidence.document_number):
+            add("metadata_mismatch", claim_index, evidence_id)
+        if not evidence.uid_formatted.strip():
+            add("metadata_mismatch", claim_index, evidence_id)
+        parsed_by_id[evidence_id] = parsed
+
+    if not cited:
+        return
+
+    cited_uids = {evidence.uid for evidence in cited}
+    observed = toolbox.observed_relations()
+    relevant_relations = [
+        relation
+        for relation in observed
+        if _relation_touches_evidence(relation, cited_uids, parsed_by_id.values())
+    ]
+    allowed_parsed: list[_ParsedUid] = list(parsed_by_id.values())
+    for relation in relevant_relations:
+        if relation.scope not in {"direct", "via_parent"}:
+            continue
+        for candidate_uid in (
+            relation.amending_uid,
+            relation.amended_uid,
+            relation.via_uid,
+        ):
+            if not candidate_uid:
+                continue
+            parsed_endpoint = _parse_uid(candidate_uid)
+            if parsed_endpoint is not None:
+                allowed_parsed.append(parsed_endpoint)
+
+    mentions = _extract_locator_mentions(claim.text)
+    for mention in mentions:
+        if not any(_uid_matches_mention(parsed, mention) for parsed in allowed_parsed):
+            add("locator_mismatch", claim_index, None)
+
+    claim_norm = _normalize_text(claim.text)
+
+    _check_amounts(claim.text, cited, claim_index, add)
+    _check_dates(question, claim, cited, claim_index, add)
+    _check_temporal_basis(claim_norm, claim.text, cited, claim_index, add)
+    _check_subjects(claim.text, cited, claim_index, add)
+    _check_amendments(
+        claim_norm=claim_norm,
+        claim_index=claim_index,
+        mentions=mentions,
+        cited_uids=cited_uids,
+        parsed_by_id=parsed_by_id,
+        relations=observed,
+        add=add,
+    )
+    _check_contradictions(
+        claim_norm=claim_norm,
+        claim_index=claim_index,
+        cited=cited,
+        cited_uids=cited_uids,
+        relations=observed,
+        add=add,
+    )
+
+
+def _parse_uid(uid: str) -> _ParsedUid | None:
+    parts = uid.split("::")
+    if len(parts) not in {3, 5, 7} or not parts[0]:
+        return None
+    if parts[1].lower() != "article" or not parts[2]:
+        return None
+    article = parts[2]
+    clause: str | None = None
+    point: str | None = None
+    if len(parts) >= 5:
+        if parts[3].lower() != "clause" or not parts[4]:
+            return None
+        clause = parts[4]
+    if len(parts) == 7:
+        if parts[5].lower() != "point" or not parts[6]:
+            return None
+        point = parts[6]
+    if point is not None:
+        label: Literal["Article", "Clause", "Point"] = "Point"
+    elif clause is not None:
+        label = "Clause"
+    else:
+        label = "Article"
+    return _ParsedUid(
+        document=parts[0],
+        article=article,
+        clause=clause,
+        point=point,
+        label=label,
+    )
+
+
+def _extract_locator_mentions(text: str) -> list[_LocatorMention]:
+    raw_mentions: list[tuple[int, int, str, str | None, str | None]] = []
+    for match in _LOCATOR_RE.finditer(text):
+        articles_group = match.group("articles")
+        points_group = match.group("points")
+        clauses_group = match.group("clauses")
+        articles: list[str] = []
+        for raw_article in _ARTICLE_SPLIT_RE.split(articles_group):
+            article = _ARTICLE_PREFIX_RE.sub("", raw_article.strip()).strip()
+            if article:
+                articles.append(article)
+        points: list[str | None] = []
+        if points_group:
+            for raw_point in _POINT_SPLIT_RE.split(points_group):
+                point = _POINT_PREFIX_RE.sub("", raw_point.strip()).strip()
+                if point:
+                    points.append(point)
+        if not points:
+            points = [None]
+        clauses: list[str | None] = []
+        if clauses_group:
+            for raw_clause in _CLAUSE_SPLIT_RE.split(clauses_group):
+                clause = _CLAUSE_PREFIX_RE.sub("", raw_clause.strip()).strip()
+                if clause:
+                    clauses.append(clause)
+        if not clauses:
+            clauses = [None]
+        for article in articles:
+            for point in points:
+                for clause in clauses:
+                    raw_mentions.append(
+                        (match.start(), match.end(), article, clause, point)
+                    )
+    raw_mentions.sort(key=lambda item: (item[0], item[2], item[3] or "", item[4] or ""))
+    documents = [
+        (match.start(), match.end(), match.group(1))
+        for match in _DOCUMENT_RE.finditer(text)
+    ]
+    mentions: list[_LocatorMention] = []
+    for start, end, article, clause, point in raw_mentions:
+        next_starts = [other[0] for other in raw_mentions if other[0] > start]
+        next_start = min(next_starts) if next_starts else len(text) + 1
+        after = [
+            doc
+            for doc in documents
+            if end <= doc[0] < next_start and doc[0] - end <= 120
+        ]
+        if after:
+            document: str | None = after[0][2]
+        else:
+            before = [
+                doc for doc in documents if doc[1] <= start and start - doc[1] <= 120
+            ]
+            document = before[-1][2] if before else None
+        mentions.append(
+            _LocatorMention(
+                article=article, clause=clause, point=point, document=document
+            )
+        )
+    return mentions
+
+
+def _uid_matches_mention(parsed: _ParsedUid, mention: _LocatorMention) -> bool:
+    if _normalize_value(parsed.article) != _normalize_value(mention.article):
+        return False
+    if mention.clause is not None:
+        if parsed.clause is None or _normalize_value(parsed.clause) != _normalize_value(
+            mention.clause
+        ):
+            return False
+    if mention.point is not None:
+        if parsed.point is None or _normalize_value(parsed.point) != _normalize_value(
+            mention.point
+        ):
+            return False
+    if mention.document is not None:
+        if _normalize_document(parsed.document) != _normalize_document(
+            mention.document
+        ):
+            return False
+    return True
+
+
+def _is_ancestor(ancestor: _ParsedUid, descendant: _ParsedUid) -> bool:
+    if _normalize_document(ancestor.document) != _normalize_document(
+        descendant.document
+    ):
+        return False
+    if _normalize_value(ancestor.article) != _normalize_value(descendant.article):
+        return False
+    if ancestor.point is not None:
+        return False
+    if ancestor.clause is not None:
+        return descendant.clause is not None and _normalize_value(
+            ancestor.clause
+        ) == _normalize_value(descendant.clause)
+    return True
+
+
+def _relation_touches_evidence(
+    relation: AmendmentRelation,
+    cited_uids: set[str],
+    cited_parsed: Collection[_ParsedUid],
+) -> bool:
+    if relation.amending_uid in cited_uids or relation.amended_uid in cited_uids:
+        return True
+    if relation.scope != "via_parent":
+        return False
+    amended_parsed = _parse_uid(relation.amended_uid)
+    if amended_parsed is None:
+        return False
+    return any(_is_ancestor(amended_parsed, parsed) for parsed in cited_parsed)
+
+
+def _relation_type_matches(claim_norm: str, relation_type: str) -> bool:
+    relation_norm = _normalize_text(relation_type)
+    checks: list[bool] = []
+    if "bãi bỏ" in claim_norm or "hủy bỏ" in claim_norm:
+        checks.append("bãi bỏ" in relation_norm or "hủy bỏ" in relation_norm)
+    if "sửa đổi" in claim_norm or "bổ sung" in claim_norm:
+        checks.append("sửa đổi" in relation_norm or "bổ sung" in relation_norm)
+    if "thay thế" in claim_norm:
+        checks.append("thay thế" in relation_norm)
+    if "đình chỉ" in claim_norm:
+        checks.append("đình chỉ" in relation_norm)
+    return all(checks) if checks else True
+
+
+def _relation_target_matches(
+    relation: AmendmentRelation,
+    claim_target_parsed: _ParsedUid,
+    mentions: Sequence[_LocatorMention],
+    *,
+    allow_descendant: bool,
+) -> bool:
+    for mention in mentions:
+        if _uid_matches_mention(claim_target_parsed, mention):
+            return True
+        if (
+            allow_descendant
+            and relation.scope == "via_parent"
+            and _mention_within_parsed(claim_target_parsed, mention)
+        ):
+            return True
+    return False
+
+
+def _mention_within_parsed(parsed: _ParsedUid, mention: _LocatorMention) -> bool:
+    if _normalize_value(parsed.article) != _normalize_value(mention.article):
+        return False
+    if mention.document is not None and _normalize_document(
+        parsed.document
+    ) != _normalize_document(mention.document):
+        return False
+    if parsed.clause is not None:
+        if mention.clause is None or _normalize_value(
+            parsed.clause
+        ) != _normalize_value(mention.clause):
+            return False
+    return True
+
+
+def _check_amendments(
+    *,
+    claim_norm: str,
+    claim_index: int,
+    mentions: Sequence[_LocatorMention],
+    cited_uids: set[str],
+    parsed_by_id: dict[str, _ParsedUid],
+    relations: Sequence[AmendmentRelation],
+    add: Callable[[str, int, str | None], None],
+) -> None:
+    if not any(term in claim_norm for term in _AMENDMENT_TERMS):
+        return
+    involved = [
+        relation
+        for relation in relations
+        if _relation_touches_evidence(relation, cited_uids, parsed_by_id.values())
+    ]
+    if not involved:
+        add("amendment_relation_missing", claim_index, None)
+        return
+    target_connected = False
+    scope_valid = True
+    for relation in involved:
+        if relation.scope not in {"direct", "via_parent"}:
+            scope_valid = False
+            continue
+        exact_amending = relation.amending_uid in cited_uids
+        exact_amended = relation.amended_uid in cited_uids
+        if exact_amending and not exact_amended:
+            target_uids = [relation.amended_uid]
+        else:
+            target_uids = [relation.amending_uid, relation.amended_uid]
+        type_matches = _relation_type_matches(claim_norm, relation.relation_type)
+        for target_uid in target_uids:
+            parsed_target = _parse_uid(target_uid)
+            if parsed_target is None:
+                continue
+            target_matches = _relation_target_matches(
+                relation,
+                parsed_target,
+                mentions,
+                allow_descendant=(
+                    relation.scope == "via_parent"
+                    and target_uid == relation.amended_uid
+                ),
+            )
+            if target_matches:
+                target_connected = True
+                if type_matches:
+                    return
+    if not scope_valid and not target_connected:
+        add("amendment_scope_mismatch", claim_index, None)
+    elif target_connected:
+        add("amendment_type_mismatch", claim_index, None)
+    else:
+        add("amendment_target_mismatch", claim_index, None)
+
+
+def _evidence_text(evidence: Sequence[Evidence]) -> str:
+    return _normalize_text(" ".join(item.quote for item in evidence))
+
+
+def _extract_amounts(text: str) -> set[Decimal]:
+    amounts: set[Decimal] = set()
+    for match in _AMOUNT_RE.finditer(text):
+        scale = match.group("scale")
+        unit = match.group("unit")
+        if scale is None and unit is None:
+            continue
+        value = _parse_decimal(match.group("number"))
+        if value is None:
+            continue
+        if scale is not None:
+            value *= _AMOUNT_SCALES[scale.casefold()]
+        amounts.add(value)
+    return amounts
+
+
+def _parse_decimal(raw: str) -> Decimal | None:
+    text = re.sub(r"\s+", "", raw)
+    if "." in text and "," in text:
+        if text.rfind(",") > text.rfind("."):
+            text = text.replace(".", "").replace(",", ".")
+        else:
+            text = text.replace(",", "")
+    elif "," in text:
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", text):
+            text = text.replace(",", "")
+        else:
+            text = text.replace(",", ".")
+    elif "." in text and re.fullmatch(r"\d{1,3}(?:\.\d{3})+", text):
+        text = text.replace(".", "")
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def _check_amounts(
+    claim_text: str,
+    cited: Sequence[Evidence],
+    claim_index: int,
+    add: Callable[[str, int, str | None], None],
+) -> None:
+    claim_amounts = _extract_amounts(claim_text)
+    if not claim_amounts:
+        return
+    evidence_amounts: set[Decimal] = set()
+    for item in cited:
+        evidence_amounts |= _extract_amounts(item.quote)
+    if not claim_amounts <= evidence_amounts:
+        add("amount_mismatch", claim_index, None)
+
+
+def _extract_dates(text: str) -> set[str]:
+    tokens: set[str] = set()
+
+    def add_date(day: int, month: int, year: int) -> None:
+        if not (1 <= day <= 31 and 1 <= month <= 12 and 1000 <= year <= 9999):
+            return
+        tokens.add(f"{day:02d}/{month:02d}/{year}")
+        tokens.add(f"month:{month:02d}/{year}")
+
+    for match in _ISO_DATE_RE.finditer(text):
+        add_date(int(match.group(3)), int(match.group(2)), int(match.group(1)))
+    for match in _NUMERIC_DATE_RE.finditer(text):
+        add_date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    for match in _WORD_DATE_RE.finditer(text):
+        add_date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    for match in _MONTH_YEAR_RE.finditer(text):
+        month = int(match.group(1))
+        year = int(match.group(2))
+        if 1 <= month <= 12 and 1000 <= year <= 9999:
+            tokens.add(f"month:{month:02d}/{year}")
+    return tokens
+
+
+def _check_dates(
+    question: str,
+    claim: Claim,
+    cited: Sequence[Evidence],
+    claim_index: int,
+    add: Callable[[str, int, str | None], None],
+) -> None:
+    claim_dates = _extract_dates(claim.text)
+    if not claim_dates:
+        return
+    allowed = _extract_dates(question)
+    for item in cited:
+        allowed |= _extract_dates(item.quote)
+        if item.effective_date:
+            allowed |= _extract_dates(item.effective_date)
+        if item.expire_date:
+            allowed |= _extract_dates(item.expire_date)
+    if not claim_dates <= allowed:
+        add("date_mismatch", claim_index, None)
+
+
+def _temporal_requirement(claim_norm: str, claim_text: str) -> str | None:
+    has_date = bool(_extract_dates(claim_text))
+    has_transition_trigger = any(
+        term in claim_norm for term in _TRANSITION_CLAIM_TRIGGERS
+    )
+    has_effect = "hiệu lực" in claim_norm
+    has_application = any(
+        term in claim_norm for term in ("áp dụng", "xử phạt", "xử lý")
+    )
+    if has_transition_trigger and (has_application or has_date or has_effect):
+        return "effect_transition"
+    if has_date and (has_application or has_effect):
+        transition_date = any(
+            term in claim_norm
+            for term in (
+                "trước ngày",
+                "sau ngày",
+                "kể từ ngày",
+                "chuyển tiếp",
+                "thời điểm",
+                "hành vi",
+            )
+        )
+        return "effect_transition" if transition_date else "effect"
+    if has_effect and any(
+        term in claim_norm
+        for term in ("từ ngày", "hiệu lực thi hành", "có hiệu lực từ")
+    ):
+        return "effect"
+    return None
+
+
+def _check_temporal_basis(
+    claim_norm: str,
+    claim_text: str,
+    cited: Sequence[Evidence],
+    claim_index: int,
+    add: Callable[[str, int, str | None], None],
+) -> None:
+    requirement = _temporal_requirement(claim_norm, claim_text)
+    if requirement is None:
+        return
+    evidence_norm = _evidence_text(cited)
+    has_effect = any(term in evidence_norm for term in _EFFECT_TERMS)
+    has_transition = any(term in evidence_norm for term in _TRANSITION_TERMS)
+    if not has_effect or (requirement == "effect_transition" and not has_transition):
+        add("temporal_basis_missing", claim_index, None)
+
+
+def _subject_families(text: str) -> set[str]:
+    families: set[str] = set()
+    for family, pattern in _SUBJECT_PATTERNS.items():
+        if pattern.search(text):
+            families.add(family)
+    return families
+
+
+def _check_subjects(
+    claim_text: str,
+    cited: Sequence[Evidence],
+    claim_index: int,
+    add: Callable[[str, int, str | None], None],
+) -> None:
+    claim_families = _subject_families(claim_text)
+    if not claim_families:
+        return
+    claim_amounts = _extract_amounts(claim_text)
+    if not claim_amounts:
+        return
+    evidence_families: set[str] = set()
+    for item in cited:
+        evidence_families |= _subject_families(item.quote)
+    if not claim_families <= evidence_families:
+        add("subject_mismatch", claim_index, None)
+
+
+def _check_contradictions(
+    *,
+    claim_norm: str,
+    claim_index: int,
+    cited: Sequence[Evidence],
+    cited_uids: set[str],
+    relations: Sequence[AmendmentRelation],
+    add: Callable[[str, int, str | None], None],
+) -> None:
+    active_claim = any(term in claim_norm for term in _ACTIVE_STATUS_TERMS) and not any(
+        term in claim_norm for term in _INACTIVE_STATUS_TERMS
+    )
+    inactive_claim = any(term in claim_norm for term in _INACTIVE_STATUS_TERMS)
+    statuses = [
+        _normalize_text(item.status)
+        for item in cited
+        if item.status is not None and item.status.strip()
+    ]
+    repeal_targets_evidence = any(
+        "bãi bỏ" in _normalize_text(relation.relation_type)
+        and (relation.amended_uid in cited_uids)
+        for relation in relations
+    )
+    if active_claim and (
+        any(
+            any(term in status for term in _INACTIVE_STATUS_TERMS)
+            for status in statuses
+        )
+        or repeal_targets_evidence
+    ):
+        add("contradiction_detected", claim_index, None)
+        return
+    if (
+        inactive_claim
+        and statuses
+        and all(
+            any(term in status for term in _ACTIVE_STATUS_TERMS) for status in statuses
+        )
+    ):
+        if not any(relation.amended_uid in cited_uids for relation in relations):
+            add("contradiction_detected", claim_index, None)
+            return
+    quotes = _evidence_text(cited)
+    if active_claim:
+        status_active = any(
+            any(term in status for term in _ACTIVE_STATUS_TERMS) for status in statuses
+        )
+        if not status_active and "hiệu lực" not in quotes:
+            add("effect_basis_missing", claim_index, None)
+    if inactive_claim:
+        status_inactive = any(
+            any(term in status for term in _INACTIVE_STATUS_TERMS)
+            for status in statuses
+        )
+        quote_inactive = any(
+            term in quotes
+            for term in (
+                "hết hiệu lực",
+                "không còn hiệu lực",
+                "bị thay thế",
+                "bị bãi bỏ",
+                "bãi bỏ",
+                "hủy bỏ",
+            )
+        )
+        relation_repeal = any(
+            (
+                "bãi bỏ" in _normalize_text(relation.relation_type)
+                or "hủy bỏ" in _normalize_text(relation.relation_type)
+            )
+            and (
+                relation.amended_uid in cited_uids
+                or relation.amending_uid in cited_uids
+            )
+            for relation in relations
+        )
+        if not (status_inactive or quote_inactive or relation_repeal):
+            add("effect_basis_missing", claim_index, None)
+
+
+__all__ = [
+    "EvidenceSource",
+    "SemanticVerdict",
+    "ValidationIssue",
+    "Verdict",
+    "VerificationFormatError",
+    "parse_verification_response",
+    "validate_claims",
+]
