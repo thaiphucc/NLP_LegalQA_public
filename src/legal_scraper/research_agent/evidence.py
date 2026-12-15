@@ -124,6 +124,12 @@ _TRANSITION_TERMS = (
     "phát hiện hành vi",
 )
 _TRANSITION_CLAIM_TRIGGERS = _TRANSITION_TERMS
+_CLAIM_BOUNDARY_RE = re.compile(r"[;\r\n]+|(?<=[.!?])\s+")
+_CLAIM_COMMA_SPLIT_RE = re.compile(r",\s+")
+_CLAIM_COORDINATION_SPLIT_RE = re.compile(
+    r"\b(?:trong\s+khi|và|nhưng|còn)\b",
+    re.IGNORECASE | re.UNICODE,
+)
 _ACTIVE_STATUS_TERMS = ("còn hiệu lực", "đang có hiệu lực")
 _INACTIVE_STATUS_TERMS = (
     "hết hiệu lực",
@@ -732,9 +738,11 @@ def _temporal_requirement(claim_norm: str, claim_text: str) -> str | None:
     has_application = any(
         term in claim_norm for term in ("áp dụng", "xử phạt", "xử lý")
     )
-    if has_transition_trigger and (has_application or has_date or has_effect):
+    if has_transition_trigger:
         return "effect_transition"
-    if has_date and (has_application or has_effect):
+    if has_date and (has_application or "hành vi" in claim_norm):
+        return "effect_transition"
+    if has_date and has_effect:
         return "effect"
     if has_effect and any(
         term in claim_norm
@@ -769,6 +777,35 @@ def _subject_families(text: str) -> set[str]:
     return families
 
 
+def _split_claim_segments(claim_text: str) -> list[str]:
+    fragments: list[str] = []
+    for boundary_part in _CLAIM_BOUNDARY_RE.split(claim_text):
+        for comma_part in _CLAIM_COMMA_SPLIT_RE.split(boundary_part):
+            for fragment in _CLAIM_COORDINATION_SPLIT_RE.split(comma_part):
+                cleaned = fragment.strip()
+                if cleaned:
+                    fragments.append(cleaned)
+    segments: list[tuple[str, set[str], set[Decimal]]] = []
+    for fragment in fragments:
+        families = _subject_families(fragment)
+        amounts = _extract_amounts(fragment)
+        if not segments:
+            segments.append((fragment, families, amounts))
+            continue
+        current_text, current_families, current_amounts = segments[-1]
+        current_complete = bool(current_families and current_amounts)
+        fragment_complete = bool(families and amounts)
+        if current_complete and fragment_complete:
+            segments.append((fragment, families, amounts))
+        else:
+            segments[-1] = (
+                f"{current_text} {fragment}".strip(),
+                current_families | families,
+                current_amounts | amounts,
+            )
+    return [text for text, _, _ in segments]
+
+
 def _check_subjects(
     claim_text: str,
     cited: Sequence[Evidence],
@@ -789,22 +826,27 @@ def _check_subjects(
         evidence_families |= families
     if not claim_families <= evidence_families:
         add("subject_mismatch", claim_index, None)
-    family_association_missing = any(
-        not any(
-            family in families and bool(amounts & claim_amounts)
-            for families, amounts in quote_data
+    for segment in _split_claim_segments(claim_text):
+        segment_families = _subject_families(segment)
+        segment_amounts = _extract_amounts(segment)
+        if not segment_families or not segment_amounts:
+            continue
+        family_association_missing = any(
+            not any(
+                family in families and bool(amounts & segment_amounts)
+                for families, amounts in quote_data
+            )
+            for family in segment_families
         )
-        for family in claim_families
-    )
-    amount_association_missing = any(
-        not any(
-            bool(families & claim_families) and amount in amounts
-            for families, amounts in quote_data
+        amount_association_missing = any(
+            not any(
+                bool(families & segment_families) and amount in amounts
+                for families, amounts in quote_data
+            )
+            for amount in segment_amounts
         )
-        for amount in claim_amounts
-    )
-    if family_association_missing or amount_association_missing:
-        add("subject_amount_mismatch", claim_index, None)
+        if family_association_missing or amount_association_missing:
+            add("subject_amount_mismatch", claim_index, None)
 
 
 def _check_contradictions(

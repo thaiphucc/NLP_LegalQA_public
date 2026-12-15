@@ -843,3 +843,135 @@ def test_date_ranges_are_not_extracted_as_amounts() -> None:
 
     assert "amount_mismatch" not in codes(issues)
     assert issues == []
+
+
+@pytest.mark.parametrize("separator", [", ", "; ", " và "])
+def test_swapped_subject_amount_association_is_rejected(separator: str) -> None:
+    motorcycle = make_evidence(
+        EV_A,
+        quote="Người điều khiển xe máy bị phạt tiền 7.000.000 đồng.",
+    )
+    car = make_evidence(
+        EV_B,
+        uid="100/2019/NĐ-CP::article::7",
+        quote="Người điều khiển xe ô tô bị phạt tiền 5.000.000 đồng.",
+    )
+    claim = make_claim(
+        f"Người điều khiển xe máy bị phạt 5.000.000 đồng{separator}"
+        "người điều khiển xe ô tô bị phạt 7.000.000 đồng.",
+        EV_A,
+        EV_B,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([motorcycle, car]))
+
+    assert "subject_amount_mismatch" in codes(issues)
+
+
+def test_multi_subject_same_amount_association_stays_joined() -> None:
+    motorcycle = make_evidence(
+        EV_A,
+        quote="Người điều khiển xe máy bị phạt tiền 5.000.000 đồng.",
+    )
+    car = make_evidence(
+        EV_B,
+        uid="100/2019/NĐ-CP::article::7",
+        quote="Người điều khiển xe ô tô bị phạt tiền 5.000.000 đồng.",
+    )
+    claim = make_claim(
+        "Người điều khiển xe máy và người điều khiển xe ô tô bị phạt 5.000.000 đồng.",
+        EV_A,
+        EV_B,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([motorcycle, car]))
+
+    assert issues == []
+
+
+def test_semicolon_separated_subject_amounts_allow_matched_quotes() -> None:
+    motorcycle = make_evidence(
+        EV_A,
+        quote="Người điều khiển xe máy bị phạt tiền 5.000.000 đồng.",
+    )
+    car = make_evidence(
+        EV_B,
+        uid="100/2019/NĐ-CP::article::7",
+        quote="Người điều khiển xe ô tô bị phạt tiền 7.000.000 đồng.",
+    )
+    claim = make_claim(
+        "Người điều khiển xe máy bị phạt 5.000.000 đồng; người điều khiển "
+        "xe ô tô bị phạt 7.000.000 đồng.",
+        EV_A,
+        EV_B,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([motorcycle, car]))
+
+    assert issues == []
+
+
+def test_dated_application_requires_transitional_basis() -> None:
+    effective_only = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    transitional = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Trường hợp hành vi vi phạm đã kết thúc trước ngày Nghị định "
+                    "này có hiệu lực thi hành thì áp dụng quy định tại thời điểm "
+                    "thực hiện hành vi để xử phạt."
+                )
+            )
+        ]
+    )
+    claim = make_claim("Áp dụng Nghị định mới cho hành vi ngày 01/12/2024.", EV_A)
+    question = "Tình huống ngày 01/12/2024."
+
+    missing = validate_claims(question, [claim], effective_only)
+    supported = validate_claims(question, [claim], transitional)
+
+    assert "temporal_basis_missing" in codes(missing)
+    assert "temporal_basis_missing" not in codes(supported)
+    assert supported == []
+
+
+def test_dated_behavior_requires_transitional_basis() -> None:
+    effective_only = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    transitional = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Trường hợp hành vi vi phạm đang được thực hiện, thì áp dụng "
+                    "nghị định đang có hiệu lực tại thời điểm phát hiện hành vi "
+                    "vi phạm để xử phạt."
+                )
+            )
+        ]
+    )
+    claim = make_claim("Hành vi ngày 01/12/2024 cần được xem xét.", EV_A)
+    question = "Tình huống ngày 01/12/2024."
+
+    missing = validate_claims(question, [claim], effective_only)
+    supported = validate_claims(question, [claim], transitional)
+
+    assert "temporal_basis_missing" in codes(missing)
+    assert "temporal_basis_missing" not in codes(supported)
+    assert supported == []
