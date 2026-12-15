@@ -1124,7 +1124,9 @@ def test_system_prompt_states_rules_and_limits_without_target_references() -> No
         "incoming trên điều khoản đích",
         "outgoing chỉ theo cạnh xuất phát từ chính ref",
         "Clause/Point con",
-        "tránh tách thành các nhận định trùng lặp",
+        "mỗi claim nên chứa một kết luận trực tiếp",
+        "không gộp các vế khác nhau",
+        "Nếu các nguồn mâu thuẫn",
         "tìm bằng nội dung",
         "không suy ra hiệu lực chỉ từ việc thiếu cạnh",
         "3 lượt tra cứu",
@@ -1615,7 +1617,7 @@ def test_agent_limits_validate_positive_values_and_are_frozen() -> None:
     assert limits.max_tool_calls == 8
     assert limits.max_model_calls == 12
     assert limits.timeout_seconds == 120.0
-    assert limits.max_output_tokens == 4096
+    assert limits.max_output_tokens == 8192
     assert limits.max_observation_chars == 24000
     with pytest.raises(FrozenInstanceError):
         limits.max_tool_calls = 1  # type: ignore[misc]

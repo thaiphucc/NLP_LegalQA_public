@@ -124,7 +124,7 @@ class AgentLimits:
     max_tool_calls: int = 8
     max_model_calls: int = 12
     timeout_seconds: float = 120.0
-    max_output_tokens: int = 4096
+    max_output_tokens: int = 8192
     max_observation_chars: int = 24000
     clock: Callable[[], float] = field(default=time.monotonic)
 
@@ -275,8 +275,10 @@ def _build_system_prompt(limits: AgentLimits) -> str:
         "- Ứng viên từ search_provisions chỉ là bản xem trước, không được trích dẫn. "
         "Chỉ trích dẫn evidence_id do read_provision trả về trong chính lần chạy này; "
         "mọi nhận định trong submit_answer phải có evidence_ids hợp lệ. Khi gọi "
-        "submit_answer, hãy gộp các nhận định trực tiếp trả lời câu hỏi và tránh tách "
-        "thành các nhận định trùng lặp để tiết kiệm ngân sách kiểm chứng.\n"
+        "submit_answer, mỗi claim nên chứa một kết luận trực tiếp cho một vế/sự kiện; "
+        "không gộp các vế khác nhau (ví dụ bãi bỏ và chuyển tiếp) vào cùng một claim, "
+        "chỉ nêu locator thuộc kết luận đó và trích đúng evidence cho claim; tránh tạo "
+        "nhận định trùng lặp để tiết kiệm ngân sách kiểm chứng.\n"
         "- Với sửa đổi, dùng follow_amendments đúng chiều: incoming trên điều khoản "
         "đích (hoặc Điều/Khoản bao quanh) để tìm bên sửa đổi/bãi bỏ; outgoing chỉ theo "
         "cạnh xuất phát từ chính ref, không gồm cạnh của Clause/Point con (kể cả khi "
@@ -289,6 +291,10 @@ def _build_system_prompt(limits: AgentLimits) -> str:
         "- Nếu thiếu dữ kiện cần thiết để trả lời, dùng ask_clarification để hỏi lại; "
         "nếu không thể kết luận bằng căn cứ hiện có, dùng abstain với danh sách phần "
         "còn thiếu.\n"
+        "- Với câu hỏi nhiều vế, không bỏ qua im lặng vế nào: nếu chỉ có căn cứ cho "
+        "một phần, nêu rõ phần chưa đủ căn cứ (nộp nhận định cho phần có căn cứ hoặc "
+        "dùng abstain nếu không thể kết luận). Nếu các nguồn mâu thuẫn, nêu rõ mâu "
+        "thuẫn và không tự chọn một nguồn khi thiếu căn cứ ưu tiên.\n"
         "- Không dùng ngày hôm nay thay cho ngày xảy ra hành vi. Kết luận áp dụng theo "
         "thời điểm hoặc chuyển tiếp chỉ được đưa ra khi có đủ căn cứ về hiệu lực, "
         "ngoại lệ và quy định chuyển tiếp liên quan; nếu không, chỉ mô tả nội dung văn "
