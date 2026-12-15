@@ -11,6 +11,13 @@ from typing import Sequence
 
 from legal_scraper.national.catalog import inventory
 from legal_scraper.national.coverage import build_coverage, write_coverage
+from legal_scraper.national.graph import initialize_store, load_national_config
+from legal_scraper.national.release import (
+    create_backup,
+    publish,
+    restore_backup,
+    verify_backup,
+)
 from legal_scraper.national.source import (
     LiveAuthorization,
     OfflineModeError,
@@ -48,6 +55,40 @@ def _build_parser() -> argparse.ArgumentParser:
     coverage_parser.add_argument("--run-id", required=True)
     coverage_parser.add_argument("--data-dir", type=Path)
     coverage_parser.add_argument("--output", type=Path)
+
+    init_parser = subparsers.add_parser(
+        "init-store",
+        help="Deliberately initialize the isolated national Neo4j store identity",
+    )
+    init_parser.add_argument("--store-id")
+
+    publish_parser = subparsers.add_parser(
+        "publish",
+        help="Publish a local snapshot into the isolated national graph",
+    )
+    publish_parser.add_argument("--snapshot-id", required=True)
+    publish_parser.add_argument("--profile", default="fulltext")
+    publish_parser.add_argument("--data-dir", type=Path)
+
+    backup_parser = subparsers.add_parser(
+        "backup",
+        help="Back up catalog, objects, manifests, and run reports",
+    )
+    backup_parser.add_argument("--backup-dir", type=Path, required=True)
+    backup_parser.add_argument("--data-dir", type=Path)
+
+    verify_parser = subparsers.add_parser(
+        "verify-backup",
+        help="Verify checksums of a logical backup",
+    )
+    verify_parser.add_argument("--backup-dir", type=Path, required=True)
+
+    restore_parser = subparsers.add_parser(
+        "restore-backup",
+        help="Restore a logical backup into an empty directory",
+    )
+    restore_parser.add_argument("--backup-dir", type=Path, required=True)
+    restore_parser.add_argument("--target-dir", type=Path, required=True)
     return parser
 
 
@@ -83,6 +124,84 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "run_id": coverage.run_id,
                 "status": coverage.status,
                 "coverage_path": str(output_path),
+            }
+        )
+        return 0
+
+    if args.command == "init-store":
+        try:
+            config = load_national_config()
+            store_id = args.store_id or config.store_id
+            driver = config.create_driver()
+            try:
+                initialize_store(driver, store_id)
+            finally:
+                driver.close()
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json({"status": "initialized", "store_id": store_id})
+        return 0
+
+    if args.command == "publish":
+        try:
+            report = publish(
+                args.snapshot_id,
+                store=NationalStore(args.data_dir),
+                profile=args.profile,
+            )
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(
+            {
+                "snapshot_id": report.snapshot_id,
+                "publish_run_id": report.publish_run_id,
+                "status": report.status,
+                "resumed": report.resumed,
+                "manifest_hash": report.manifest_hash,
+                "counts_actual": report.counts_actual,
+                "unresolved_references": report.unresolved_references,
+                "indexes": report.indexes,
+            }
+        )
+        return 0
+
+    if args.command == "backup":
+        try:
+            report = create_backup(NationalStore(args.data_dir), args.backup_dir)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(
+            {
+                "backup_path": report.path,
+                "file_count": report.file_count,
+                "total_bytes": report.total_bytes,
+                "checksums_hash": report.checksums_hash,
+            }
+        )
+        return 0
+
+    if args.command == "verify-backup":
+        try:
+            summary = verify_backup(args.backup_dir)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(summary)
+        return 0
+
+    if args.command == "restore-backup":
+        try:
+            restored = restore_backup(args.backup_dir, args.target_dir)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(
+            {
+                "target_dir": str(restored.data_dir),
+                "status": "restored",
             }
         )
         return 0

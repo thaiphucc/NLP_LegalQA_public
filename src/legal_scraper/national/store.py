@@ -2531,6 +2531,27 @@ class NationalStore:
             ).fetchall()
         return [str(row["revision_id"]) for row in rows]
 
+    def update_snapshot_status(
+        self,
+        snapshot_id: str,
+        status: str,
+        *,
+        manifest_path: str | None = None,
+        coverage_path: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE snapshots
+                SET status = ?,
+                    manifest_path = COALESCE(?, manifest_path),
+                    coverage_path = COALESCE(?, coverage_path)
+                WHERE snapshot_id = ?
+                """,
+                (status, manifest_path, coverage_path, snapshot_id),
+            )
+
     def list_snapshots(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as connection:
             if status is None:

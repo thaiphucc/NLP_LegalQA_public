@@ -1,0 +1,31 @@
+name: legalqa-national
+
+services:
+  neo4j:
+    image: neo4j:5.26.35@sha256:11840c0d05d796e092205eea604aec64d447e3f259fb7bde105d0adc14c8dd4f
+    ports:
+      - "127.0.0.1:7688:7687"
+    environment:
+      NEO4J_AUTH_FILE: /run/secrets/neo4j_auth
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 512m
+    volumes:
+      - national_neo4j_data:/data
+    secrets:
+      - neo4j_auth
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+secrets:
+  neo4j_auth:
+    file: ${NATIONAL_NEO4J_AUTH_FILE:?NATIONAL_NEO4J_AUTH_FILE must point to the Docker secret file}
+
+volumes:
+  national_neo4j_data:
+    name: ${NATIONAL_NEO4J_VOLUME:-legalqa-national-data}
