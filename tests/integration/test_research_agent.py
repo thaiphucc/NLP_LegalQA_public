@@ -487,7 +487,7 @@ def test_live_opencode_go_native_tool_round_trip():
             follow_up,
             None,
             session_id="live_tool_probe",
-            max_tokens=16,
+            max_tokens=256,
             timeout_seconds=30,
         )
         assert second_turn.action is None
