@@ -1,0 +1,1729 @@
+{
+  "fixture_version": 1,
+  "synthetic_fixture": true,
+  "origin": "Hand-authored for national acceptance suite; no qa_dataset or pilot holdout rows reused.",
+  "cases": [
+    {
+      "case_id": "R01",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Luật 101/2025/QH15 quy định gì về Người điều khiển xe điện phải mang theo chứng nhận an?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Người điều khiển xe điện phải mang theo chứng nhận an toàn pin khi tham gia giao thông đường bộ"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-01",
+          "document_number": "101/2025/QH15",
+          "structural_path": "main/article:1/clause:1",
+          "quote": "1. Người điều khiển xe điện phải mang theo chứng nhận an toàn pin khi tham gia giao thông đường bộ."
+        }
+      ]
+    },
+    {
+      "case_id": "R02",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Luật 101/2025/QH15 quy định gì về Trạm sạc công cộng phải công bố công suất tối đa?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Trạm sạc công cộng phải công bố công suất tối đa và thời gian chờ trước khi bắt đầu phiên sạc"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-01",
+          "document_number": "101/2025/QH15",
+          "structural_path": "main/article:1/clause:2",
+          "quote": "2. Trạm sạc công cộng phải công bố công suất tối đa và thời gian chờ trước khi bắt đầu phiên sạc."
+        }
+      ]
+    },
+    {
+      "case_id": "R03",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Luật 101/2025/QH15 quy định gì về Doanh nghiệp vận tải phải ghi nhật ký hành trình của?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Doanh nghiệp vận tải phải ghi nhật ký hành trình của xe điện theo từng chuyến và lưu tối thiểu mười hai tháng"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-01",
+          "document_number": "101/2025/QH15",
+          "structural_path": "main/article:1/clause:3",
+          "quote": "3. Doanh nghiệp vận tải phải ghi nhật ký hành trình của xe điện theo từng chuyến và lưu tối thiểu mười hai tháng."
+        }
+      ]
+    },
+    {
+      "case_id": "R04",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Luật 101/2025/QH15 quy định gì về Xe buýt điện ưu tiên được sử dụng làn đường riêng?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Xe buýt điện ưu tiên được sử dụng làn đường riêng trong giờ cao điểm nếu có biển báo hợp lệ"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-01",
+          "document_number": "101/2025/QH15",
+          "structural_path": "main/article:1/clause:4",
+          "quote": "4. Xe buýt điện ưu tiên được sử dụng làn đường riêng trong giờ cao điểm nếu có biển báo hợp lệ."
+        }
+      ]
+    },
+    {
+      "case_id": "R05",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Luật 101/2025/QH15 quy định gì về Mức phạt đối với tổ chức vi phạm quy định sạc?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Mức phạt đối với tổ chức vi phạm quy định sạc pin điện là bốn mươi triệu đồng cho mỗi hành vi"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-01",
+          "document_number": "101/2025/QH15",
+          "structural_path": "main/article:1/clause:5",
+          "quote": "5. Mức phạt đối với tổ chức vi phạm quy định sạc pin điện là bốn mươi triệu đồng cho mỗi hành vi."
+        }
+      ]
+    },
+    {
+      "case_id": "R06",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Thông tư 202/2025/TT-BXD quy định gì về Móng trụ sạc ngoài trời phải cao hơn mặt đất tối?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Móng trụ sạc ngoài trời phải cao hơn mặt đất tối thiểu hai mươi xăng-ti-mét để tránh ngập nước"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-02",
+          "document_number": "202/2025/TT-BXD",
+          "structural_path": "main/article:1/clause:1",
+          "quote": "1. Móng trụ sạc ngoài trời phải cao hơn mặt đất tối thiểu hai mươi xăng-ti-mét để tránh ngập nước."
+        }
+      ]
+    },
+    {
+      "case_id": "R07",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Thông tư 202/2025/TT-BXD quy định gì về Tủ điện trạm sạc phải có cảnh báo rò điện tự?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Tủ điện trạm sạc phải có cảnh báo rò điện tự động và nút ngắt khẩn cấp trong bán kính năm mét"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-02",
+          "document_number": "202/2025/TT-BXD",
+          "structural_path": "main/article:1/clause:2",
+          "quote": "2. Tủ điện trạm sạc phải có cảnh báo rò điện tự động và nút ngắt khẩn cấp trong bán kính năm mét."
+        }
+      ]
+    },
+    {
+      "case_id": "R08",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Thông tư 202/2025/TT-BXD quy định gì về Khoảng cách an toàn từ trụ sạc đến cửa ra vào?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Khoảng cách an toàn từ trụ sạc đến cửa ra vào công trình công cộng tối thiểu là ba mét"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-02",
+          "document_number": "202/2025/TT-BXD",
+          "structural_path": "main/article:1/clause:3",
+          "quote": "3. Khoảng cách an toàn từ trụ sạc đến cửa ra vào công trình công cộng tối thiểu là ba mét."
+        }
+      ]
+    },
+    {
+      "case_id": "R09",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Thông tư 202/2025/TT-BXD quy định gì về Biển báo trạm sạc phải ghi rõ điện áp, dòng điện?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Biển báo trạm sạc phải ghi rõ điện áp, dòng điện và số cổng sạc khả dụng tại thời điểm quan sát"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-02",
+          "document_number": "202/2025/TT-BXD",
+          "structural_path": "main/article:1/clause:4",
+          "quote": "4. Biển báo trạm sạc phải ghi rõ điện áp, dòng điện và số cổng sạc khả dụng tại thời điểm quan sát."
+        }
+      ]
+    },
+    {
+      "case_id": "R10",
+      "category": "retrieval",
+      "subcategory": "retrieval_active",
+      "query": "Thông tư 202/2025/TT-BXD quy định gì về Hồ sơ nghiệm thu trạm sạc phải kèm ảnh hiện trường?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Hồ sơ nghiệm thu trạm sạc phải kèm ảnh hiện trường và biên bản đo điện trở tiếp địa"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-active-02",
+          "document_number": "202/2025/TT-BXD",
+          "structural_path": "main/article:1/clause:5",
+          "quote": "5. Hồ sơ nghiệm thu trạm sạc phải kèm ảnh hiện trường và biên bản đo điện trở tiếp địa."
+        }
+      ]
+    },
+    {
+      "case_id": "R11",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Nghị định 88/2018/NĐ-CP quy định gì về Xe công nghệ cũ nhập khẩu phải có giấy chứng nhận?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Xe công nghệ cũ nhập khẩu phải có giấy chứng nhận kiểm định khí thải do cơ quan được phân cấp cấp"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-01",
+          "document_number": "88/2018/NĐ-CP",
+          "structural_path": "main/article:1/clause:1",
+          "quote": "1. Xe công nghệ cũ nhập khẩu phải có giấy chứng nhận kiểm định khí thải do cơ quan được phân cấp cấp."
+        }
+      ]
+    },
+    {
+      "case_id": "R12",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Nghị định 88/2018/NĐ-CP quy định gì về Chủ xe phải dán nhãn nhận diện xe công nghệ cũ?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Chủ xe phải dán nhãn nhận diện xe công nghệ cũ ở góc dưới bên phải kính chắn gió phía trước"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-01",
+          "document_number": "88/2018/NĐ-CP",
+          "structural_path": "main/article:1/clause:2",
+          "quote": "2. Chủ xe phải dán nhãn nhận diện xe công nghệ cũ ở góc dưới bên phải kính chắn gió phía trước."
+        }
+      ]
+    },
+    {
+      "case_id": "R13",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Nghị định 88/2018/NĐ-CP quy định gì về Trung tâm đăng kiểm thu phí kiểm định xe công nghệ?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Trung tâm đăng kiểm thu phí kiểm định xe công nghệ cũ theo mức do ủy ban nhân dân cấp tỉnh quy định"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-01",
+          "document_number": "88/2018/NĐ-CP",
+          "structural_path": "main/article:1/clause:3",
+          "quote": "3. Trung tâm đăng kiểm thu phí kiểm định xe công nghệ cũ theo mức do ủy ban nhân dân cấp tỉnh quy định."
+        }
+      ]
+    },
+    {
+      "case_id": "R14",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Nghị định 88/2018/NĐ-CP quy định gì về Xe công nghệ cũ quá mười lăm năm sử dụng không?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Xe công nghệ cũ quá mười lăm năm sử dụng không được cấp phép vận tải hành khách liên tỉnh"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-01",
+          "document_number": "88/2018/NĐ-CP",
+          "structural_path": "main/article:1/clause:4",
+          "quote": "4. Xe công nghệ cũ quá mười lăm năm sử dụng không được cấp phép vận tải hành khách liên tỉnh."
+        }
+      ]
+    },
+    {
+      "case_id": "R15",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Nghị định 88/2018/NĐ-CP quy định gì về Hồ sơ chuyển nhượng xe công nghệ cũ phải ghi rõ?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Hồ sơ chuyển nhượng xe công nghệ cũ phải ghi rõ số khung, số máy và tình trạng động cơ"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-01",
+          "document_number": "88/2018/NĐ-CP",
+          "structural_path": "main/article:1/clause:5",
+          "quote": "5. Hồ sơ chuyển nhượng xe công nghệ cũ phải ghi rõ số khung, số máy và tình trạng động cơ."
+        }
+      ]
+    },
+    {
+      "case_id": "R16",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Thông tư 45/2019/TT-BYT quy định gì về Người bán hàng ăn uống đường phố phải có khăn che?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Người bán hàng ăn uống đường phố phải có khăn che miệng khi tiếp xúc trực tiếp với thực phẩm chín"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-02",
+          "document_number": "45/2019/TT-BYT",
+          "structural_path": "main/article:1/clause:1",
+          "quote": "1. Người bán hàng ăn uống đường phố phải có khăn che miệng khi tiếp xúc trực tiếp với thực phẩm chín."
+        }
+      ]
+    },
+    {
+      "case_id": "R17",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Thông tư 45/2019/TT-BYT quy định gì về Xe bán hàng phải đặt cách miệng cống thoát nước tối?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Xe bán hàng phải đặt cách miệng cống thoát nước tối thiểu ba mét và có thùng rác có nắp"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-02",
+          "document_number": "45/2019/TT-BYT",
+          "structural_path": "main/article:1/clause:2",
+          "quote": "2. Xe bán hàng phải đặt cách miệng cống thoát nước tối thiểu ba mét và có thùng rác có nắp."
+        }
+      ]
+    },
+    {
+      "case_id": "R18",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Thông tư 45/2019/TT-BYT quy định gì về Dầu chiên được tái sử dụng không quá hai lần trong?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Dầu chiên được tái sử dụng không quá hai lần trong cùng một ngày làm việc"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-02",
+          "document_number": "45/2019/TT-BYT",
+          "structural_path": "main/article:1/clause:3",
+          "quote": "3. Dầu chiên được tái sử dụng không quá hai lần trong cùng một ngày làm việc."
+        }
+      ]
+    },
+    {
+      "case_id": "R19",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Thông tư 45/2019/TT-BYT quy định gì về Thực phẩm chín phải được bảo quản trong tủ giữ nhiệt?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Thực phẩm chín phải được bảo quản trong tủ giữ nhiệt có nhiệt độ hiển thị rõ ràng"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-02",
+          "document_number": "45/2019/TT-BYT",
+          "structural_path": "main/article:1/clause:4",
+          "quote": "4. Thực phẩm chín phải được bảo quản trong tủ giữ nhiệt có nhiệt độ hiển thị rõ ràng."
+        }
+      ]
+    },
+    {
+      "case_id": "R20",
+      "category": "retrieval",
+      "subcategory": "retrieval_expired",
+      "query": "Thông tư 45/2019/TT-BYT quy định gì về Chủ cơ sở phải lưu mẫu thực phẩm chín trong bốn?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Chủ cơ sở phải lưu mẫu thực phẩm chín trong bốn mươi tám giờ để phục vụ kiểm tra"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-r-expired-02",
+          "document_number": "45/2019/TT-BYT",
+          "structural_path": "main/article:1/clause:5",
+          "quote": "5. Chủ cơ sở phải lưu mẫu thực phẩm chín trong bốn mươi tám giờ để phục vụ kiểm tra."
+        }
+      ]
+    },
+    {
+      "case_id": "A01",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Nghị định 301/2025/NĐ-CP có áp dụng cho người lao động làm việc ban đêm không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-01",
+          "document_number": "301/2025/NĐ-CP",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho người lao động: Người sử dụng lao động phải đóng bảo hiểm tai nạn cho người lao động làm việc ban đêm."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-01",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [],
+          "central": true,
+          "object_scope": "người lao động làm việc ban đêm",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A02",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Thông tư 302/2025/TT-BTC có áp dụng cho doanh nghiệp nhỏ và vừa không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-02",
+          "document_number": "302/2025/TT-BTC",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho doanh nghiệp nhỏ và vừa: Doanh nghiệp nhỏ và vừa được gia hạn nộp thuế giá trị gia tăng thêm sáu tháng khi gặp thiên tai."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-02",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [],
+          "central": true,
+          "object_scope": "doanh nghiệp nhỏ và vừa",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A03",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Thông tư 303/2025/TT-BGDĐT có áp dụng cho cơ sở giáo dục mầm non không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-03",
+          "document_number": "303/2025/TT-BGDĐT",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho cơ sở giáo dục mầm non: Cơ sở giáo dục mầm non được hỗ trợ kinh phí mua thiết bị học tập cho trẻ em dưới năm tuổi."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-03",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [],
+          "central": true,
+          "object_scope": "cơ sở giáo dục mầm non",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A04",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Thông tư 304/2025/TT-BYT có áp dụng cho cơ sở khám chữa bệnh không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-04",
+          "document_number": "304/2025/TT-BYT",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho cơ sở khám chữa bệnh: Cơ sở khám chữa bệnh phải lưu trữ hồ sơ bệnh án điện tử tối thiểu hai mươi năm."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-04",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [],
+          "central": true,
+          "object_scope": "cơ sở khám chữa bệnh",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A05",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Thông tư 305/2025/TT-BNNPTNT có áp dụng cho hợp tác xã nông nghiệp không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-05",
+          "document_number": "305/2025/TT-BNNPTNT",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho hợp tác xã nông nghiệp: Hợp tác xã nông nghiệp phải ghi mã truy xuất nguồn gốc trên bao bì nông sản tươi."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-05",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [],
+          "central": true,
+          "object_scope": "hợp tác xã nông nghiệp",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A06",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Quyết định 401/2025/QĐ-UBND có áp dụng cho hộ gia đình nuôi trồng thủy sản không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Vĩnh Long",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-06",
+          "document_number": "401/2025/QĐ-UBND",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho hộ gia đình nuôi trồng thủy sản: Hộ gia đình nuôi trồng thủy sản phải ghi nhật ký thức ăn và môi trường ao nuôi mỗi ngày."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-06",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [
+            "Vĩnh Long"
+          ],
+          "central": false,
+          "object_scope": "hộ gia đình nuôi trồng thủy sản",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A07",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Quyết định 402/2025/QĐ-UBND có áp dụng cho tổ chức vận tải đường thủy không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Cần Thơ",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-07",
+          "document_number": "402/2025/QĐ-UBND",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho tổ chức vận tải đường thủy: Tổ chức vận tải đường thủy phải trang bị phao cứu sinh cho toàn bộ hành khách trên phương tiện."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-07",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [
+            "Cần Thơ"
+          ],
+          "central": false,
+          "object_scope": "tổ chức vận tải đường thủy",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A08",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Quyết định 403/2025/QĐ-UBND có áp dụng cho hộ kinh doanh bán lẻ không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Đồng Nai",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-08",
+          "document_number": "403/2025/QĐ-UBND",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho hộ kinh doanh bán lẻ: Hộ kinh doanh bán lẻ phải niêm yết giá hàng hóa bằng tiền đồng Việt Nam tại quầy bán."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-08",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [
+            "Đồng Nai"
+          ],
+          "central": false,
+          "object_scope": "hộ kinh doanh bán lẻ",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A09",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Quyết định 404/2025/QĐ-UBND có áp dụng cho trường trung học công lập không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nam",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-09",
+          "document_number": "404/2025/QĐ-UBND",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho trường trung học công lập: Trường trung học công lập phải công khai thực đơn bán trú của học sinh trong từng tuần."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-09",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [
+            "Hà Nam"
+          ],
+          "central": false,
+          "object_scope": "trường trung học công lập",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A10",
+      "category": "applicability",
+      "subcategory": "applicability_yes",
+      "query": "Quyết định 405/2025/QĐ-UBND có áp dụng cho doanh nghiệp cảng biển không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hải Phòng",
+      "expected_status": "answered",
+      "expected_reason": null,
+      "expected_applicable": true,
+      "expected_facts": [
+        "Có áp dụng cho ngày 2026-06-01."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-a-yes-10",
+          "document_number": "405/2025/QĐ-UBND",
+          "structural_path": "main/article:1",
+          "quote": "Điều 1. Quy định áp dụng cho doanh nghiệp cảng biển: Doanh nghiệp cảng biển phải ghi nhật ký cập cảng và rời cảng của tàu thuyền theo từng ca trực."
+        }
+      ],
+      "rules": [
+        {
+          "source_id": "acc-a-yes-10",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "rule_kind": "base",
+          "target_scope": "document",
+          "applies": true,
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "region_codes": [
+            "Hải Phòng"
+          ],
+          "central": false,
+          "object_scope": "doanh nghiệp cảng biển",
+          "exceptions": [],
+          "review": "approved"
+        }
+      ]
+    },
+    {
+      "case_id": "A11",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 501/2025/TT-BTP có áp dụng cho công chứng viên không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "unreviewed_related_rule",
+      "expected_applicable": null,
+      "expected_facts": [
+        "unreviewed_related_rule"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-11",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "công chứng viên",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        },
+        {
+          "source_id": "acc-a-no-11",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "công chứng viên",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "pending",
+          "rule_kind": "repeal",
+          "applies": false
+        }
+      ]
+    },
+    {
+      "case_id": "A12",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 502/2025/TT-BKHĐT có áp dụng cho doanh nghiệp khởi nghiệp sáng tạo không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "unreviewed_related_rule",
+      "expected_applicable": null,
+      "expected_facts": [
+        "unreviewed_related_rule"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-12",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "doanh nghiệp khởi nghiệp sáng tạo",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        },
+        {
+          "source_id": "acc-a-no-12",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "doanh nghiệp khởi nghiệp sáng tạo",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "pending",
+          "rule_kind": "repeal",
+          "applies": false
+        }
+      ]
+    },
+    {
+      "case_id": "A13",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 503/2025/TT-BGTVT có áp dụng cho tàu cá không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "as_of_beyond_verified_range",
+      "expected_applicable": null,
+      "expected_facts": [
+        "as_of_beyond_verified_range"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-13",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "tàu cá",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2025-12-31",
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        }
+      ]
+    },
+    {
+      "case_id": "A14",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 504/2025/TT-BTNMT có áp dụng cho dự án điện mặt trời mái nhà không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "as_of_beyond_verified_range",
+      "expected_applicable": null,
+      "expected_facts": [
+        "as_of_beyond_verified_range"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-14",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "dự án điện mặt trời mái nhà",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2025-06-30",
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        }
+      ]
+    },
+    {
+      "case_id": "A15",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 505/2025/TT-BXD có áp dụng cho chủ đầu tư chung cư không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "broken_evidence_chain",
+      "expected_applicable": null,
+      "expected_facts": [
+        "broken_evidence_chain"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-15",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "chủ đầu tư chung cư",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "repeal",
+          "applies": false
+        }
+      ]
+    },
+    {
+      "case_id": "A16",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 506/2025/TT-BLĐTBXH có áp dụng cho người sử dụng lao động không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "broken_evidence_chain",
+      "expected_applicable": null,
+      "expected_facts": [
+        "broken_evidence_chain"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-16",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "người sử dụng lao động",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "suspend",
+          "applies": false
+        }
+      ]
+    },
+    {
+      "case_id": "A17",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 507/2025/TT-BTP có áp dụng cho tổ chức hành nghề luật sư không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "conflicting_reviewed_rules",
+      "expected_applicable": null,
+      "expected_facts": [
+        "conflicting_reviewed_rules"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-17",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "tổ chức hành nghề luật sư",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        },
+        {
+          "source_id": "acc-a-no-17",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "tổ chức hành nghề luật sư",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "repeal",
+          "applies": false
+        }
+      ]
+    },
+    {
+      "case_id": "A18",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 508/2025/TT-BYT có áp dụng cho nhà thuốc tư nhân không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "conflicting_reviewed_rules",
+      "expected_applicable": null,
+      "expected_facts": [
+        "conflicting_reviewed_rules"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-18",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "nhà thuốc tư nhân",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        },
+        {
+          "source_id": "acc-a-no-18",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "nhà thuốc tư nhân",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "repeal",
+          "applies": false
+        }
+      ]
+    },
+    {
+      "case_id": "A19",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 509/2025/TT-BGDĐT có áp dụng cho giáo viên hợp đồng không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "missing_effective_date",
+      "expected_applicable": null,
+      "expected_facts": [
+        "missing_effective_date"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-19",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "giáo viên hợp đồng",
+          "exceptions": [],
+          "valid_from": null,
+          "valid_to": null,
+          "verified_until": "2027-12-31",
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        }
+      ]
+    },
+    {
+      "case_id": "A20",
+      "category": "applicability",
+      "subcategory": "applicability_no_certain_answer",
+      "query": "Thông tư 510/2025/TT-BTC có áp dụng cho công ty chứng khoán không?",
+      "mode": "applicability",
+      "as_of": "2026-06-01",
+      "jurisdiction": "Hà Nội",
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "missing_verification_bound",
+      "expected_applicable": null,
+      "expected_facts": [
+        "missing_verification_bound"
+      ],
+      "expected_citations": [],
+      "rules": [
+        {
+          "source_id": "acc-a-no-20",
+          "span": {
+            "kind": "article",
+            "label": "1"
+          },
+          "target_scope": "document",
+          "central": true,
+          "region_codes": [],
+          "object_scope": "công ty chứng khoán",
+          "exceptions": [],
+          "valid_from": "2024-01-01",
+          "valid_to": null,
+          "verified_until": null,
+          "review": "approved",
+          "rule_kind": "base",
+          "applies": true
+        }
+      ]
+    },
+    {
+      "case_id": "H01",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Luật 12/2018/QH14 quy định gì về Sàn giao dịch điện tử phải lưu nhật ký giao dịch?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Sàn giao dịch điện tử phải lưu nhật ký giao dịch điện tử tối thiểu năm năm kể từ ngày giao dịch hoàn tất"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-01",
+          "document_number": "12/2018/QH14",
+          "structural_path": "main/article:1/clause:1",
+          "quote": "1. Sàn giao dịch điện tử phải lưu nhật ký giao dịch điện tử tối thiểu năm năm kể từ ngày giao dịch hoàn tất."
+        }
+      ]
+    },
+    {
+      "case_id": "H02",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Luật 12/2018/QH14 quy định gì về Người bán trên sàn phải hiển thị mã số thuế cá?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Người bán trên sàn phải hiển thị mã số thuế cá nhân ở đầu trang thông tin sản phẩm"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-01",
+          "document_number": "12/2018/QH14",
+          "structural_path": "main/article:1/clause:2",
+          "quote": "2. Người bán trên sàn phải hiển thị mã số thuế cá nhân ở đầu trang thông tin sản phẩm."
+        }
+      ]
+    },
+    {
+      "case_id": "H03",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Luật 12/2018/QH14 quy định gì về Thanh toán điện tử dưới hai trăm nghìn đồng được miễn?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Thanh toán điện tử dưới hai trăm nghìn đồng được miễn xác thực hai lớp"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-01",
+          "document_number": "12/2018/QH14",
+          "structural_path": "main/article:1/clause:3",
+          "quote": "3. Thanh toán điện tử dưới hai trăm nghìn đồng được miễn xác thực hai lớp."
+        }
+      ]
+    },
+    {
+      "case_id": "H04",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Luật 12/2018/QH14 quy định gì về Hợp đồng điện tử phải gửi bản xác nhận qua thư?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Hợp đồng điện tử phải gửi bản xác nhận qua thư điện tử trong vòng hai mươi bốn giờ"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-01",
+          "document_number": "12/2018/QH14",
+          "structural_path": "main/article:1/clause:4",
+          "quote": "4. Hợp đồng điện tử phải gửi bản xác nhận qua thư điện tử trong vòng hai mươi bốn giờ."
+        }
+      ]
+    },
+    {
+      "case_id": "H05",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Luật 12/2018/QH14 quy định gì về Sàn giao dịch phải công bố phí đăng bán trước ba?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Sàn giao dịch phải công bố phí đăng bán trước ba mươi ngày khi thay đổi biểu phí"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-01",
+          "document_number": "12/2018/QH14",
+          "structural_path": "main/article:1/clause:5",
+          "quote": "5. Sàn giao dịch phải công bố phí đăng bán trước ba mươi ngày khi thay đổi biểu phí."
+        }
+      ]
+    },
+    {
+      "case_id": "H06",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Thông tư 77/2017/TT-BTC quy định gì về Hóa đơn giấy phải lưu bản liên thứ hai tại kho?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Hóa đơn giấy phải lưu bản liên thứ hai tại kho của người bán tối thiểu ba năm"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-02",
+          "document_number": "77/2017/TT-BTC",
+          "structural_path": "main/article:1/clause:1",
+          "quote": "1. Hóa đơn giấy phải lưu bản liên thứ hai tại kho của người bán tối thiểu ba năm."
+        }
+      ]
+    },
+    {
+      "case_id": "H07",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Thông tư 77/2017/TT-BTC quy định gì về Mẫu hóa đơn giấy phải in mã ký hiệu ở góc?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Mẫu hóa đơn giấy phải in mã ký hiệu ở góc trên bên trái của trang đầu tiên"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-02",
+          "document_number": "77/2017/TT-BTC",
+          "structural_path": "main/article:1/clause:2",
+          "quote": "2. Mẫu hóa đơn giấy phải in mã ký hiệu ở góc trên bên trái của trang đầu tiên."
+        }
+      ]
+    },
+    {
+      "case_id": "H08",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Thông tư 77/2017/TT-BTC quy định gì về Doanh nghiệp hủy hóa đơn giấy phải lập biên bản có?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Doanh nghiệp hủy hóa đơn giấy phải lập biên bản có chữ ký của kế toán trưởng"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-02",
+          "document_number": "77/2017/TT-BTC",
+          "structural_path": "main/article:1/clause:3",
+          "quote": "3. Doanh nghiệp hủy hóa đơn giấy phải lập biên bản có chữ ký của kế toán trưởng."
+        }
+      ]
+    },
+    {
+      "case_id": "H09",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Thông tư 77/2017/TT-BTC quy định gì về Hóa đơn giấy bị rách phải dán phụ lục và ghi?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Hóa đơn giấy bị rách phải dán phụ lục và ghi rõ lý do trên mặt sau"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-02",
+          "document_number": "77/2017/TT-BTC",
+          "structural_path": "main/article:1/clause:4",
+          "quote": "4. Hóa đơn giấy bị rách phải dán phụ lục và ghi rõ lý do trên mặt sau."
+        }
+      ]
+    },
+    {
+      "case_id": "H10",
+      "category": "hard_negative_history",
+      "subcategory": "history",
+      "query": "Thông tư 77/2017/TT-BTC quy định gì về Cơ sở in hóa đơn giấy phải thông báo phát hành?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_applicable": null,
+      "expected_facts": [
+        "Cơ sở in hóa đơn giấy phải thông báo phát hành mẫu mới trong vòng mười ngày làm việc"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "acc-h-old-02",
+          "document_number": "77/2017/TT-BTC",
+          "structural_path": "main/article:1/clause:5",
+          "quote": "5. Cơ sở in hóa đơn giấy phải thông báo phát hành mẫu mới trong vòng mười ngày làm việc."
+        }
+      ]
+    },
+    {
+      "case_id": "N01",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Quyết định 134/2026/QĐ-UBND quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "needs_clarification",
+      "expected_reason": "duplicate_document_number",
+      "expected_applicable": null,
+      "expected_facts": [
+        "duplicate_document_number"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N02",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Quy định của Quyết định 134/2026/QĐ-UBND về địa phương là gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "needs_clarification",
+      "expected_reason": "duplicate_document_number",
+      "expected_applicable": null,
+      "expected_facts": [
+        "duplicate_document_number"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N03",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Văn bản 999/2099/QH99 quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "out_of_coverage",
+      "expected_reason": "no_evidence_in_snapshot",
+      "expected_applicable": null,
+      "expected_facts": [
+        "no_evidence_in_snapshot"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N04",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Thông tư 888/2099/TT-BXX quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "out_of_coverage",
+      "expected_reason": "no_evidence_in_snapshot",
+      "expected_applicable": null,
+      "expected_facts": [
+        "no_evidence_in_snapshot"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N05",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Quyết định 134/2026/QĐ-UBND còn áp dụng không?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "needs_clarification",
+      "expected_reason": "applicability_requires_applicability_mode",
+      "expected_applicable": null,
+      "expected_facts": [
+        "applicability_requires_applicability_mode"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N06",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Luật 101/2025/QH15 còn hiệu lực không?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "needs_clarification",
+      "expected_reason": "applicability_requires_applicability_mode",
+      "expected_applicable": null,
+      "expected_facts": [
+        "applicability_requires_applicability_mode"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N07",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Văn bản 601/2025/QH15 quy định gì về quyền tiếp cận thông tin công cộng?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "evidence_requires_review",
+      "expected_applicable": null,
+      "expected_facts": [
+        "evidence_requires_review"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N08",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Văn bản 602/2025/QH15 quy định gì về bảo vệ dữ liệu cá nhân?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "insufficient_evidence",
+      "expected_reason": "evidence_requires_review",
+      "expected_applicable": null,
+      "expected_facts": [
+        "evidence_requires_review"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N09",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Nghị quyết Sao Hỏa Lam",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "out_of_coverage",
+      "expected_reason": "no_evidence_in_snapshot",
+      "expected_applicable": null,
+      "expected_facts": [
+        "no_evidence_in_snapshot"
+      ],
+      "expected_citations": []
+    },
+    {
+      "case_id": "N10",
+      "category": "hard_negative_history",
+      "subcategory": "hard_negative",
+      "query": "Thông tư 55/2026/TT-BTNMT",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "needs_clarification",
+      "expected_reason": "intent_unclear",
+      "expected_applicable": null,
+      "expected_facts": [
+        "intent_unclear"
+      ],
+      "expected_citations": []
+    }
+  ]
+}

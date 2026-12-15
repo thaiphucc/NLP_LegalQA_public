@@ -9,6 +9,10 @@ from datetime import date
 from pathlib import Path
 from typing import Sequence
 
+from legal_scraper.national.acceptance import (
+    run_acceptance,
+    write_acceptance_report,
+)
 from legal_scraper.national.catalog import inventory
 from legal_scraper.national.coverage import build_coverage, write_coverage
 from legal_scraper.national.graph import initialize_store, load_national_config
@@ -90,6 +94,15 @@ def _build_parser() -> argparse.ArgumentParser:
     index_parser.add_argument("--index-name")
     index_parser.add_argument("--data-dir", type=Path)
 
+    acceptance_parser = subparsers.add_parser(
+        "acceptance",
+        help="Run the synthetic 60-case national acceptance suite",
+    )
+    acceptance_parser.add_argument("--corpus", required=True, type=Path)
+    acceptance_parser.add_argument("--cases", required=True, type=Path)
+    acceptance_parser.add_argument("--output", required=True, type=Path)
+    acceptance_parser.add_argument("--repeat", type=int, default=2)
+
     backup_parser = subparsers.add_parser(
         "backup",
         help="Back up catalog, objects, manifests, and run reports",
@@ -162,6 +175,47 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         _print_json({"status": "initialized", "store_id": store_id})
         return 0
+
+    if args.command == "acceptance":
+        try:
+            report = run_acceptance(
+                corpus_path=args.corpus,
+                cases_path=args.cases,
+                repeat=args.repeat,
+            )
+            output_path = write_acceptance_report(report, args.output)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(
+            {
+                "output": str(output_path),
+                "case_count": report["case_count"],
+                "deterministic_repeat_equal": report["deterministic_repeat_equal"],
+                "runs": [
+                    {
+                        "run": run["run"],
+                        "fulltext": {
+                            "overall_pass_rate": run["fulltext"]["overall_pass_rate"],
+                            "answer_accuracy": run["fulltext"]["answer_accuracy"],
+                            "fact_accuracy": run["fulltext"]["fact_accuracy"],
+                            "citation_accuracy": run["fulltext"]["citation_accuracy"],
+                            "miss_summary": run["fulltext"]["miss_summary"],
+                        },
+                        "hybrid": {
+                            "overall_pass_rate": run["hybrid"]["overall_pass_rate"],
+                            "answer_accuracy": run["hybrid"]["answer_accuracy"],
+                            "fact_accuracy": run["hybrid"]["fact_accuracy"],
+                            "citation_accuracy": run["hybrid"]["citation_accuracy"],
+                            "miss_summary": run["hybrid"]["miss_summary"],
+                        },
+                        "discrepancy_count": len(run["discrepancies"]),
+                    }
+                    for run in report["runs"]
+                ],
+            }
+        )
+        return 0 if report["deterministic_repeat_equal"] else 1
 
     if args.command == "index":
         try:
