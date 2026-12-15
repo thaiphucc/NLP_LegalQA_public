@@ -14,6 +14,7 @@ from legal_scraper.national.acceptance import (
     write_acceptance_report,
 )
 from legal_scraper.national.catalog import ingest_supplemental_ids, inventory
+from legal_scraper.national.central_seeds import load_central_seeds
 from legal_scraper.national.coverage import build_coverage, write_coverage
 from legal_scraper.national.graph import initialize_store, load_national_config
 from legal_scraper.national.release import (
@@ -116,6 +117,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sync_parser.add_argument("--no-publish", action="store_true")
     sync_parser.add_argument("--max-fetch", type=int)
+    sync_parser.add_argument("--central-seeds-file", type=Path)
     sync_parser.add_argument("--daemon", action="store_true")
     sync_parser.add_argument("--interval-seconds", type=float, default=3600.0)
     sync_parser.add_argument("--max-runs", type=int)
@@ -521,6 +523,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
+        try:
+            central_seeds = load_central_seeds(
+                portal.config.name,
+                args.central_seeds_file,
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"invalid central seeds: {exc}", file=sys.stderr)
+            return 2
         if args.history_start is None and args.history_end is None:
             history_start = datetime.now(timezone.utc).date()
             history_end = history_start
@@ -555,6 +565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         writer_id=args.writer_id,
                         on_report=_on_report,
                         portal_factory=lambda: _portal_from_args(args),
+                        central_seeds=central_seeds,
                     )
                 except KeyboardInterrupt:
                     return 0
@@ -577,6 +588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 profile=args.profile,
                 publish_enabled=publish_enabled,
                 max_fetch=args.max_fetch,
+                central_seeds=central_seeds,
                 writer_id=args.writer_id,
             )
         except Exception as exc:

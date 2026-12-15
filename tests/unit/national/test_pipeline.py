@@ -606,6 +606,42 @@ def test_history_central_document_beats_recent_local_document_with_limit(
     assert report.parsed == 1
 
 
+def test_central_seed_is_fetched_before_inventory_search_and_local_budget(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = RangeSearchTransport(
+        {("27/06/2024", "27/06/2024"): ["local-recent"]},
+        doc_numbers={"local-recent": "134/2026/QĐ-UBND"},
+    )
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    report = run_sync_pipeline(
+        store,
+        _recent_plan(now),
+        portal=portal,
+        central_seeds=[
+            {
+                "source_id": "seed-central",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+                "issue_date": "2024-06-27",
+            }
+        ],
+        publish_enabled=False,
+        max_fetch=1,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert transport.calls
+    assert transport.calls[0]["url"].endswith("/api/legal-documents/detail")
+    assert transport.calls[0]["params"]["docGUId"] == "seed-central"
+    assert store.get_source_document("phapluat.gov.vn", "seed-central") is not None
+    assert store.get_source_document("phapluat.gov.vn", "local-recent") is None
+    assert store.get_sync_state("pending_fetch") == ["local-recent"]
+    assert report.tasks[0]["kind"] == "central_seed"
+
+
 def test_run_sync_daemon_executes_bounded_rounds_and_stops_when_blocked(
     tmp_path: Path,
 ) -> None:

@@ -14,9 +14,11 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from legal_scraper.national.catalog import (
     ingest_supplemental_ids,
+    ingest_supplemental_records,
     inventory,
     year_partitions,
 )
+from legal_scraper.national.central_seeds import load_central_seeds
 from legal_scraper.national.changes import extract_changes, persist_changes
 from legal_scraper.national.coverage import write_coverage
 from legal_scraper.national.documents import (
@@ -40,6 +42,7 @@ from legal_scraper.national.source import (
     Portal,
     SourceBlockedError,
     SourceNotFoundError,
+    SourceRecord,
     parse_issue_date,
 )
 from legal_scraper.national.store import NationalStore, SyncWriterBusyError
@@ -1241,6 +1244,7 @@ def run_sync_plan(
     recheck_runner: Callable[..., SyncBatchReport] | None = None,
     sitemap_scanner: Callable[..., int] | None = None,
     fetch_runner: Callable[..., SyncBatchReport] | None = None,
+    central_seeds: Sequence[Mapping[str, Any] | str] | None = None,
     reparse_runner: Callable[..., Mapping[str, Any]] | None = None,
     parse_runner: Callable[..., Mapping[str, Any]] | None = None,
     publish_enabled: bool = False,
@@ -1303,6 +1307,67 @@ def run_sync_plan(
         )
         heartbeat_thread.start()
     try:
+        if central_seeds is None and getattr(portal, "live", False):
+            central_seeds = load_central_seeds(portal.config.name)
+        if fetch_runner is not None and central_seeds and not blocked:
+            seed_records: list[SourceRecord] = []
+            seed_ids: list[str] = []
+            for raw_seed in central_seeds:
+                if isinstance(raw_seed, Mapping):
+                    seed = {str(key): str(value) for key, value in raw_seed.items() if value}
+                else:
+                    seed = {"source_id": str(raw_seed)}
+                source_id = seed.get("source_id", "").strip()
+                if not source_id:
+                    continue
+                seed_ids.append(source_id)
+                seed_records.append(
+                    SourceRecord(
+                        source=portal.config.name,
+                        source_id=source_id,
+                        document_number=seed.get("document_number") or None,
+                        issue_date=parse_issue_date(seed.get("issue_date")),
+                        title=seed.get("title") or "",
+                        doc_type=seed.get("doc_type") or None,
+                    )
+                )
+            if seed_records:
+                ingest_supplemental_records(
+                    store,
+                    seed_records,
+                    discovery_kind="central_seed",
+                    now=now,
+                )
+            if seed_ids:
+                seed_ids = _ordered_source_ids(store, portal.config.name, seed_ids)
+                remaining = None if max_fetch is None else max(0, max_fetch - fetched_total)
+                if remaining != 0:
+                    batch = fetch_runner(
+                        store,
+                        portal,
+                        seed_ids,
+                        now=now,
+                        only_pending=True,
+                        limit=remaining,
+                    )
+                    fetched_total += batch.checked
+                    changed_total += batch.changed
+                    parsed_total += batch.parsed
+                    errors.extend(batch.errors)
+                    task_reports.append(
+                        {
+                            "task_id": "central_seed",
+                            "kind": "central_seed",
+                            "status": "completed" if not batch.errors else "failed",
+                            "fetch": _fetch_summary(batch),
+                        }
+                    )
+                _merge_pending_fetch_queue(
+                    store,
+                    portal.config.name,
+                    seed_ids,
+                    now=now,
+                )
         ordered_tasks = sorted(
             enumerate(plan.tasks),
             key=lambda pair: (0 if pair[1].kind == "recent" else 1, pair[0]),
@@ -1732,6 +1797,7 @@ def run_sync_pipeline(
     inventory_runner: Callable[..., Any] = inventory,
     recheck_runner: Callable[..., SyncBatchReport] | None = None,
     sitemap_scanner: Callable[..., int] | None = None,
+    central_seeds: Sequence[Mapping[str, Any] | str] | None = None,
     writer_id: str = "sync",
     now: datetime | None = None,
     lease_seconds: int = 3600,
@@ -1748,6 +1814,7 @@ def run_sync_pipeline(
         recheck_runner=recheck_runner,
         sitemap_scanner=sitemap_scanner,
         fetch_runner=fetch_documents,
+        central_seeds=central_seeds,
         reparse_runner=reparse_runner,
         parse_runner=parse_runner,
         publish_enabled=publish_enabled,
@@ -1776,6 +1843,7 @@ def run_sync_daemon(
     stop_event: threading.Event | None = None,
     on_report: Callable[[SyncRunReport], None] | None = None,
     portal_factory: Callable[[], Portal] | None = None,
+    central_seeds: Sequence[Mapping[str, Any] | str] | None = None,
     now_fn: Callable[[], datetime] | None = None,
     publish_runner: Callable[..., Any] | None = None,
     index_runner: Callable[..., Any] | None = None,
@@ -1811,6 +1879,7 @@ def run_sync_daemon(
             profile=profile,
             publish_enabled=publish_enabled,
             max_fetch=max_fetch,
+            central_seeds=central_seeds,
             writer_id=writer_id,
             now=current if now_fn is not None else None,
             publish_runner=publish_runner,
