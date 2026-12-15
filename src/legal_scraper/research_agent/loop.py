@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import secrets
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -216,6 +218,7 @@ class _RunState:
         stop_reason: str,
         claims: list[Claim] | None = None,
         evidence: list[Evidence] | None = None,
+        missing: list[str] | None = None,
     ) -> AgentResult:
         now = self.limits.clock()
         _ensure_time(self, now)
@@ -241,6 +244,7 @@ class _RunState:
                 output_tokens=self.output_tokens,
                 elapsed_ms=elapsed_ms,
             ),
+            missing=missing or [],
         )
 
     def finish_abstained(self, stop_reason: str) -> AgentResult:
@@ -339,6 +343,42 @@ def _ensure_time(state: _RunState, now: float | None = None) -> float:
     if remaining <= 0:
         raise AgentTimeoutError()
     return remaining
+
+
+def _execute_tool_with_deadline(
+    state: _RunState,
+    action: ActionUnion,
+    *,
+    step: int,
+    timeout_seconds: float,
+) -> Observation:
+    outcome: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            observation = state.tools.execute(action, step=step)
+        except BaseException as exc:
+            outcome.put(("error", exc))
+        else:
+            outcome.put(("result", observation))
+
+    thread = threading.Thread(
+        target=worker,
+        name="legalqa-research-tool",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        kind, payload = outcome.get(timeout=timeout_seconds)
+    except queue.Empty:
+        raise AgentTimeoutError() from None
+    if kind == "error":
+        if isinstance(payload, BaseException):
+            raise payload
+        raise RuntimeError("Tool worker returned an invalid error payload")
+    if not isinstance(payload, Observation):
+        raise RuntimeError("Tool worker returned an invalid observation")
+    return payload
 
 
 def _valid_token(value: object) -> int:
@@ -523,6 +563,36 @@ def _verification_messages(
     ]
 
 
+def _partial_missing_entries(
+    claims: list[Claim],
+    hard_codes_by_index: dict[int, set[str]],
+    semantic_codes_by_index: dict[int, str],
+    verified_indices: set[int],
+) -> list[str]:
+    missing: list[str] = []
+    for index in range(len(claims)):
+        if index in verified_indices:
+            continue
+        codes = set(hard_codes_by_index.get(index, set()))
+        semantic_code = semantic_codes_by_index.get(index)
+        if semantic_code is not None:
+            codes.add(semantic_code)
+        if not codes:
+            codes.add("unverified")
+        missing.append(
+            f"Phần {index + 1} chưa đủ căn cứ kiểm chứng: {', '.join(sorted(codes))}."
+        )
+    return missing
+
+
+def _partial_answer(verified_claims: list[Claim], missing: list[str]) -> str:
+    verified_text = "\n".join(claim.text for claim in verified_claims)
+    note = "Chưa đủ căn cứ để kết luận đầy đủ các phần sau:\n" + "\n".join(
+        f"- {item}" for item in missing
+    )
+    return f"{verified_text}\n\n{note}"
+
+
 def _finish_submit_failure(
     state: _RunState,
     turn: ModelTurn,
@@ -575,7 +645,9 @@ def _process_submit(
         elapsed_ms=validate_elapsed,
     )
     _ensure_time(state, validate_end)
-    if issues:
+
+    final_submission = state.resubmission_used
+    if issues and not final_submission:
         return _finish_submit_failure(
             state,
             turn,
@@ -583,14 +655,26 @@ def _process_submit(
             errors=_issue_payload(issues),
         )
 
+    hard_codes_by_index: dict[int, set[str]] = {}
+    for issue in issues:
+        hard_codes_by_index.setdefault(issue.claim_index, set()).add(issue.code)
+    candidates = [
+        (index, claim)
+        for index, claim in enumerate(action.claims)
+        if index not in hard_codes_by_index
+    ]
+    if not candidates:
+        return state.finish_abstained("validation_failed")
+
     if (
         state.model_calls >= state.limits.max_model_calls
-        or state.limits.max_model_calls - state.model_calls < len(action.claims)
+        or state.limits.max_model_calls - state.model_calls < len(candidates)
     ):
         return state.finish_abstained("max_model_calls")
 
     semantic_errors: list[dict[str, Any]] = []
-    for claim_index, claim in enumerate(action.claims):
+    semantic_codes_by_index: dict[int, str] = {}
+    for claim_index, claim in candidates:
         now = state.limits.clock()
         _ensure_time(state, now)
         if state.model_calls >= state.limits.max_model_calls:
@@ -634,13 +718,15 @@ def _process_submit(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
             )
+            code = "invalid_verification"
             semantic_errors.append(
                 {
                     "claim_index": claim_index,
-                    "code": "invalid_verification",
+                    "code": code,
                     "evidence_id": None,
                 }
             )
+            semantic_codes_by_index[claim_index] = code
             continue
         state.append_trace(
             "verification",
@@ -663,24 +749,63 @@ def _process_submit(
                     "evidence_id": None,
                 }
             )
+            semantic_codes_by_index[claim_index] = code
 
     _ensure_time(state)
-    if semantic_errors:
-        return _finish_submit_failure(
-            state,
-            turn,
-            failure_kind="verification_failed",
-            errors=semantic_errors,
+    if not final_submission:
+        if semantic_errors:
+            return _finish_submit_failure(
+                state,
+                turn,
+                failure_kind="verification_failed",
+                errors=semantic_errors,
+            )
+        evidence = _collect_cited_evidence(action.claims, state.tools)
+        answer = "\n".join(claim.text for claim in action.claims)
+        return state.finish(
+            status="answered",
+            answer=answer,
+            stop_reason="submitted",
+            claims=list(action.claims),
+            evidence=evidence,
         )
 
-    evidence = _collect_cited_evidence(action.claims, state.tools)
-    answer = "\n".join(claim.text for claim in action.claims)
+    if not issues and not semantic_errors:
+        evidence = _collect_cited_evidence(action.claims, state.tools)
+        answer = "\n".join(claim.text for claim in action.claims)
+        return state.finish(
+            status="answered",
+            answer=answer,
+            stop_reason="submitted",
+            claims=list(action.claims),
+            evidence=evidence,
+        )
+
+    verified_indices = {
+        index for index, _ in candidates if index not in semantic_codes_by_index
+    }
+    if not verified_indices:
+        failure_kind = "validation_failed" if issues else "verification_failed"
+        return state.finish_abstained(failure_kind)
+
+    verified_claims = [
+        claim for index, claim in enumerate(action.claims) if index in verified_indices
+    ]
+    missing = _partial_missing_entries(
+        action.claims,
+        hard_codes_by_index,
+        semantic_codes_by_index,
+        verified_indices,
+    )
+    evidence = _collect_cited_evidence(verified_claims, state.tools)
+    answer = _partial_answer(verified_claims, missing)
     return state.finish(
         status="answered",
         answer=answer,
-        stop_reason="submitted",
-        claims=list(action.claims),
+        stop_reason="partial_verification",
+        claims=verified_claims,
         evidence=evidence,
+        missing=missing,
     )
 
 
@@ -800,12 +925,17 @@ def run_agent(
         if state.tool_calls >= limits.max_tool_calls:
             return state.finish_abstained("max_tool_calls")
         tool_started = limits.clock()
-        _ensure_time(state, tool_started)
+        tool_remaining = _ensure_time(state, tool_started)
         state.seen_fingerprints.add(fingerprint)
         state.tool_calls += 1
         observation_step = state.tool_calls
         try:
-            observation = tools.execute(action, step=observation_step)
+            observation = _execute_tool_with_deadline(
+                state,
+                action,
+                step=observation_step,
+                timeout_seconds=tool_remaining,
+            )
         except GraphUnavailableError:
             raise
         except GraphToolError as exc:

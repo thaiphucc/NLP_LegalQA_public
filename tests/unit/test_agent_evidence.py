@@ -563,3 +563,283 @@ def test_verification_parser_accepts_strict_subset_verdicts() -> None:
 
     assert supported == SemanticVerdict(verdict="supported", evidence_ids=(EV_A,))
     assert insufficient == SemanticVerdict(verdict="insufficient", evidence_ids=())
+
+
+def test_each_amendment_target_mention_requires_matching_relation() -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_POINT_A,
+        label="Point",
+        quote="Sửa đổi, bổ sung điểm c và điểm d.",
+        document_number="118/2025/QH15",
+    )
+    target_c = make_evidence(
+        EV_B,
+        uid=AMENDED_POINT_C,
+        label="Point",
+        quote="Cơ sở dữ liệu về dữ liệu c.",
+        document_number="36/2024/QH15",
+    )
+    target_d = make_evidence(
+        EV_C,
+        uid=AMENDED_POINT_D,
+        label="Point",
+        quote="Cơ sở dữ liệu về dữ liệu d.",
+        document_number="36/2024/QH15",
+    )
+    claim = make_claim(
+        "Điểm a khoản 1 Điều 7 Luật 118/2025/QH15 sửa đổi điểm c và điểm d "
+        "khoản 1 Điều 7 Luật 36/2024/QH15.",
+        EV_A,
+        EV_B,
+        EV_C,
+    )
+    relation_c = make_relation(
+        amending_uid=AMEND_POINT_A,
+        amended_uid=AMENDED_POINT_C,
+        relation_type="sửa đổi, bổ sung",
+    )
+    relation_d = make_relation(
+        amending_uid=AMEND_POINT_A,
+        amended_uid=AMENDED_POINT_D,
+        relation_type="sửa đổi, bổ sung",
+    )
+    relation_other = make_relation(
+        amending_uid=AMEND_POINT_A,
+        amended_uid="36/2024/QH15::article::7::clause::1::point::đ",
+        relation_type="sửa đổi, bổ sung",
+    )
+    evidence = [amending, target_c, target_d]
+
+    only_c = validate_claims("Câu hỏi.", [claim], FakeSource(evidence, [relation_c]))
+    wrong_target = validate_claims(
+        "Câu hỏi.", [claim], FakeSource(evidence, [relation_c, relation_other])
+    )
+    both = validate_claims(
+        "Câu hỏi.", [claim], FakeSource(evidence, [relation_c, relation_d])
+    )
+
+    assert "amendment_target_mismatch" in codes(only_c)
+    assert "amendment_target_mismatch" in codes(wrong_target)
+    assert both == []
+
+
+def test_subject_amount_cooccurrence_rejects_cross_evidence_mixing() -> None:
+    motorcycle = make_evidence(
+        EV_A,
+        quote="Người điều khiển xe máy bị phạt tiền 5.000.000 đồng.",
+    )
+    car_without_amount = make_evidence(
+        EV_B,
+        uid="100/2019/NĐ-CP::article::7",
+        quote="Người điều khiển xe ô tô phải chấp hành quy định.",
+    )
+    claim = make_claim("Người điều khiển xe ô tô bị phạt 5.000.000 đồng.", EV_A, EV_B)
+
+    issues = validate_claims(
+        "Câu hỏi.", [claim], FakeSource([motorcycle, car_without_amount])
+    )
+
+    assert "subject_amount_mismatch" in codes(issues)
+
+
+def test_subject_amount_cooccurrence_allows_matched_multi_subject_quotes() -> None:
+    motorcycle = make_evidence(
+        EV_A,
+        quote="Người điều khiển xe máy bị phạt tiền 5.000.000 đồng.",
+    )
+    car = make_evidence(
+        EV_B,
+        uid="100/2019/NĐ-CP::article::7",
+        quote="Người điều khiển xe ô tô bị phạt tiền 7.000.000 đồng.",
+    )
+    claim = make_claim(
+        "Người điều khiển xe máy bị phạt 5.000.000 đồng và người điều khiển "
+        "xe ô tô bị phạt 7.000.000 đồng.",
+        EV_A,
+        EV_B,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([motorcycle, car]))
+
+    assert issues == []
+
+
+def test_bare_effective_date_quote_does_not_satisfy_transitional_claim() -> None:
+    bare = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    transitional = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Trường hợp hành vi vi phạm đã kết thúc trước ngày nghị định "
+                    "có hiệu lực thi hành sau đó mới bị phát hiện thì áp dụng quy "
+                    "định tại thời điểm thực hiện hành vi để xử phạt."
+                )
+            )
+        ]
+    )
+    claim = make_claim(
+        "Hành vi đã kết thúc trước ngày 01/01/2025 được áp dụng quy định hiện hành.",
+        EV_A,
+    )
+
+    missing = validate_claims("Hành vi kết thúc trước ngày 01/01/2025.", [claim], bare)
+    supported = validate_claims(
+        "Hành vi kết thúc trước ngày 01/01/2025.", [claim], transitional
+    )
+
+    assert "temporal_basis_missing" in codes(missing)
+    assert "temporal_basis_missing" not in codes(supported)
+
+
+def test_bare_effective_date_supports_plain_effect_claim() -> None:
+    bare = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    claim = make_claim("Nghị định có hiệu lực từ ngày 01/01/2025.", EV_A)
+
+    issues = validate_claims("Câu hỏi.", [claim], bare)
+
+    assert issues == []
+
+
+@pytest.mark.parametrize("relation_type", ["bãi bỏ", "thay thế"])
+def test_active_claim_contradicts_repeal_relation_with_amending_evidence_only(
+    relation_type: str,
+) -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote=f"{relation_type} Điều 6.",
+        document_number="168/2024/NĐ-CP",
+    )
+    relation = make_relation(
+        amending_uid=AMEND_UID,
+        amended_uid=ARTICLE_UID,
+        relation_type=relation_type,
+    )
+    claim = make_claim("Điều 6 Nghị định 100/2019/NĐ-CP vẫn còn hiệu lực.", EV_A)
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([amending], [relation]))
+
+    assert "contradiction_detected" in codes(issues)
+
+
+def test_compact_fine_ranges_extract_trailing_unit_and_scale() -> None:
+    corpus_quote = (
+        "Phạt tiền từ 4.000.000 đồng đến 6.000.000 đồng đối với cá nhân, "
+        "từ 8.000.000 đến 12.000.000 đồng đối với tổ chức là chủ xe mô tô, "
+        "xe gắn máy và các loại xe tương tự xe mô tô thực hiện hành vi."
+    )
+    corpus_source = FakeSource([make_evidence(quote=corpus_quote)])
+    small_source = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Mức phạt từ 400.000 đến 600.000 đồng; mức phạt từ 4 đến "
+                    "6 triệu đồng."
+                )
+            )
+        ]
+    )
+
+    assert (
+        validate_claims(
+            "Câu hỏi.",
+            [make_claim("Mức phạt 8.000.000 đồng.", EV_A)],
+            corpus_source,
+        )
+        == []
+    )
+    assert (
+        validate_claims(
+            "Câu hỏi.",
+            [make_claim("Mức phạt từ 8.000.000 đến 12.000.000 đồng.", EV_A)],
+            corpus_source,
+        )
+        == []
+    )
+    assert (
+        validate_claims(
+            "Câu hỏi.",
+            [make_claim("Mức phạt 400.000 đồng.", EV_A)],
+            small_source,
+        )
+        == []
+    )
+    assert (
+        validate_claims(
+            "Câu hỏi.",
+            [make_claim("Mức phạt 4.000.000 đồng.", EV_A)],
+            small_source,
+        )
+        == []
+    )
+
+
+def test_compact_fine_ranges_reject_fabricated_lower_bound() -> None:
+    corpus_source = FakeSource(
+        [
+            make_evidence(
+                quote=("Phạt tiền từ 8.000.000 đến 12.000.000 đồng đối với tổ chức.")
+            )
+        ]
+    )
+    small_source = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Mức phạt từ 400.000 đến 600.000 đồng; mức phạt từ 4 đến "
+                    "6 triệu đồng."
+                )
+            )
+        ]
+    )
+
+    fabricated_corpus = validate_claims(
+        "Câu hỏi.",
+        [make_claim("Mức phạt từ 7.000.000 đến 12.000.000 đồng.", EV_A)],
+        corpus_source,
+    )
+    fabricated_small = validate_claims(
+        "Câu hỏi.",
+        [make_claim("Mức phạt từ 500.000 đến 600.000 đồng.", EV_A)],
+        small_source,
+    )
+    fabricated_scale = validate_claims(
+        "Câu hỏi.",
+        [make_claim("Mức phạt từ 3 đến 6 triệu đồng.", EV_A)],
+        small_source,
+    )
+
+    assert "amount_mismatch" in codes(fabricated_corpus)
+    assert "amount_mismatch" in codes(fabricated_small)
+    assert "amount_mismatch" in codes(fabricated_scale)
+
+
+def test_date_ranges_are_not_extracted_as_amounts() -> None:
+    source = FakeSource([make_evidence(quote="Nội dung chung.")])
+    question = "Sự kiện từ 01/01/2025 đến 02/01/2025."
+    claim = make_claim(question, EV_A)
+
+    issues = validate_claims(question, [claim], source)
+
+    assert "amount_mismatch" not in codes(issues)
+    assert issues == []

@@ -266,6 +266,14 @@ class AgentResult(Contract):
     stop_reason: str
     usage: Usage
     strategy: Literal["agent"] = "agent"
+    missing: list[str] = Field(default_factory=list)
+
+    @field_validator("missing", mode="before")
+    @classmethod
+    def _strip_missing_items(cls, value: object) -> object:
+        if not isinstance(value, (list, tuple)):
+            return value
+        return [_strip_nonblank_text(item) for item in value]
 
 
 _TOOL_DESCRIPTIONS = {

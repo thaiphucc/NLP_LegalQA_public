@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 from dataclasses import FrozenInstanceError
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from legal_scraper.research_agent.contracts import (
     AbstainAction,
+    AgentResult,
     AmendmentRelation,
     AskClarificationAction,
     Candidate,
@@ -20,6 +23,7 @@ from legal_scraper.research_agent.contracts import (
     ReadProvisionAction,
     SearchProvisionsAction,
     SubmitAnswerAction,
+    Usage,
     tool_definitions,
 )
 from legal_scraper.research_agent.graph_tools import (
@@ -1661,6 +1665,191 @@ def native_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str,
             "arguments": json.dumps(arguments, ensure_ascii=False),
         },
     }
+
+
+def test_blocking_tool_call_times_out_without_hanging_worker() -> None:
+    release = threading.Event()
+    finished = threading.Event()
+
+    def blocking_tool(action: Any, step: int) -> Observation:
+        release.wait(timeout=1.0)
+        finished.set()
+        return Observation(step=step, action=action.action, code="ok")
+
+    tools = FakeTools(script={"search_provisions": blocking_tool})
+    model = FakeModel(
+        [research_turn(SearchProvisionsAction(query="một"), call_id="call_1")]
+    )
+
+    with pytest.raises(AgentTimeoutError):
+        run_agent(
+            "Câu hỏi.",
+            [],
+            model,
+            tools,
+            AgentLimits(timeout_seconds=0.05),
+        )
+
+    release.set()
+    assert finished.wait(timeout=1.0)
+    assert len(tools.executed) == 1
+    assert len(model.calls) == 1
+
+
+def test_tool_worker_propagates_unexpected_exception() -> None:
+    failure = RuntimeError("tool failure")
+    tools = FakeTools(script={"search_provisions": failure})
+    model = FakeModel(
+        [research_turn(SearchProvisionsAction(query="một"), call_id="call_1")]
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        run_agent("Câu hỏi.", [], model, tools, AgentLimits())
+
+    assert caught.value is failure
+    assert len(model.calls) == 1
+
+
+def test_partial_verification_returns_verified_subset_with_missing_disclosure() -> None:
+    evidence_one = make_evidence()
+    evidence_two = make_evidence(
+        "ev_0123abcd_2",
+        uid="100/2019/NĐ-CP::article::7",
+        quote="Điều 7 quy định mức phạt tiền là 2.000.000 đồng.",
+    )
+    claim_one = make_claim()
+    claim_two = Claim(
+        text="Điều 7 quy định mức phạt tiền là 2.000.000 đồng.",
+        evidence_ids=[evidence_two.evidence_id],
+    )
+    tools = FakeTools(evidence=[evidence_one, evidence_two])
+    model = FakeModel(
+        [
+            research_turn(
+                SubmitAnswerAction(claims=[claim_one, claim_two]),
+                call_id="call_submit_1",
+            ),
+            verification_turn("supported", (evidence_one.evidence_id,)),
+            verification_turn("insufficient", (evidence_two.evidence_id,)),
+            research_turn(
+                SubmitAnswerAction(claims=[claim_one, claim_two]),
+                call_id="call_submit_2",
+            ),
+            verification_turn("supported", (evidence_one.evidence_id,)),
+            verification_turn("insufficient", (evidence_two.evidence_id,)),
+        ]
+    )
+
+    result = run_agent("Câu hỏi.", [], model, tools, AgentLimits())
+
+    assert result.status == "answered"
+    assert result.stop_reason == "partial_verification"
+    assert [claim.text for claim in result.claims] == [claim_one.text]
+    assert [item.evidence_id for item in result.evidence] == [evidence_one.evidence_id]
+    assert result.missing == [
+        "Phần 2 chưa đủ căn cứ kiểm chứng: semantic_insufficient."
+    ]
+    assert claim_one.text in result.answer
+    assert claim_two.text not in result.answer
+    assert "semantic_insufficient" in result.answer
+    assert result.model_dump()["missing"] == result.missing
+    assert result.usage.model_calls == 6
+    assert result.trace[-1].stop_reason == "partial_verification"
+
+
+def test_final_submission_partitions_hard_and_semantic_results() -> None:
+    evidence = make_evidence()
+    bad_claim = make_claim("Điều 6 quy định mức phạt tiền là 5.000.000 đồng.")
+    good_claim = make_claim()
+    tools = FakeTools(evidence=[evidence])
+    model = FakeModel(
+        [
+            research_turn(
+                SubmitAnswerAction(claims=[bad_claim, good_claim]),
+                call_id="call_submit_1",
+            ),
+            research_turn(
+                SubmitAnswerAction(claims=[bad_claim, good_claim]),
+                call_id="call_submit_2",
+            ),
+            verification_turn("supported", (EV_ID,)),
+        ]
+    )
+
+    result = run_agent("Câu hỏi.", [], model, tools, AgentLimits())
+
+    assert result.status == "answered"
+    assert result.stop_reason == "partial_verification"
+    assert [claim.text for claim in result.claims] == [good_claim.text]
+    assert [item.evidence_id for item in result.evidence] == [EV_ID]
+    assert result.missing == ["Phần 1 chưa đủ căn cứ kiểm chứng: amount_mismatch."]
+    assert good_claim.text in result.answer
+    assert bad_claim.text not in result.answer
+    assert "amount_mismatch" in result.answer
+    assert result.usage.model_calls == 3
+    assert model.calls[2]["tools"] is None
+    assert all(call["tools"] is not None for call in model.calls[:2])
+
+
+def test_partial_verification_with_none_supported_abstains() -> None:
+    evidence = make_evidence()
+    claim_one = make_claim()
+    claim_two = Claim(
+        text="Điều 6 quy định mức phạt tiền 1.000.000 đồng.",
+        evidence_ids=[EV_ID],
+    )
+    tools = FakeTools(evidence=[evidence])
+    model = FakeModel(
+        [
+            research_turn(
+                SubmitAnswerAction(claims=[claim_one, claim_two]),
+                call_id="call_submit_1",
+            ),
+            verification_turn("insufficient", (EV_ID,)),
+            verification_turn("insufficient", (EV_ID,)),
+            research_turn(
+                SubmitAnswerAction(claims=[claim_one, claim_two]),
+                call_id="call_submit_2",
+            ),
+            verification_turn("insufficient", (EV_ID,)),
+            verification_turn("insufficient", (EV_ID,)),
+        ]
+    )
+
+    result = run_agent("Câu hỏi.", [], model, tools, AgentLimits())
+
+    assert result.status == "abstained"
+    assert result.stop_reason == "verification_failed"
+    assert result.claims == []
+    assert result.evidence == []
+    assert result.missing == []
+    assert result.answer.startswith(FIXED_ABSTAIN_TEXT)
+    assert result.usage.model_calls == 6
+
+
+def test_agent_result_missing_field_is_optional_stripped_and_nonblank() -> None:
+    base = {
+        "status": "abstained",
+        "answer": "x",
+        "claims": [],
+        "evidence": [],
+        "trace": [],
+        "stop_reason": "abstained",
+        "usage": Usage(
+            model_calls=0,
+            tool_calls=0,
+            input_tokens=0,
+            output_tokens=0,
+            elapsed_ms=0,
+        ),
+    }
+    default = AgentResult(**base)
+    stripped = AgentResult(**base, missing=["  Phần 2 thiếu  "])
+
+    assert default.missing == []
+    assert stripped.missing == ["Phần 2 thiếu"]
+    with pytest.raises(ValidationError):
+        AgentResult(**base, missing=["   "])
 
 
 def test_real_provider_round_trip_preserves_protocol_and_verification_call() -> None:

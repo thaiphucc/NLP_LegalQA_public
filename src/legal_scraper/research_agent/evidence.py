@@ -46,10 +46,21 @@ _POINT_PREFIX_RE = re.compile(r"^điểm\s+", re.IGNORECASE)
 _CLAUSE_PREFIX_RE = re.compile(r"^khoản\s+", re.IGNORECASE)
 _ARTICLE_PREFIX_RE = re.compile(r"^điều\s+", re.IGNORECASE)
 _AMOUNT_RE = re.compile(
-    r"(?<![\w.,])"
+    r"(?<![\w.,/])"
     r"(?P<number>\d{1,3}(?:[.,\s]\d{3})+|\d+(?:[.,]\d+)?)"
     r"(?:\s*(?P<scale>nghìn|ngàn|triệu|tỷ|tỉ)(?!\w))?"
     r"(?:\s*(?P<unit>đồng|vnđ|vnd|đ)(?!\w))?",
+    re.IGNORECASE | re.UNICODE,
+)
+_RANGE_AMOUNT_RE = re.compile(
+    r"(?<!\w)từ\s+"
+    r"(?P<low_number>\d{1,3}(?:[.,\s]\d{3})+|\d+(?:[.,]\d+)?)"
+    r"(?:\s*(?P<low_scale>nghìn|ngàn|triệu|tỷ|tỉ)(?!\w))?"
+    r"(?:\s*(?P<low_unit>đồng|vnđ|vnd|đ)(?!\w))?"
+    r"\s+(?:đến|tới)\s+"
+    r"(?P<high_number>\d{1,3}(?:[.,\s]\d{3})+|\d+(?:[.,]\d+)?)"
+    r"(?:\s*(?P<high_scale>nghìn|ngàn|triệu|tỷ|tỉ)(?!\w))?"
+    r"(?:\s*(?P<high_unit>đồng|vnđ|vnd|đ)(?!\w))?",
     re.IGNORECASE | re.UNICODE,
 )
 _ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)")
@@ -104,22 +115,15 @@ _TRANSITION_TERMS = (
     "chuyển tiếp",
     "trước ngày",
     "sau ngày",
-    "kể từ ngày",
-    "thời điểm",
+    "xảy ra và kết thúc",
     "đã kết thúc",
     "đang thực hiện",
-    "thực hiện hành vi",
-    "áp dụng",
+    "đang được thực hiện",
+    "thời điểm thực hiện",
+    "thời điểm phát hiện",
+    "phát hiện hành vi",
 )
-_TRANSITION_CLAIM_TRIGGERS = (
-    "chuyển tiếp",
-    "trước ngày",
-    "sau ngày",
-    "kể từ ngày",
-    "thời điểm",
-    "đã kết thúc",
-    "đang thực hiện",
-)
+_TRANSITION_CLAIM_TRIGGERS = _TRANSITION_TERMS
 _ACTIVE_STATUS_TERMS = ("còn hiệu lực", "đang có hiệu lực")
 _INACTIVE_STATUS_TERMS = (
     "hết hiệu lực",
@@ -341,6 +345,8 @@ def _validate_one_claim(
         cited=cited,
         cited_uids=cited_uids,
         relations=observed,
+        mentions=mentions,
+        parsed_by_id=parsed_by_id,
         add=add,
     )
 
@@ -505,23 +511,27 @@ def _relation_type_matches(claim_norm: str, relation_type: str) -> bool:
     return all(checks) if checks else True
 
 
-def _relation_target_matches(
-    relation: AmendmentRelation,
-    claim_target_parsed: _ParsedUid,
-    mentions: Sequence[_LocatorMention],
-    *,
-    allow_descendant: bool,
+def _relation_amended_matches_mention(
+    relation: AmendmentRelation, mention: _LocatorMention
 ) -> bool:
-    for mention in mentions:
-        if _uid_matches_mention(claim_target_parsed, mention):
-            return True
-        if (
-            allow_descendant
-            and relation.scope == "via_parent"
-            and _mention_within_parsed(claim_target_parsed, mention)
-        ):
-            return True
-    return False
+    parsed = _parse_uid(relation.amended_uid)
+    if parsed is None:
+        return False
+    if _uid_matches_mention(parsed, mention):
+        return True
+    return relation.scope == "via_parent" and _mention_within_parsed(parsed, mention)
+
+
+def _relation_amending_matches_mention(
+    relation: AmendmentRelation, mention: _LocatorMention
+) -> bool:
+    parsed = _parse_uid(relation.amending_uid)
+    return parsed is not None and _uid_matches_mention(parsed, mention)
+
+
+def _is_repeal_or_replace_type(relation_type: str) -> bool:
+    relation_norm = _normalize_text(relation_type)
+    return any(term in relation_norm for term in ("bãi bỏ", "hủy bỏ", "thay thế"))
 
 
 def _mention_within_parsed(parsed: _ParsedUid, mention: _LocatorMention) -> bool:
@@ -559,42 +569,38 @@ def _check_amendments(
     if not involved:
         add("amendment_relation_missing", claim_index, None)
         return
-    target_connected = False
-    scope_valid = True
-    for relation in involved:
-        if relation.scope not in {"direct", "via_parent"}:
-            scope_valid = False
-            continue
-        exact_amending = relation.amending_uid in cited_uids
-        exact_amended = relation.amended_uid in cited_uids
-        if exact_amending and not exact_amended:
-            target_uids = [relation.amended_uid]
-        else:
-            target_uids = [relation.amending_uid, relation.amended_uid]
-        type_matches = _relation_type_matches(claim_norm, relation.relation_type)
-        for target_uid in target_uids:
-            parsed_target = _parse_uid(target_uid)
-            if parsed_target is None:
-                continue
-            target_matches = _relation_target_matches(
-                relation,
-                parsed_target,
-                mentions,
-                allow_descendant=(
-                    relation.scope == "via_parent"
-                    and target_uid == relation.amended_uid
-                ),
-            )
-            if target_matches:
-                target_connected = True
-                if type_matches:
-                    return
-    if not scope_valid and not target_connected:
-        add("amendment_scope_mismatch", claim_index, None)
-    elif target_connected:
-        add("amendment_type_mismatch", claim_index, None)
-    else:
+    target_mentions = [
+        mention
+        for mention in mentions
+        if not any(
+            _relation_amending_matches_mention(relation, mention)
+            for relation in involved
+        )
+    ]
+    if not target_mentions:
         add("amendment_target_mismatch", claim_index, None)
+        return
+    target_unmatched = False
+    type_mismatch = False
+    for mention in target_mentions:
+        matching_relations = [
+            relation
+            for relation in involved
+            if relation.scope in {"direct", "via_parent"}
+            and _relation_amended_matches_mention(relation, mention)
+        ]
+        if not matching_relations:
+            target_unmatched = True
+            continue
+        if not any(
+            _relation_type_matches(claim_norm, relation.relation_type)
+            for relation in matching_relations
+        ):
+            type_mismatch = True
+    if target_unmatched:
+        add("amendment_target_mismatch", claim_index, None)
+    elif type_mismatch:
+        add("amendment_type_mismatch", claim_index, None)
 
 
 def _evidence_text(evidence: Sequence[Evidence]) -> str:
@@ -603,6 +609,26 @@ def _evidence_text(evidence: Sequence[Evidence]) -> str:
 
 def _extract_amounts(text: str) -> set[Decimal]:
     amounts: set[Decimal] = set()
+    for match in _RANGE_AMOUNT_RE.finditer(text):
+        low_scale = match.group("low_scale")
+        low_unit = match.group("low_unit")
+        high_scale = match.group("high_scale")
+        high_unit = match.group("high_unit")
+        if not any((low_scale, low_unit, high_scale, high_unit)):
+            continue
+        if low_scale is None and low_unit is None:
+            low_scale = high_scale
+        if high_scale is None and high_unit is None:
+            high_scale = low_scale
+        low_value = _parse_decimal(match.group("low_number"))
+        high_value = _parse_decimal(match.group("high_number"))
+        if low_value is None or high_value is None:
+            continue
+        if low_scale is not None:
+            low_value *= _AMOUNT_SCALES[low_scale.casefold()]
+        if high_scale is not None:
+            high_value *= _AMOUNT_SCALES[high_scale.casefold()]
+        amounts.update((low_value, high_value))
     for match in _AMOUNT_RE.finditer(text):
         scale = match.group("scale")
         unit = match.group("unit")
@@ -709,18 +735,7 @@ def _temporal_requirement(claim_norm: str, claim_text: str) -> str | None:
     if has_transition_trigger and (has_application or has_date or has_effect):
         return "effect_transition"
     if has_date and (has_application or has_effect):
-        transition_date = any(
-            term in claim_norm
-            for term in (
-                "trước ngày",
-                "sau ngày",
-                "kể từ ngày",
-                "chuyển tiếp",
-                "thời điểm",
-                "hành vi",
-            )
-        )
-        return "effect_transition" if transition_date else "effect"
+        return "effect"
     if has_effect and any(
         term in claim_norm
         for term in ("từ ngày", "hiệu lực thi hành", "có hiệu lực từ")
@@ -766,11 +781,30 @@ def _check_subjects(
     claim_amounts = _extract_amounts(claim_text)
     if not claim_amounts:
         return
+    quote_data = [
+        (_subject_families(item.quote), _extract_amounts(item.quote)) for item in cited
+    ]
     evidence_families: set[str] = set()
-    for item in cited:
-        evidence_families |= _subject_families(item.quote)
+    for families, _ in quote_data:
+        evidence_families |= families
     if not claim_families <= evidence_families:
         add("subject_mismatch", claim_index, None)
+    family_association_missing = any(
+        not any(
+            family in families and bool(amounts & claim_amounts)
+            for families, amounts in quote_data
+        )
+        for family in claim_families
+    )
+    amount_association_missing = any(
+        not any(
+            bool(families & claim_families) and amount in amounts
+            for families, amounts in quote_data
+        )
+        for amount in claim_amounts
+    )
+    if family_association_missing or amount_association_missing:
+        add("subject_amount_mismatch", claim_index, None)
 
 
 def _check_contradictions(
@@ -780,6 +814,8 @@ def _check_contradictions(
     cited: Sequence[Evidence],
     cited_uids: set[str],
     relations: Sequence[AmendmentRelation],
+    mentions: Sequence[_LocatorMention],
+    parsed_by_id: dict[str, _ParsedUid],
     add: Callable[[str, int, str | None], None],
 ) -> None:
     active_claim = any(term in claim_norm for term in _ACTIVE_STATUS_TERMS) and not any(
@@ -791,17 +827,28 @@ def _check_contradictions(
         for item in cited
         if item.status is not None and item.status.strip()
     ]
-    repeal_targets_evidence = any(
-        "bãi bỏ" in _normalize_text(relation.relation_type)
-        and (relation.amended_uid in cited_uids)
+    connected_relations = [
+        relation
         for relation in relations
+        if _relation_touches_evidence(relation, cited_uids, parsed_by_id.values())
+    ]
+    repeal_targets_claim = any(
+        _is_repeal_or_replace_type(relation.relation_type)
+        and (
+            relation.amended_uid in cited_uids
+            or any(
+                _relation_amended_matches_mention(relation, mention)
+                for mention in mentions
+            )
+        )
+        for relation in connected_relations
     )
     if active_claim and (
         any(
             any(term in status for term in _INACTIVE_STATUS_TERMS)
             for status in statuses
         )
-        or repeal_targets_evidence
+        or repeal_targets_claim
     ):
         add("contradiction_detected", claim_index, None)
         return
@@ -812,7 +859,7 @@ def _check_contradictions(
             any(term in status for term in _ACTIVE_STATUS_TERMS) for status in statuses
         )
     ):
-        if not any(relation.amended_uid in cited_uids for relation in relations):
+        if not repeal_targets_claim:
             add("contradiction_detected", claim_index, None)
             return
     quotes = _evidence_text(cited)
@@ -838,18 +885,7 @@ def _check_contradictions(
                 "hủy bỏ",
             )
         )
-        relation_repeal = any(
-            (
-                "bãi bỏ" in _normalize_text(relation.relation_type)
-                or "hủy bỏ" in _normalize_text(relation.relation_type)
-            )
-            and (
-                relation.amended_uid in cited_uids
-                or relation.amending_uid in cited_uids
-            )
-            for relation in relations
-        )
-        if not (status_inactive or quote_inactive or relation_repeal):
+        if not (status_inactive or quote_inactive or repeal_targets_claim):
             add("effect_basis_missing", claim_index, None)
 
 
