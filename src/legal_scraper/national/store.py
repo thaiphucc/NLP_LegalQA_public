@@ -33,7 +33,7 @@ from legal_scraper.national.source import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _normalize_person_name(name: str) -> str:
@@ -739,6 +739,28 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             "CREATE INDEX idx_applicability_rules_target_doc ON applicability_rules(target_document_id)",
         ),
     ),
+    (
+        8,
+        (
+            """
+            CREATE TABLE source_metadata_evidence (
+                evidence_id TEXT PRIMARY KEY,
+                revision_id TEXT NOT NULL,
+                field_name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                evidence_type TEXT NOT NULL,
+                field_path TEXT NOT NULL,
+                source_hash TEXT,
+                source_tab TEXT,
+                taxonomy_hash TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (revision_id) REFERENCES legal_revisions(revision_id)
+            )
+            """,
+            "CREATE INDEX idx_metadata_evidence_revision ON source_metadata_evidence(revision_id, field_name)",
+            "CREATE INDEX idx_metadata_evidence_source ON source_metadata_evidence(source_hash, source_tab)",
+        ),
+    ),
 ]
 
 
@@ -1066,11 +1088,16 @@ class NationalStore:
                     WHEN excluded.title != '' THEN excluded.title
                     ELSE source_records.title
                 END,
-                doc_group = COALESCE(excluded.doc_group, source_records.doc_group),
+                doc_group = CASE
+                    WHEN ? = 'classified_group' THEN excluded.doc_group
+                    WHEN source_records.group_bucket = 'classified_group' THEN source_records.doc_group
+                    ELSE COALESCE(excluded.doc_group, source_records.doc_group)
+                END,
                 doc_type = COALESCE(excluded.doc_type, source_records.doc_type),
                 fields_json = CASE
-                    WHEN excluded.fields_json != '[]' THEN excluded.fields_json
-                    ELSE source_records.fields_json
+                    WHEN ? = 'classified' THEN excluded.fields_json
+                    WHEN source_records.field_bucket = 'classified' THEN source_records.fields_json
+                    ELSE excluded.fields_json
                 END,
                 organs_json = CASE
                     WHEN excluded.organs_json != '[]' THEN excluded.organs_json
@@ -1087,12 +1114,14 @@ class NationalStore:
                     ELSE excluded.date_bucket
                 END,
                 group_bucket = CASE
-                    WHEN excluded.doc_group IS NOT NULL THEN excluded.group_bucket
-                    ELSE source_records.group_bucket
+                    WHEN ? = 'classified_group' THEN 'classified_group'
+                    WHEN source_records.group_bucket = 'classified_group' THEN 'classified_group'
+                    ELSE excluded.group_bucket
                 END,
                 field_bucket = CASE
-                    WHEN excluded.fields_json != '[]' THEN excluded.field_bucket
-                    ELSE source_records.field_bucket
+                    WHEN ? = 'classified' THEN 'classified'
+                    WHEN source_records.field_bucket = 'classified' THEN 'classified'
+                    ELSE excluded.field_bucket
                 END,
                 last_seen_at = excluded.last_seen_at
             """,
@@ -1113,6 +1142,10 @@ class NationalStore:
                 field_bucket,
                 run_id,
                 timestamp,
+                group_bucket,
+                field_bucket,
+                group_bucket,
+                field_bucket,
             ),
         )
 
@@ -1567,38 +1600,77 @@ class NationalStore:
         fields = tuple(getattr(record, "fields", ()) or ())
         organs = tuple(getattr(record, "organs", ()) or ())
         regions = tuple(getattr(record, "regions", ()) or ())
-        for field_name in fields:
+        existing_fields = [
+            str(row["field_name"])
+            for row in connection.execute(
+                "SELECT field_name FROM document_fields WHERE document_id = ?",
+                (document_id,),
+            ).fetchall()
+        ]
+        incoming_classified = classify_field_bucket(fields) == "classified"
+        existing_classified = classify_field_bucket(existing_fields) == "classified"
+        if incoming_classified or not existing_classified:
             connection.execute(
-                "INSERT OR IGNORE INTO document_fields(document_id, field_name) VALUES (?, ?)",
-                (document_id, str(field_name)),
+                "DELETE FROM document_fields WHERE document_id = ?",
+                (document_id,),
             )
-        for organ_name in organs:
-            connection.execute(
-                "INSERT OR IGNORE INTO document_organs(document_id, organ_name) VALUES (?, ?)",
-                (document_id, str(organ_name)),
-            )
+            for field_name in fields:
+                cleaned = str(field_name).strip()
+                if cleaned:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO document_fields(document_id, field_name) VALUES (?, ?)",
+                        (document_id, cleaned),
+                    )
+        if organs:
+            existing_organs = [
+                str(row["organ_name"])
+                for row in connection.execute(
+                    "SELECT organ_name FROM document_organs WHERE document_id = ?",
+                    (document_id,),
+                ).fetchall()
+            ]
+            if sorted(existing_organs) != sorted(str(item).strip() for item in organs if str(item).strip()):
+                connection.execute(
+                    "DELETE FROM document_organs WHERE document_id = ?",
+                    (document_id,),
+                )
+                for organ_name in organs:
+                    cleaned = str(organ_name).strip()
+                    if cleaned:
+                        connection.execute(
+                            "INSERT OR IGNORE INTO document_organs(document_id, organ_name) VALUES (?, ?)",
+                            (document_id, cleaned),
+                        )
         issue_date_iso = (
             record.issue_date.isoformat() if getattr(record, "issue_date", None) else None
         )
         valid_from = effect_date_iso or issue_date_iso or ""
-        for region_code in regions:
+        if regions:
             connection.execute(
-                """
-                INSERT INTO document_regions(
-                    document_id, region_code, valid_from, valid_to, updated_at
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(document_id, region_code, valid_from) DO UPDATE SET
-                    valid_to = excluded.valid_to,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    document_id,
-                    str(region_code),
-                    valid_from,
-                    expire_date_iso,
-                    timestamp,
-                ),
+                "DELETE FROM document_regions WHERE document_id = ?",
+                (document_id,),
             )
+            for region_code in regions:
+                cleaned_region = str(region_code).strip()
+                if not cleaned_region:
+                    continue
+                connection.execute(
+                    """
+                    INSERT INTO document_regions(
+                        document_id, region_code, valid_from, valid_to, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(document_id, region_code, valid_from) DO UPDATE SET
+                        valid_to = excluded.valid_to,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        document_id,
+                        cleaned_region,
+                        valid_from,
+                        expire_date_iso,
+                        timestamp,
+                    ),
+                )
 
     def _update_document_row(
         self,
@@ -1611,6 +1683,17 @@ class NationalStore:
         issue_date_iso, effect_date_iso, expire_date_iso = self._record_dates(record)
         title = getattr(record, "title", "") or ""
         missing_fields = list(getattr(record, "missing_fields", ()) or ())
+        existing_row = connection.execute(
+            "SELECT doc_group FROM documents WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()
+        incoming_group = getattr(record, "doc_group", None)
+        if (
+            classify_group_bucket(incoming_group) != "classified_group"
+            and existing_row is not None
+            and classify_group_bucket(existing_row["doc_group"]) == "classified_group"
+        ):
+            incoming_group = existing_row["doc_group"]
         connection.execute(
             """
             UPDATE documents SET
@@ -1640,7 +1723,7 @@ class NationalStore:
                 issue_date_iso,
                 effect_date_iso,
                 expire_date_iso,
-                getattr(record, "doc_group", None),
+                incoming_group,
                 getattr(record, "doc_type", None),
                 getattr(record, "effect_status", None),
                 getattr(record, "jurisdiction", None),
@@ -2222,6 +2305,160 @@ class NationalStore:
                 (source, source_id),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def save_metadata_evidence(
+        self,
+        revision_id: str,
+        evidence: Iterable[Any],
+        *,
+        replace: bool = True,
+        now: datetime | None = None,
+    ) -> int:
+        timestamp = _utc_now(now)
+        rows: list[tuple[str, ...]] = []
+        seen_ids: set[str] = set()
+        for item in evidence:
+            if isinstance(item, Mapping):
+                field_name = str(item.get("field_name") or "").strip()
+                value = str(item.get("value") or "").strip()
+                evidence_type = str(item.get("evidence_type") or "").strip().casefold()
+                field_path = str(item.get("field_path") or "").strip()
+                source_hash = item.get("source_hash")
+                source_tab = item.get("source_tab")
+                taxonomy_hash = item.get("taxonomy_hash")
+            else:
+                field_name = str(getattr(item, "field_name", "") or "").strip()
+                value = str(getattr(item, "value", "") or "").strip()
+                evidence_type = str(getattr(item, "evidence_type", "") or "").strip().casefold()
+                field_path = str(getattr(item, "field_path", "") or "").strip()
+                source_hash = getattr(item, "source_hash", None)
+                source_tab = getattr(item, "source_tab", None)
+                taxonomy_hash = getattr(item, "taxonomy_hash", None)
+            if not field_name or not value:
+                continue
+            if evidence_type not in {"official", "inferred"}:
+                raise ValueError(f"invalid metadata evidence type: {evidence_type}")
+            if not field_path:
+                raise ValueError("metadata evidence requires field_path")
+            raw_key = "|".join(
+                [
+                    str(revision_id),
+                    field_name,
+                    value,
+                    evidence_type,
+                    field_path,
+                    str(source_hash or ""),
+                    str(source_tab or ""),
+                    str(taxonomy_hash or ""),
+                ]
+            )
+            evidence_id = "mde_" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:32]
+            if evidence_id in seen_ids:
+                continue
+            seen_ids.add(evidence_id)
+            rows.append(
+                (
+                    evidence_id,
+                    str(revision_id),
+                    field_name,
+                    value,
+                    evidence_type,
+                    field_path,
+                    str(source_hash) if source_hash else None,
+                    str(source_tab) if source_tab else None,
+                    str(taxonomy_hash) if taxonomy_hash else None,
+                    timestamp,
+                )
+            )
+        with self.transaction() as connection:
+            if replace:
+                connection.execute(
+                    "DELETE FROM source_metadata_evidence WHERE revision_id = ?",
+                    (str(revision_id),),
+                )
+            for row in rows:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO source_metadata_evidence(
+                        evidence_id, revision_id, field_name, value,
+                        evidence_type, field_path, source_hash, source_tab,
+                        taxonomy_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    row,
+                )
+        return len(rows)
+
+    def get_metadata_evidence(
+        self,
+        revision_id: str | None = None,
+        *,
+        field_name: str | None = None,
+        evidence_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        conditions: list[str] = []
+        params: list[Any] = []
+        if revision_id is not None:
+            conditions.append("revision_id = ?")
+            params.append(revision_id)
+        if field_name is not None:
+            conditions.append("field_name = ?")
+            params.append(field_name)
+        if evidence_type is not None:
+            conditions.append("evidence_type = ?")
+            params.append(evidence_type)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM source_metadata_evidence
+                {where}
+                ORDER BY revision_id, field_name, evidence_type, value, evidence_id
+                """,
+                tuple(params),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_metadata_conflicts(
+        self,
+        revision_id: str,
+        conflicts: Iterable[Mapping[str, Any]],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        timestamp = _utc_now(now)
+        inserted = 0
+        with self.transaction() as connection:
+            for conflict in conflicts:
+                field_name = str(conflict.get("field_name") or "").strip()
+                if not field_name:
+                    continue
+                raw_key = f"{revision_id}|{field_name}"
+                item_id = "metadata_conflict_" + hashlib.sha256(
+                    raw_key.encode("utf-8")
+                ).hexdigest()[:24]
+                cursor = connection.execute(
+                    """
+                    INSERT INTO review_items(
+                        item_id, kind, reference_id, source_revision_id,
+                        source_span_id, target_key, missing_fields_json,
+                        conflict, status, reason, created_at, updated_at
+                    ) VALUES (?, 'metadata_conflict', ?, ?, NULL, ?, '[]', 1,
+                              'pending_review', ?, ?, ?)
+                    ON CONFLICT(item_id) DO NOTHING
+                    """,
+                    (
+                        item_id,
+                        str(revision_id),
+                        str(revision_id),
+                        field_name,
+                        "metadata_conflict",
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                inserted += int(cursor.rowcount)
+        return inserted
 
     def count_source_responses(
         self,

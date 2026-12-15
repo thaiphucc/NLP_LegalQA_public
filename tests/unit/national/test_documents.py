@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from datetime import date, datetime, timezone
@@ -10,16 +11,21 @@ from typing import Any, Callable
 
 import pytest
 
+from legal_scraper.national.__main__ import main as national_main
 from legal_scraper.national.documents import (
     infer_document_scope,
     AttachmentRef,
+    ObjectIntegrityError,
     SourceDocument,
     fetch_and_store_document,
     load_legal_payload,
+    load_stored_source_document,
     normalize_legal_text,
     parse_detail_response,
     store_document,
 )
+from legal_scraper.national.enrich import enrich_documents
+from legal_scraper.national.parse import parse_document, store_parsed_document
 from legal_scraper.national.identity import (
     find_identity_candidates,
     resolve_identity,
@@ -32,6 +38,8 @@ from legal_scraper.national.source import (
     SchemaMismatchError,
     SourceConfig,
     SourceNotFoundError,
+    TaxonomyCatalog,
+    classify_field_bucket,
 )
 from legal_scraper.national.store import NationalStore
 
@@ -641,3 +649,650 @@ def test_document_metadata_supports_multiple_fields_organs_and_regions_over_time
     payload = load_legal_payload(store, stored.revision_id)
     assert payload["content_text"] == "Nội dung"
     assert payload["fields"] == ["Lao động", "Thể dục thể thao"]
+
+
+def _raw_payload(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _parse_with_raw(
+    payload: dict[str, Any],
+    *,
+    source_id: str,
+    tab: str = "noidung",
+    taxonomy: TaxonomyCatalog | None = None,
+) -> SourceDocument:
+    raw = _raw_payload(payload)
+    return parse_detail_response(
+        payload,
+        source="phapluat.gov.vn",
+        source_id=source_id,
+        source_url=(
+            "https://phapluat.gov.vn/api/legal-documents/detail"
+            f"?docGUId={source_id}&tabName={tab}"
+        ),
+        readable_url=f"https://phapluat.gov.vn/legal-documents/{source_id}",
+        response_hash=hashlib.sha256(raw).hexdigest(),
+        fetched_at=datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc),
+        response_body=raw,
+        response_tab=tab,
+        taxonomy=taxonomy,
+    )
+
+
+def _export_entries(
+    *,
+    source_id: str,
+    primary: dict[str, Any],
+    summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    entries = []
+    for tab, payload in (("noidung", primary), ("tomtat", summary)):
+        if payload is None:
+            continue
+        raw = _raw_payload(payload)
+        entries.append(
+            {
+                "kind": "detail",
+                "source_id": source_id,
+                "tab": tab,
+                "status": 200,
+                "headers": {"content-type": "application/json; charset=utf-8"},
+                "source_url": (
+                    "https://phapluat.gov.vn/api/legal-documents/detail"
+                    f"?docGUId={source_id}&tabName={tab}"
+                ),
+                "readable_url": f"https://phapluat.gov.vn/legal-documents/{source_id}",
+                "fetched_at": "2026-12-15T08:00:00+00:00",
+                "response_hash": hashlib.sha256(raw).hexdigest(),
+                "byte_size": len(raw),
+                "body_base64": base64.b64encode(raw).decode("ascii"),
+            }
+        )
+    return {"export_version": 1, "source": "phapluat.gov.vn", "responses": entries}
+
+
+def test_summary_only_content_preserves_tab_provenance_and_metadata(tmp_path: Path) -> None:
+    primary = _detail_payload("summary-1", content=None, fields=["Giao thông"])
+    summary = _detail_payload(
+        "summary-1",
+        content="<p>Nội dung từ tóm tắt</p>",
+        fields=["Giao thông"],
+        view_count=2,
+    )
+    responses = [_response(primary), _response(summary)]
+    portal = Portal(
+        SourceConfig(),
+        transport=DetailTransport(lambda *args, **kwargs: responses.pop(0)),
+    )
+    document = portal.detail("summary-1")
+
+    assert document.content_text == "Nội dung từ tóm tắt"
+    assert document.content_source_tab == "tomtat"
+    assert document.raw_metadata.get("viewCount") == 1
+    assert document.summary_raw_metadata.get("viewCount") == 2
+
+    store = NationalStore(tmp_path / "store")
+    stored = store_document(store, document)
+    rows = store.get_source_responses("phapluat.gov.vn", "summary-1")
+    by_tab = {row["tab"]: row for row in rows}
+    assert set(by_tab) == {"noidung", "tomtat"}
+    assert by_tab["noidung"]["legal_content_hash"] is None
+    assert by_tab["tomtat"]["legal_content_hash"] == stored.legal_content_hash
+    assert by_tab["noidung"]["source_url"].endswith("tabName=noidung")
+    assert by_tab["tomtat"]["source_url"].endswith("tabName=tomtat")
+    assert by_tab["noidung"]["metadata_json"] != by_tab["tomtat"]["metadata_json"]
+    evidence = store.get_metadata_evidence(
+        stored.revision_id,
+        field_name="content_text",
+    )
+    assert len(evidence) == 1
+    assert evidence[0]["source_tab"] == "tomtat"
+    assert evidence[0]["source_hash"] == by_tab["tomtat"]["response_hash"]
+
+    loaded = load_stored_source_document(store, "phapluat.gov.vn", "summary-1")
+    assert loaded.content_text == "Nội dung từ tóm tắt"
+    assert loaded.content_source_tab == "tomtat"
+    assert loaded.response_hash == by_tab["noidung"]["response_hash"]
+    assert loaded.summary_response_hash == by_tab["tomtat"]["response_hash"]
+    assert loaded.source_url == by_tab["noidung"]["source_url"]
+    assert loaded.summary_source_url == by_tab["tomtat"]["source_url"]
+    assert loaded.summary_raw_metadata.get("viewCount") == 2
+
+    object_path = (
+        store.data_dir / str(by_tab["tomtat"]["object_path"])
+    )
+    object_path.write_bytes(b"tampered response bytes")
+    with pytest.raises(ObjectIntegrityError):
+        load_stored_source_document(store, "phapluat.gov.vn", "summary-1")
+    revision_count = store.count_legal_revisions(stored.document_id)
+    blocked = enrich_documents(store, ["summary-1"], mode="from_store")
+    assert blocked["results"][0]["fields"]["content_text"]["status"] == "blocked"
+    assert store.count_legal_revisions(stored.document_id) == revision_count
+
+
+def test_enrich_taxonomy_decodes_ids_only_when_official_and_applicable(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = _detail_payload("tax-1", fields=["placeholder"])
+    payload["data"]["fields"] = []
+    payload["data"].pop("docGroup", None)
+    payload["data"]["docGroupId"] = "7"
+    payload["data"]["fieldIds"] = ["10", "11"]
+    document = _parse_with_raw(payload, source_id="tax-1")
+    store = NationalStore(tmp_path / "store")
+    stored = store_document(store, document)
+    store_parsed_document(
+        store,
+        parse_document(
+            document,
+            document_id=stored.document_id,
+            revision_id=stored.revision_id,
+        ),
+        legal_revision_id=stored.revision_id,
+    )
+    old_revision = stored.revision_id
+    old_hash = store.get_legal_revision(old_revision)["legal_content_hash"]
+    old_payload = load_legal_payload(store, old_revision)
+    assert old_payload["doc_group"] is None
+    assert old_payload["fields"] == []
+
+    without_taxonomy = enrich_documents(store, ["tax-1"], mode="from_store")
+    result = without_taxonomy["results"][0]
+    assert result["changed"] is False
+    assert result["fields"]["doc_group"]["status"] == "unavailable"
+    assert result["fields"]["fields"]["status"] == "unavailable"
+    assert store.count_legal_revisions(stored.document_id) == 1
+
+    with pytest.raises(ValueError):
+        TaxonomyCatalog.from_bytes(
+            json.dumps(
+                {
+                    "official": False,
+                    "source": "phapluat.gov.vn",
+                    "version": "1",
+                    "effective_from": "2024-01-01",
+                    "mappings": {},
+                }
+            ).encode("utf-8")
+        )
+    with pytest.raises(ValueError, match="source"):
+        TaxonomyCatalog.from_bytes(
+            json.dumps(
+                {
+                    "official": True,
+                    "source": "other.gov.vn",
+                    "version": "1",
+                    "effective_from": "2024-01-01",
+                    "mappings": {},
+                }
+            ).encode("utf-8"),
+            expected_source="phapluat.gov.vn",
+        )
+    with pytest.raises(ValueError, match="conflict"):
+        TaxonomyCatalog.from_bytes(
+            json.dumps(
+                {
+                    "official": True,
+                    "source": "phapluat.gov.vn",
+                    "version": "1",
+                    "effective_from": "2024-01-01",
+                    "mappings": {
+                        "doc_group": [
+                            {"id": "7", "name": "A"},
+                            {"id": "7", "name": "B"},
+                        ]
+                    },
+                }
+            ).encode("utf-8")
+        )
+
+    taxonomy_data = {
+        "official": True,
+        "source": "phapluat.gov.vn",
+        "version": "2024.1",
+        "effective_from": "2024-01-01",
+        "effective_to": "2025-12-31",
+        "mappings": {
+            "doc_group": {"7": "Văn bản pháp quy"},
+            "fields": {"10": "Giao thông", "11": "Lao động"},
+        },
+    }
+    taxonomy_path = tmp_path / "taxonomy.json"
+    taxonomy_path.write_text(
+        json.dumps(taxonomy_data, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    taxonomy = TaxonomyCatalog.from_file(
+        taxonomy_path,
+        expected_source="phapluat.gov.vn",
+    )
+    ids_file = tmp_path / "ids.txt"
+    ids_file.write_text("tax-1\n", encoding="utf-8")
+    code = national_main(
+        [
+            "enrich",
+            "--data-dir",
+            str(store.data_dir),
+            "--ids-file",
+            str(ids_file),
+            "--from-store",
+            "--taxonomy",
+            str(taxonomy_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    cli_result = json.loads(captured.out)
+    result = cli_result["results"][0]
+    assert result["changed"] is True
+    assert result["fields"]["doc_group"]["status"] == "resolved"
+    assert result["fields"]["fields"]["status"] == "resolved"
+    assert result["fields"]["majors"]["status"] == "unavailable"
+    new_revision = store.get_document(stored.document_id)["current_revision_id"]
+    assert new_revision != old_revision
+    assert store.get_legal_revision(old_revision)["legal_content_hash"] == old_hash
+    assert (store.data_dir / "objects" / "legal" / f"{old_hash}.json").exists()
+    new_payload = load_legal_payload(store, new_revision)
+    assert new_payload["doc_group"] == "Văn bản pháp quy"
+    assert new_payload["fields"] == ["Giao thông", "Lao động"]
+    taxonomy_hash = hashlib.sha256(taxonomy_path.read_bytes()).hexdigest()
+    assert taxonomy.taxonomy_hash == taxonomy_hash
+    assert (store.data_dir / "objects" / "taxonomy" / f"{taxonomy_hash}.json").is_file()
+    assert store.count_objects(kind="taxonomy") == 1
+    evidence = store.get_metadata_evidence(new_revision)
+    assert any(
+        item["field_name"] == "doc_group"
+        and item["evidence_type"] == "official"
+        and item["taxonomy_hash"] == taxonomy_hash
+        and item["value"] == "Văn bản pháp quy"
+        for item in evidence
+    )
+    assert {
+        item["value"]
+        for item in evidence
+        if item["field_name"] == "fields"
+        and item["evidence_type"] == "official"
+        and item["taxonomy_hash"] == taxonomy_hash
+    } == {"Giao thông", "Lao động"}
+
+    revision_count = store.count_legal_revisions(stored.document_id)
+    candidate_count = len(store.list_change_candidates())
+    item_count = len(store.list_review_items())
+    again = enrich_documents(
+        store,
+        ["tax-1"],
+        mode="from_store",
+        taxonomy=taxonomy,
+    )
+    assert again["results"][0]["changed"] is False
+    assert store.count_legal_revisions(stored.document_id) == revision_count
+    assert len(store.list_change_candidates()) == candidate_count
+    assert len(store.list_review_items()) == item_count
+
+    expired_payload = _detail_payload("tax-expired", fields=["placeholder"])
+    expired_payload["data"]["fields"] = []
+    expired_payload["data"].pop("docGroup", None)
+    expired_payload["data"]["docGroupId"] = "7"
+    expired_payload["data"]["fieldIds"] = ["10"]
+    store_expired = NationalStore(tmp_path / "store-expired")
+    expired_doc = _parse_with_raw(expired_payload, source_id="tax-expired")
+    expired_stored = store_document(store_expired, expired_doc)
+    store_parsed_document(
+        store_expired,
+        parse_document(
+            expired_doc,
+            document_id=expired_stored.document_id,
+            revision_id=expired_stored.revision_id,
+        ),
+        legal_revision_id=expired_stored.revision_id,
+    )
+    expired_taxonomy = TaxonomyCatalog.from_bytes(
+        json.dumps(
+            {
+                **taxonomy_data,
+                "effective_from": "2025-01-01",
+                "effective_to": None,
+            }
+        ).encode("utf-8"),
+        expected_source="phapluat.gov.vn",
+    )
+    expired_result = enrich_documents(
+        store_expired,
+        ["tax-expired"],
+        mode="from_store",
+        taxonomy=expired_taxonomy,
+    )
+    assert expired_result["results"][0]["fields"]["doc_group"]["status"] == "unavailable"
+    assert expired_result["results"][0]["changed"] is False
+
+
+def test_enrich_majors_stores_inferred_hint_without_changing_legal_hash(
+    tmp_path: Path,
+) -> None:
+    payload = _detail_payload("majors-1", fields=["placeholder"])
+    payload["data"]["fields"] = []
+    payload["data"].pop("docGroup", None)
+    payload["data"]["majors"] = [{"majorName": "Nội vụ"}]
+    document = _parse_with_raw(payload, source_id="majors-1")
+    assert document.fields == ()
+    assert document.doc_group is None
+    assert document.legal_payload()["fields"] == []
+    store = NationalStore(tmp_path / "store")
+    stored = store_document(store, document)
+    store_parsed_document(
+        store,
+        parse_document(
+            document,
+            document_id=stored.document_id,
+            revision_id=stored.revision_id,
+        ),
+        legal_revision_id=stored.revision_id,
+    )
+    legal_hash = store.get_legal_revision(stored.revision_id)["legal_content_hash"]
+    evidence = store.get_metadata_evidence(stored.revision_id)
+    assert any(
+        item["field_name"] == "fields"
+        and item["evidence_type"] == "inferred"
+        and item["value"] == "Nội vụ"
+        for item in evidence
+    )
+    assert not any(
+        item["value"] == "Nội vụ"
+        and item["evidence_type"] == "official"
+        for item in evidence
+    )
+    assert store.get_document(stored.document_id)["doc_group"] is None
+    assert classify_field_bucket(store.get_document_fields(stored.document_id)) == "unclassified"
+
+    result = enrich_documents(store, ["majors-1"], mode="from_store")
+    entry = result["results"][0]
+    assert entry["changed"] is False
+    assert entry["fields"]["majors"]["status"] in {"unchanged", "resolved"}
+    assert entry["fields"]["majors"]["after"] == ["Nội vụ"]
+    assert entry["fields"]["doc_group"]["status"] == "unavailable"
+    assert entry["fields"]["fields"]["status"] == "unavailable"
+    assert store.get_document(stored.document_id)["current_revision_id"] == stored.revision_id
+    assert store.get_legal_revision(stored.revision_id)["legal_content_hash"] == legal_hash
+
+
+def test_two_tab_metadata_conflict_is_reviewable_and_idempotent(tmp_path: Path) -> None:
+    primary = _detail_payload(
+        "conflict-1",
+        effect_date=None,
+        fields=["Giao thông"],
+    )
+    summary = _detail_payload(
+        "conflict-1",
+        effect_date="2025-01-01T00:00:00",
+        fields=["Lao động"],
+    )
+    responses = [_response(primary), _response(summary)]
+    portal = Portal(
+        SourceConfig(),
+        transport=DetailTransport(lambda *args, **kwargs: responses.pop(0)),
+    )
+    document = portal.detail("conflict-1")
+    assert document.effect_date == date(2025, 1, 1)
+    assert document.fields == ("Giao thông",)
+    assert {item["field_name"] for item in document.metadata_conflicts} == {"fields"}
+    store = NationalStore(tmp_path / "store")
+    stored = store_document(store, document)
+    store_parsed_document(
+        store,
+        parse_document(
+            document,
+            document_id=stored.document_id,
+            revision_id=stored.revision_id,
+        ),
+        legal_revision_id=stored.revision_id,
+    )
+    evidence = store.get_metadata_evidence(stored.revision_id, field_name="fields")
+    assert {item["value"] for item in evidence} == {"Giao thông", "Lao động"}
+    assert {item["evidence_type"] for item in evidence} == {"official"}
+    conflict_items = store.list_review_items(kind="metadata_conflict")
+    assert len(conflict_items) == 1
+    assert conflict_items[0]["target_key"] == "fields"
+    rows = store.get_source_responses("phapluat.gov.vn", "conflict-1")
+    by_tab = {row["tab"]: row for row in rows}
+    assert by_tab["noidung"]["metadata_json"] != by_tab["tomtat"]["metadata_json"]
+
+    first = enrich_documents(store, ["conflict-1"], mode="from_store")
+    assert first["results"][0]["fields"]["fields"]["status"] == "conflict"
+    assert first["results"][0]["changed"] is False
+    assert store.get_document(stored.document_id)["current_revision_id"] == stored.revision_id
+    assert len(store.list_review_items(kind="metadata_conflict")) == 1
+    second = enrich_documents(store, ["conflict-1"], mode="from_store")
+    assert second["results"][0]["changed"] is False
+    assert len(store.list_review_items(kind="metadata_conflict")) == 1
+    assert store.list_change_candidates() == []
+
+
+def test_offline_enrich_blocks_attachments_resolves_content_and_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    files = [
+        {
+            "filePath": (
+                "/api/legal-documents/related-file?docGUId=empty-1"
+                "&relatedId=1&fileName=empty-1_content.html"
+            ),
+            "fileName": "empty-1_content.html",
+            "fileType": {"fileTypeName": "Văn bản gốc"},
+        }
+    ]
+    primary = _detail_payload("empty-1", content=None, files=files)
+    summary = _detail_payload("empty-1", content=None, files=files)
+    export_one = tmp_path / "export1.json"
+    export_one.write_text(
+        json.dumps(
+            _export_entries(source_id="empty-1", primary=primary, summary=summary),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    store = NationalStore(tmp_path / "store")
+    portal = Portal(
+        SourceConfig(),
+        transport=OfflineTransport.from_file(export_one),
+    )
+    result = enrich_documents(store, ["empty-1"], mode="portal", portal=portal)
+    entry = result["results"][0]
+    assert entry["changed"] is True
+    assert entry["fields"]["content_text"]["status"] == "blocked"
+    assert entry["fields"]["attachments"]["status"] == "blocked"
+    link = store.get_source_document("phapluat.gov.vn", "empty-1")
+    assert link is not None
+    document_id = link["document_id"]
+    old_revision = store.get_document(document_id)["current_revision_id"]
+    source_record = store.get_source_record("phapluat.gov.vn", "empty-1")
+    assert source_record["fetch_status"] == "metadata_only"
+    attachments = store.get_attachments("phapluat.gov.vn", "empty-1")
+    assert len(attachments) == 1
+    assert attachments[0]["status"] == "attachment_blocked"
+    assert attachments[0]["file_type"] == "Văn bản gốc"
+    assert store.get_ocr_queue("phapluat.gov.vn", "empty-1") == []
+    parsed = store.get_active_parsed_revision(old_revision)
+    assert parsed is not None
+    assert store.list_spans(parsed["revision_id"]) == []
+    assert {row["tab"] for row in store.get_source_responses("phapluat.gov.vn", "empty-1")} == {
+        "noidung",
+        "tomtat",
+    }
+
+    revision_count = store.count_legal_revisions(document_id)
+    candidate_count = len(store.list_change_candidates())
+    item_count = len(store.list_review_items())
+    again = enrich_documents(
+        store,
+        ["empty-1"],
+        mode="portal",
+        portal=Portal(
+            SourceConfig(),
+            transport=OfflineTransport.from_file(export_one),
+        ),
+    )
+    assert again["results"][0]["changed"] is False
+    assert store.count_legal_revisions(document_id) == revision_count
+    assert len(store.list_change_candidates()) == candidate_count
+    assert len(store.list_review_items()) == item_count
+
+    content_html = "<p>Điều 1. Phạm vi điều chỉnh</p><p>Nội dung mới.</p>"
+    primary_two = _detail_payload("empty-1", content=content_html, files=files)
+    summary_two = _detail_payload("empty-1", content=content_html, files=files)
+    export_two = tmp_path / "export2.json"
+    export_two.write_text(
+        json.dumps(
+            _export_entries(
+                source_id="empty-1",
+                primary=primary_two,
+                summary=summary_two,
+            ),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    resolved = enrich_documents(
+        store,
+        ["empty-1"],
+        mode="portal",
+        portal=Portal(
+            SourceConfig(),
+            transport=OfflineTransport.from_file(export_two),
+        ),
+    )
+    resolved_entry = resolved["results"][0]
+    assert resolved_entry["changed"] is True
+    assert resolved_entry["fields"]["content_text"]["status"] == "resolved"
+    new_revision = store.get_document(document_id)["current_revision_id"]
+    assert new_revision != old_revision
+    assert store.get_legal_revision(old_revision) is not None
+    new_parsed = store.get_active_parsed_revision(new_revision)
+    assert new_parsed is not None
+    assert store.list_spans(new_parsed["revision_id"])
+    assert store.get_source_record("phapluat.gov.vn", "empty-1")["fetch_status"] == "fetched"
+
+    revision_count_two = store.count_legal_revisions(document_id)
+    candidate_count_two = len(store.list_change_candidates())
+    item_count_two = len(store.list_review_items())
+    again_two = enrich_documents(
+        store,
+        ["empty-1"],
+        mode="portal",
+        portal=Portal(
+            SourceConfig(),
+            transport=OfflineTransport.from_file(export_two),
+        ),
+    )
+    assert again_two["results"][0]["changed"] is False
+    assert store.count_legal_revisions(document_id) == revision_count_two
+    assert len(store.list_change_candidates()) == candidate_count_two
+    assert len(store.list_review_items()) == item_count_two
+
+    export_bad = tmp_path / "export_bad.json"
+    bad_payload = json.loads(export_one.read_text(encoding="utf-8"))
+    bad_payload["responses"][0]["response_hash"] = "0" * 64
+    export_bad.write_text(json.dumps(bad_payload, ensure_ascii=False), encoding="utf-8")
+    fresh_store = NationalStore(tmp_path / "store-fresh")
+    bad_result = enrich_documents(
+        fresh_store,
+        ["empty-1"],
+        mode="portal",
+        portal=Portal(
+            SourceConfig(),
+            transport=OfflineTransport.from_file(export_bad),
+        ),
+    )
+    assert bad_result["results"][0]["fields"]["content_text"]["status"] == "blocked"
+    assert bad_result["results"][0]["changed"] is False
+    assert fresh_store.get_source_document("phapluat.gov.vn", "empty-1") is None
+
+
+def test_enrich_export_preserves_raw_bytes_urls_times_without_secret_headers(
+    tmp_path: Path,
+) -> None:
+    payload = _detail_payload("export-1")
+
+    def handler(*args: Any, **kwargs: Any) -> RawResponse:
+        raw = _response(payload)
+        return RawResponse(
+            status_code=200,
+            headers={
+                "content-type": raw.headers["content-type"],
+                "authorization": "Bearer SECRET",
+                "set-cookie": "session=SECRET",
+            },
+            body=raw.body,
+            url=raw.url,
+        )
+
+    store = NationalStore(tmp_path / "store")
+    export_path = tmp_path / "saved-export.json"
+    result = enrich_documents(
+        store,
+        ["export-1"],
+        mode="portal",
+        portal=Portal(SourceConfig(), transport=DetailTransport(handler)),
+        save_export=export_path,
+    )
+    assert result["export_response_count"] == 1
+    text = export_path.read_text(encoding="utf-8")
+    assert "SECRET" not in text
+    data = json.loads(text)
+    entry = data["responses"][0]
+    assert entry["source_id"] == "export-1"
+    assert entry["tab"] == "noidung"
+    raw_bytes = base64.b64decode(entry["body_base64"])
+    assert entry["response_hash"] == hashlib.sha256(raw_bytes).hexdigest()
+    assert json.loads(raw_bytes)["data"]["docGUId"] == "export-1"
+    assert entry["source_url"].endswith("tabName=noidung")
+    assert entry["fetched_at"]
+    assert set(entry["headers"]) <= {"content-type"}
+
+    replay = enrich_documents(
+        store,
+        ["export-1"],
+        mode="portal",
+        portal=Portal(
+            SourceConfig(),
+            transport=OfflineTransport.from_file(export_path),
+        ),
+    )
+    assert replay["results"][0]["changed"] is False
+    assert store.count_legal_revisions(
+        store.get_source_document("phapluat.gov.vn", "export-1")["document_id"]
+    ) == 1
+
+
+def test_metadata_collection_replaces_placeholder_and_preserves_good_fields(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path / "store")
+    placeholder_payload = _detail_payload("meta-replace", fields=["placeholder"])
+    placeholder_payload["data"]["fields"] = [{"fieldName": "Chưa phân loại"}]
+    placeholder_doc = _parse_with_raw(placeholder_payload, source_id="meta-replace")
+    first = store_document(store, placeholder_doc)
+    assert classify_field_bucket(
+        store.get_document_fields(first.document_id)
+    ) == "unclassified"
+
+    corrected_payload = _detail_payload("meta-replace", fields=["Giao thông"])
+    corrected_doc = _parse_with_raw(corrected_payload, source_id="meta-replace")
+    second = store_document(store, corrected_doc)
+    assert second.revision_id != first.revision_id
+    assert set(store.get_document_fields(first.document_id)) == {"Giao thông"}
+    assert store.get_source_record("phapluat.gov.vn", "meta-replace")[
+        "field_bucket"
+    ] == "classified"
+    old_payload = load_legal_payload(store, first.revision_id)
+    assert old_payload["fields"] == ["Chưa phân loại"]
+
+    empty_payload = _detail_payload("meta-replace", fields=["placeholder"])
+    empty_payload["data"]["fields"] = []
+    empty_doc = _parse_with_raw(empty_payload, source_id="meta-replace")
+    store_document(store, empty_doc)
+    assert set(store.get_document_fields(first.document_id)) == {"Giao thông"}
+    assert store.get_source_record("phapluat.gov.vn", "meta-replace")[
+        "field_bucket"
+    ] == "classified"

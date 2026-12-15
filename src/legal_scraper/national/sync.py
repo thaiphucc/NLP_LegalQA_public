@@ -25,6 +25,9 @@ from legal_scraper.national.documents import (
     SourceDocument,
     infer_document_scope,
     load_legal_payload,
+    load_stored_source_document,
+    persist_document_provenance,
+    source_document_from_payload,
     store_document,
 )
 from legal_scraper.national.parse import (
@@ -439,6 +442,14 @@ def sync_document(
     if not change.changed:
         if change.document_id:
             store.touch_source_document(document.source, document.source_id, now=now)
+            if change.previous_revision_id:
+                persist_document_provenance(
+                    store,
+                    document,
+                    legal_revision_id=change.previous_revision_id,
+                    legal_hash=change.legal_content_hash,
+                    now=now,
+                )
         return DocumentSyncResult(
             source=document.source,
             source_id=document.source_id,
@@ -819,30 +830,13 @@ def _source_document_from_payload(
     source: str,
     source_id: str,
     payload: Mapping[str, Any],
+    **provenance: Any,
 ) -> SourceDocument:
-    def _payload_date(key: str) -> date | None:
-        raw_value = payload.get(key)
-        if not raw_value:
-            return None
-        return parse_issue_date(str(raw_value))
-
-    return SourceDocument(
+    return source_document_from_payload(
         source=source,
         source_id=source_id,
-        title=str(payload.get("title") or ""),
-        document_number=payload.get("document_number"),
-        issue_date=_payload_date("issue_date"),
-        effect_date=_payload_date("effect_date"),
-        expire_date=_payload_date("expire_date"),
-        doc_group=payload.get("doc_group"),
-        doc_type=payload.get("doc_type"),
-        effect_status=payload.get("effect_status"),
-        organs=tuple(payload.get("organs") or ()),
-        fields=tuple(payload.get("fields") or ()),
-        regions=tuple(payload.get("regions") or ()),
-        content_text=str(payload.get("content_text") or ""),
-        content_html=None,
-        raw_metadata={},
+        payload=payload,
+        **provenance,
     )
 
 
@@ -905,12 +899,11 @@ def _loaded_source_document(
     store: NationalStore,
     legal_rev: Mapping[str, Any],
 ) -> SourceDocument:
-    legal_revision_id = str(legal_rev["revision_id"])
-    payload = load_legal_payload(store, legal_revision_id)
-    return _source_document_from_payload(
-        source=str(legal_rev["source"]),
-        source_id=str(legal_rev["source_id"]),
-        payload=payload,
+    return load_stored_source_document(
+        store,
+        str(legal_rev["source"]),
+        str(legal_rev["source_id"]),
+        legal_revision_id=str(legal_rev["revision_id"]),
     )
 
 

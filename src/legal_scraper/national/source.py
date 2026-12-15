@@ -7,6 +7,7 @@ and offline exports use injected transports with the same contract.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -168,34 +169,43 @@ def _coerce_nonnegative_int(value: Any) -> int | None:
     return None
 
 
-def _text(value: Any) -> str | None:
+_TEXT_MAPPING_KEYS = (
+    "name",
+    "title",
+    "value",
+    "docGroupName",
+    "docTypeName",
+    "effectStatusName",
+    "fieldName",
+    "organName",
+    "signerName",
+    "regionCode",
+    "regionName",
+    "localityCode",
+    "localityName",
+    "fileTypeName",
+    "majorName",
+    "code",
+)
+
+
+def _text_with_key(value: Any) -> tuple[str | None, str | None]:
     if value is None:
-        return None
+        return None, None
     if isinstance(value, Mapping):
-        for key in (
-            "name",
-            "title",
-            "value",
-            "docGroupName",
-            "docTypeName",
-            "effectStatusName",
-            "fieldName",
-            "organName",
-            "signerName",
-            "regionCode",
-            "regionName",
-            "localityCode",
-            "localityName",
-            "code",
-        ):
+        for key in _TEXT_MAPPING_KEYS:
             nested = value.get(key)
             if isinstance(nested, str) and nested.strip():
-                return nested.strip()
-        return None
+                return nested.strip(), key
+        return None, None
     if isinstance(value, (str, int)):
         text = str(value).strip()
-        return text or None
-    return None
+        return (text, None) if text else (None, None)
+    return None, None
+
+
+def _text(value: Any) -> str | None:
+    return _text_with_key(value)[0]
 
 
 def _first_text(mapping: Mapping[str, Any], keys: Iterable[str]) -> str | None:
@@ -272,6 +282,486 @@ def _first_raw_issue_date(doc: Mapping[str, Any]) -> Any:
         if key in doc and doc.get(key) not in (None, ""):
             return doc.get(key)
     return None
+
+
+@dataclass(frozen=True)
+class MetadataEvidence:
+    field_name: str
+    value: str
+    evidence_type: str
+    field_path: str
+    source_hash: str | None = None
+    source_tab: str | None = None
+    taxonomy_hash: str | None = None
+
+
+@dataclass(frozen=True)
+class TaxonomyCatalog:
+    source: str
+    version: str
+    effective_from: date
+    effective_to: date | None
+    mappings: Mapping[str, Mapping[str, str]]
+    taxonomy_hash: str
+    raw_body: bytes = field(default=b"", repr=False, compare=False)
+
+    def applicable_on(self, as_of: date | None) -> bool:
+        if as_of is None:
+            return False
+        if as_of < self.effective_from:
+            return False
+        if self.effective_to is not None and as_of > self.effective_to:
+            return False
+        return True
+
+    def lookup(
+        self,
+        kind: str,
+        identifier: str,
+        *,
+        as_of: date | None,
+    ) -> str | None:
+        if not self.applicable_on(as_of):
+            return None
+        canonical = _canonical_taxonomy_kind(kind)
+        mapping = self.mappings.get(canonical) or {}
+        value = mapping.get(str(identifier).strip())
+        return value
+
+    @classmethod
+    def from_bytes(
+        cls,
+        raw: bytes,
+        *,
+        expected_source: str | None = None,
+    ) -> "TaxonomyCatalog":
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("taxonomy file is not valid JSON") from exc
+        if not isinstance(payload, Mapping):
+            raise ValueError("taxonomy file must contain a JSON object")
+        if payload.get("official") is not True:
+            raise ValueError("taxonomy must be explicitly marked official=true")
+        source = str(payload.get("source") or "").strip()
+        version = str(payload.get("version") or "").strip()
+        if not source or not version:
+            raise ValueError("taxonomy requires source and version")
+        if expected_source is not None and source != expected_source:
+            raise ValueError("taxonomy source does not match portal source")
+        effective_from = parse_issue_date(
+            payload.get("effective_from", payload.get("effective_date"))
+        )
+        if effective_from is None:
+            raise ValueError("taxonomy requires effective_from")
+        effective_to_raw = payload.get("effective_to")
+        effective_to = (
+            parse_issue_date(effective_to_raw) if effective_to_raw else None
+        )
+        if effective_to is not None and effective_to < effective_from:
+            raise ValueError("taxonomy effective_to must be >= effective_from")
+        raw_mappings = payload.get("mappings")
+        if not isinstance(raw_mappings, Mapping):
+            raise ValueError("taxonomy requires a mappings object")
+        mappings: dict[str, dict[str, str]] = {}
+        for raw_kind, raw_entries in raw_mappings.items():
+            kind = _canonical_taxonomy_kind(str(raw_kind))
+            entries: dict[str, str] = {}
+            if isinstance(raw_entries, Mapping):
+                iterable = raw_entries.items()
+            elif isinstance(raw_entries, list):
+                iterable = []
+                for item in raw_entries:
+                    if not isinstance(item, Mapping):
+                        raise ValueError("taxonomy mapping entries must be objects")
+                    identifier = item.get("id", item.get("code", item.get("key")))
+                    name = item.get("name", item.get("value", item.get("label")))
+                    if identifier is None or name is None:
+                        raise ValueError("taxonomy mapping entry requires id and name")
+                    iterable.append((identifier, name))
+            else:
+                raise ValueError("taxonomy mappings must be objects or lists")
+            for raw_id, raw_name in iterable:
+                identifier = str(raw_id).strip()
+                name = str(raw_name).strip()
+                if not identifier or not name:
+                    raise ValueError("taxonomy mapping entries must be non-empty")
+                existing = entries.get(identifier)
+                if existing is not None and existing != name:
+                    raise ValueError(
+                        f"taxonomy mapping conflict for {kind}:{identifier}"
+                    )
+                entries[identifier] = name
+            mappings[kind] = entries
+        return cls(
+            source=source,
+            version=version,
+            effective_from=effective_from,
+            effective_to=effective_to,
+            mappings=mappings,
+            taxonomy_hash=hashlib.sha256(raw).hexdigest(),
+            raw_body=raw,
+        )
+
+    @classmethod
+    def from_file(
+        cls,
+        path: str | Path,
+        *,
+        expected_source: str | None = None,
+    ) -> "TaxonomyCatalog":
+        return cls.from_bytes(
+            Path(path).read_bytes(),
+            expected_source=expected_source,
+        )
+
+
+def _canonical_taxonomy_kind(kind: str) -> str:
+    normalized = kind.strip().casefold().replace("-", "_")
+    aliases = {
+        "doc_group": "doc_group",
+        "docgroup": "doc_group",
+        "docgroups": "doc_group",
+        "group": "doc_group",
+        "groups": "doc_group",
+        "field": "fields",
+        "fields": "fields",
+        "region": "regions",
+        "regions": "regions",
+        "organ": "organs",
+        "organs": "organs",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def _named_values_with_paths(
+    raw: Any,
+    *,
+    split_string: bool = False,
+    path: str,
+) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if raw is None:
+        return pairs
+
+    def add(text: str | None, item_path: str) -> None:
+        if not text:
+            return
+        if any(existing == text for existing, _ in pairs):
+            return
+        pairs.append((text, item_path))
+
+    if isinstance(raw, str):
+        if split_string and "," in raw:
+            for index, part in enumerate(raw.split(",")):
+                add(part.strip(), f"{path}[{index}]")
+        else:
+            add(raw.strip(), path)
+        return pairs
+    if isinstance(raw, Mapping):
+        text, subkey = _text_with_key(raw)
+        item_path = f"{path}.{subkey}" if subkey else path
+        add(text, item_path)
+        return pairs
+    if isinstance(raw, Iterable):
+        for index, item in enumerate(raw):
+            text, subkey = _text_with_key(item)
+            item_path = f"{path}[{index}]"
+            if isinstance(item, Mapping) and subkey:
+                item_path = f"{item_path}.{subkey}"
+            add(text, item_path)
+        return pairs
+    text, subkey = _text_with_key(raw)
+    add(text, f"{path}.{subkey}" if subkey else path)
+    return pairs
+
+
+def _named_values_from_keys(
+    doc: Mapping[str, Any],
+    keys: Iterable[str],
+    *,
+    split_string: bool = True,
+) -> list[tuple[str, str]]:
+    for key in keys:
+        if key not in doc or doc.get(key) is None:
+            continue
+        pairs = _named_values_with_paths(
+            doc.get(key),
+            split_string=split_string,
+            path=f"data.{key}",
+        )
+        if pairs:
+            return pairs
+        return []
+    return []
+
+
+def _first_text_with_path(
+    doc: Mapping[str, Any],
+    keys: Iterable[str],
+    *,
+    path_prefix: str = "data",
+) -> tuple[str | None, str | None]:
+    for key in keys:
+        if key not in doc:
+            continue
+        value = doc.get(key)
+        text, subkey = _text_with_key(value)
+        if text is None:
+            continue
+        path = f"{path_prefix}.{key}"
+        if isinstance(value, Mapping) and subkey:
+            path = f"{path}.{subkey}"
+        return text, path
+    return None, None
+
+
+def _first_raw_date_with_path(
+    doc: Mapping[str, Any],
+    keys: Iterable[str],
+) -> tuple[Any, str | None]:
+    for key in keys:
+        if key in doc and doc.get(key) not in (None, ""):
+            return doc.get(key), f"data.{key}"
+    return None, None
+
+
+def _taxonomy_ids_from_keys(
+    doc: Mapping[str, Any],
+    keys: Iterable[str],
+) -> list[tuple[str, str]]:
+    for key in keys:
+        if key not in doc or doc.get(key) is None:
+            continue
+        raw = doc.get(key)
+        pairs = _named_values_with_paths(
+            raw,
+            split_string=True,
+            path=f"data.{key}",
+        )
+        if pairs:
+            return pairs
+        return []
+    return []
+
+
+def normalize_source_metadata(
+    data: Mapping[str, Any],
+    *,
+    source: str,
+    response_hash: str | None = None,
+    response_tab: str | None = None,
+    taxonomy: TaxonomyCatalog | None = None,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Shared name-first metadata normalization for search, detail, and backfill."""
+    evidence: list[MetadataEvidence] = []
+
+    def add(
+        field_name: str,
+        value: str | None,
+        evidence_type: str,
+        field_path: str | None,
+        *,
+        taxonomy_hash: str | None = None,
+    ) -> None:
+        if value is None or not str(value).strip():
+            return
+        evidence.append(
+            MetadataEvidence(
+                field_name=field_name,
+                value=str(value).strip(),
+                evidence_type=evidence_type,
+                field_path=field_path or f"data.{field_name}",
+                source_hash=response_hash,
+                source_tab=response_tab,
+                taxonomy_hash=taxonomy_hash,
+            )
+        )
+
+    document_number, document_number_path = _first_text_with_path(
+        data, _DOCUMENT_NUMBER_KEYS
+    )
+    add("document_number", document_number, "official", document_number_path)
+    title, title_path = _first_text_with_path(data, _TITLE_KEYS)
+    add("title", title, "official", title_path)
+
+    issue_raw, issue_path = _first_raw_date_with_path(data, _ISSUE_DATE_KEYS)
+    issue_date = parse_issue_date(issue_raw)
+    add(
+        "issue_date",
+        issue_date.isoformat() if issue_date else None,
+        "official",
+        issue_path,
+    )
+    effect_raw, effect_path = _first_raw_date_with_path(
+        data, ("effectDate", "effectiveDate")
+    )
+    effect_date = parse_issue_date(effect_raw)
+    add(
+        "effect_date",
+        effect_date.isoformat() if effect_date else None,
+        "official",
+        effect_path,
+    )
+    expire_raw, expire_path = _first_raw_date_with_path(
+        data, ("expireDate", "expiryDate")
+    )
+    expire_date = parse_issue_date(expire_raw)
+    add(
+        "expire_date",
+        expire_date.isoformat() if expire_date else None,
+        "official",
+        expire_path,
+    )
+
+    doc_type, doc_type_path = _first_text_with_path(data, _DOC_TYPE_KEYS)
+    add("doc_type", doc_type, "official", doc_type_path)
+    effect_status, effect_status_path = _first_text_with_path(
+        data, _EFFECT_STATUS_KEYS
+    )
+    add("effect_status", effect_status, "official", effect_status_path)
+
+    doc_group, doc_group_path = _first_text_with_path(data, _DOC_GROUP_KEYS)
+    if doc_group is not None:
+        add("doc_group", doc_group, "official", doc_group_path)
+    elif taxonomy is not None:
+        ids = _taxonomy_ids_from_keys(
+            data,
+            ("docGroupId", "docGroupIds", "docGroupCode", "docGroupCodes"),
+        )
+        decoded: list[str] = []
+        if ids:
+            for identifier, _ in ids:
+                name = taxonomy.lookup("doc_group", identifier, as_of=as_of)
+                if name is None:
+                    decoded = []
+                    break
+                decoded.append(name)
+        if decoded and len(set(decoded)) == 1:
+            doc_group = decoded[0]
+            for _, path in ids:
+                add(
+                    "doc_group",
+                    doc_group,
+                    "official",
+                    path,
+                    taxonomy_hash=taxonomy.taxonomy_hash,
+                )
+
+    field_pairs = _named_values_from_keys(
+        data, ("fields", "fieldName", "fieldNames")
+    )
+    fields = tuple(value for value, _ in field_pairs)
+    for value, path in field_pairs:
+        add("fields", value, "official", path)
+    if not fields and taxonomy is not None:
+        ids = _taxonomy_ids_from_keys(
+            data,
+            ("fieldIds", "fieldId", "fieldCodes", "fieldCode"),
+        )
+        decoded: list[tuple[str, str]] = []
+        if ids:
+            for identifier, path in ids:
+                name = taxonomy.lookup("fields", identifier, as_of=as_of)
+                if name is None:
+                    decoded = []
+                    break
+                decoded.append((name, path))
+        if decoded:
+            fields = tuple(
+                dict.fromkeys(name for name, _ in decoded)
+            )
+            for name, path in decoded:
+                add(
+                    "fields",
+                    name,
+                    "official",
+                    path,
+                    taxonomy_hash=taxonomy.taxonomy_hash,
+                )
+
+    organ_pairs = _named_values_from_keys(data, ("organs", "organName"))
+    organs = tuple(value for value, _ in organ_pairs)
+    for value, path in organ_pairs:
+        add("organs", value, "official", path)
+
+    region_pairs = _named_values_from_keys(
+        data, ("regions", "regionNames", "localityName")
+    )
+    explicit_regions = {value for value, _ in region_pairs}
+    code_pairs: list[tuple[str, str]] = []
+    for key in ("regionCodes", "locality", "localityCode"):
+        if key not in data or data.get(key) in (None, ""):
+            continue
+        for value, path in _named_values_with_paths(
+            data.get(key),
+            split_string=True,
+            path=f"data.{key}",
+        ):
+            if value not in explicit_regions:
+                code_pairs.append((value, path))
+                explicit_regions.add(value)
+    regions_pairs = list(region_pairs)
+    if code_pairs:
+        decoded_regions: list[tuple[str, str, str | None]] = []
+        if taxonomy is not None:
+            for identifier, path in code_pairs:
+                name = taxonomy.lookup("regions", identifier, as_of=as_of)
+                if name is None:
+                    decoded_regions = []
+                    break
+                decoded_regions.append((name, path, taxonomy.taxonomy_hash))
+        if decoded_regions:
+            regions_pairs = list(region_pairs) + [
+                (name, path) for name, path, _ in decoded_regions
+            ]
+            for name, path, taxonomy_hash in decoded_regions:
+                add(
+                    "regions",
+                    name,
+                    "official",
+                    path,
+                    taxonomy_hash=taxonomy_hash,
+                )
+        else:
+            regions_pairs.extend(code_pairs)
+            for value, path in code_pairs:
+                add("regions", value, "official", path)
+    regions = tuple(value for value, _ in regions_pairs)
+    for value, path in region_pairs:
+        add("regions", value, "official", path)
+
+    signer_pairs = _named_values_from_keys(data, ("signers", "signerName"))
+    signers = tuple(value for value, _ in signer_pairs)
+    for value, path in signer_pairs:
+        add("signers", value, "official", path)
+
+    major_pairs = _named_values_with_paths(
+        data.get("majors"),
+        split_string=False,
+        path="data.majors",
+    )
+    inferred_fields = tuple(value for value, _ in major_pairs)
+    for value, path in major_pairs:
+        add("fields", value, "inferred", path)
+
+    return {
+        "document_number": document_number,
+        "title": title or "",
+        "issue_date": issue_date,
+        "effect_date": effect_date,
+        "expire_date": expire_date,
+        "doc_group": doc_group,
+        "doc_type": doc_type,
+        "effect_status": effect_status,
+        "organs": organs,
+        "fields": fields,
+        "regions": regions,
+        "signers": signers,
+        "inferred_fields": inferred_fields,
+        "evidence": tuple(evidence),
+    }
 
 
 def classify_date_bucket(
@@ -484,6 +974,9 @@ class RawResponse:
     headers: Mapping[str, str]
     body: bytes
     url: str
+    source_url: str | None = None
+    fetched_at: datetime | None = None
+    response_hash: str | None = None
 
 
 class HttpTransport(Protocol):
@@ -573,6 +1066,56 @@ class OfflineTransport:
         parsed = parse_issue_date(value)
         return parsed.isoformat() if parsed else None
 
+    @staticmethod
+    def _entry_body(entry: Mapping[str, Any]) -> bytes:
+        if "body_base64" in entry:
+            try:
+                raw_body = base64.b64decode(str(entry["body_base64"]), validate=True)
+            except (ValueError, TypeError) as exc:
+                raise SourceRequestError(
+                    "offline_invalid_base64",
+                    detail=str(exc),
+                ) from exc
+        elif "payload" in entry:
+            raw_body = json_mod_dumps(entry["payload"])
+        else:
+            raw_body = str(entry.get("body", "")).encode("utf-8")
+        expected_hash = entry.get("response_hash")
+        if expected_hash:
+            actual_hash = hashlib.sha256(raw_body).hexdigest()
+            if actual_hash != str(expected_hash):
+                raise SourceRequestError(
+                    "offline_response_hash_mismatch",
+                    detail=f"expected {expected_hash} got {actual_hash}",
+                )
+        return raw_body
+
+    @staticmethod
+    def _entry_datetime(value: Any) -> datetime | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value
+        text = str(value).strip()
+        if not text:
+            return None
+        candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+        try:
+            parsed = datetime.fromisoformat(candidate)
+        except ValueError:
+            parsed_date = parse_issue_date(text)
+            if parsed_date is None:
+                return None
+            return datetime(
+                parsed_date.year,
+                parsed_date.month,
+                parsed_date.day,
+                tzinfo=timezone.utc,
+            )
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+
     def request(
         self,
         method: str,
@@ -604,11 +1147,22 @@ class OfflineTransport:
                 headers_out.update(
                     {str(key): str(value) for key, value in (entry.get("headers") or {}).items()}
                 )
-                if "payload" in entry:
-                    raw_body = json_mod_dumps(entry["payload"])
-                else:
-                    raw_body = str(entry.get("body", "")).encode("utf-8")
-                return RawResponse(status_code=status, headers=headers_out, body=raw_body, url=url)
+                raw_body = self._entry_body(entry)
+                return RawResponse(
+                    status_code=status,
+                    headers=headers_out,
+                    body=raw_body,
+                    url=url,
+                    source_url=(
+                        str(entry["source_url"]) if entry.get("source_url") else None
+                    ),
+                    fetched_at=self._entry_datetime(entry.get("fetched_at")),
+                    response_hash=(
+                        str(entry["response_hash"])
+                        if entry.get("response_hash")
+                        else hashlib.sha256(raw_body).hexdigest()
+                    ),
+                )
             raise OfflineResponseMissingError(
                 f"no offline detail response for {wanted_id} tab {wanted_tab}"
             )
@@ -634,11 +1188,22 @@ class OfflineTransport:
             headers_out.update(
                 {str(key): str(value) for key, value in (entry.get("headers") or {}).items()}
             )
-            if "payload" in entry:
-                raw_body = json_mod_dumps(entry["payload"])
-            else:
-                raw_body = str(entry.get("body", "")).encode("utf-8")
-            return RawResponse(status_code=status, headers=headers_out, body=raw_body, url=url)
+            raw_body = self._entry_body(entry)
+            return RawResponse(
+                status_code=status,
+                headers=headers_out,
+                body=raw_body,
+                url=url,
+                source_url=(
+                    str(entry["source_url"]) if entry.get("source_url") else None
+                ),
+                fetched_at=self._entry_datetime(entry.get("fetched_at")),
+                response_hash=(
+                    str(entry["response_hash"])
+                    if entry.get("response_hash")
+                    else hashlib.sha256(raw_body).hexdigest()
+                ),
+            )
         raise OfflineResponseMissingError(
             f"no offline response for {wanted_start}..{wanted_end} page {wanted_page}"
         )
@@ -719,10 +1284,13 @@ class Portal:
         monotonic: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
         wall_clock: Callable[[], float] | None = None,
+        taxonomy: TaxonomyCatalog | None = None,
     ) -> None:
         self.config = config or SourceConfig()
         self.live = live
         self.authorization = authorization
+        self.taxonomy = taxonomy
+        self.response_log: list[dict[str, Any]] = []
         self._transport = transport
         self._monotonic = monotonic or time.monotonic
         self._sleeper = sleeper or time.sleep
@@ -858,6 +1426,52 @@ class Portal:
                 raise SourceBlockedError("response_too_large")
             if _looks_like_captcha(raw):
                 raise SourceBlockedError("captcha", status_code=status)
+            fetched_at = raw.fetched_at or datetime.fromtimestamp(
+                self._wall_clock(), tz=timezone.utc
+            )
+            parsed_path = urlsplit(url).path
+            query = dict(params or {})
+            source_url = raw.source_url or (
+                f"{url}?{urlencode(query)}" if query else url
+            )
+            content_type = _header(raw.headers, "content-type")
+            self.response_log.append(
+                {
+                    "kind": (
+                        "detail"
+                        if parsed_path == self.config.detail_path
+                        else "search"
+                        if parsed_path == self.config.search_path
+                        else "other"
+                    ),
+                    "method": method.upper(),
+                    "url": raw.url or url,
+                    "source_url": source_url,
+                    "params": query,
+                    "source_id": (
+                        str(query.get("docGUId")).strip()
+                        if query.get("docGUId") is not None
+                        else None
+                    ),
+                    "tab": (
+                        str(query.get("tabName") or "noidung").strip()
+                        if parsed_path == self.config.detail_path
+                        else None
+                    ),
+                    "status": raw.status_code,
+                    "headers": {"content-type": content_type} if content_type else {},
+                    "body": raw.body,
+                    "response_hash": hashlib.sha256(raw.body).hexdigest(),
+                    "fetched_at": fetched_at.isoformat(),
+                    "readable_url": (
+                        f"{self.config.base_url.rstrip('/')}/legal-documents/"
+                        f"{quote(str(query.get('docGUId')).strip(), safe='')}"
+                        if parsed_path == self.config.detail_path
+                        and query.get("docGUId") is not None
+                        else None
+                    ),
+                }
+            )
             return raw
 
         raise SourceRequestError("request_retries_exhausted")
@@ -898,7 +1512,10 @@ class Portal:
             raise
         payload = _decode_json_response(raw)
         response_hash = hashlib.sha256(raw.body).hexdigest()
-        fetched_at = datetime.fromtimestamp(self._wall_clock(), tz=timezone.utc)
+        fetched_at = raw.fetched_at or datetime.fromtimestamp(
+            self._wall_clock(), tz=timezone.utc
+        )
+        source_url = raw.source_url or source_url
         document = parse_detail_response(
             payload,
             source=self.config.name,
@@ -910,6 +1527,8 @@ class Portal:
             http_status=raw.status_code,
             response_body=raw.body,
             converter_version="html-v1",
+            response_tab="noidung",
+            taxonomy=self.taxonomy,
         )
         if not detail_needs_summary(document):
             return document
@@ -931,6 +1550,10 @@ class Portal:
             raise
         summary_payload = _decode_json_response(summary_raw)
         summary_hash = hashlib.sha256(summary_raw.body).hexdigest()
+        summary_fetched_at = summary_raw.fetched_at or datetime.fromtimestamp(
+            self._wall_clock(), tz=timezone.utc
+        )
+        summary_url = summary_raw.source_url or summary_url
         summary_document = parse_detail_response(
             summary_payload,
             source=self.config.name,
@@ -938,17 +1561,19 @@ class Portal:
             source_url=summary_url,
             readable_url=readable_url,
             response_hash=summary_hash,
-            fetched_at=fetched_at,
+            fetched_at=summary_fetched_at,
             http_status=summary_raw.status_code,
             response_body=summary_raw.body,
             converter_version="html-v1",
+            response_tab="tomtat",
+            taxonomy=self.taxonomy,
         )
         return merge_detail_metadata(
             document,
             summary_document,
             summary_response_hash=summary_hash,
             summary_source_url=summary_url,
-            summary_fetched_at=fetched_at,
+            summary_fetched_at=summary_fetched_at,
             summary_response_body=summary_raw.body,
         )
 
@@ -988,6 +1613,7 @@ class Portal:
         docs = data.get("docs")
         if not isinstance(docs, list):
             raise SchemaMismatchError("missing data.docs list")
+        response_fingerprint = canonical_json_hash(payload)
         total = _coerce_nonnegative_int(data.get("rowCount"))
         if total is None:
             raise SchemaMismatchError("missing or invalid data.rowCount")
@@ -1002,18 +1628,26 @@ class Portal:
                     break
             if raw_id is None or not str(raw_id).strip():
                 raise SchemaMismatchError("search document missing docGUId")
+            normalized_metadata = normalize_source_metadata(
+                item,
+                source=self.config.name,
+                response_hash=response_fingerprint,
+                response_tab="search",
+                taxonomy=self.taxonomy,
+                as_of=parse_issue_date(_first_raw_issue_date(item)),
+            )
             record = SourceRecord(
                 source=self.config.name,
                 source_id=str(raw_id).strip(),
-                document_number=_first_text(item, _DOCUMENT_NUMBER_KEYS),
-                issue_date=parse_issue_date(_first_raw_issue_date(item)),
-                title=_first_text(item, _TITLE_KEYS) or "",
-                doc_group=_extract_doc_group(item),
-                doc_type=_extract_doc_type(item),
-                fields=_extract_fields(item),
-                organs=_extract_organs(item),
-                regions=_extract_regions(item),
-                effect_status=_extract_effect_status(item),
+                document_number=normalized_metadata["document_number"],
+                issue_date=normalized_metadata["issue_date"],
+                title=normalized_metadata["title"],
+                doc_group=normalized_metadata["doc_group"],
+                doc_type=normalized_metadata["doc_type"],
+                fields=tuple(normalized_metadata["fields"]),
+                organs=tuple(normalized_metadata["organs"]),
+                regions=tuple(normalized_metadata["regions"]),
+                effect_status=normalized_metadata["effect_status"],
                 raw=dict(item),
             )
             records.append(record)

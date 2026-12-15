@@ -16,6 +16,7 @@ from legal_scraper.national.acceptance import (
 from legal_scraper.national.catalog import ingest_supplemental_ids, inventory
 from legal_scraper.national.central_seeds import load_central_seeds
 from legal_scraper.national.coverage import build_coverage, write_coverage
+from legal_scraper.national.enrich import enrich_documents
 from legal_scraper.national.graph import initialize_store, load_national_config
 from legal_scraper.national.release import (
     create_backup,
@@ -37,6 +38,7 @@ from legal_scraper.national.source import (
     Portal,
     SourceConfig,
     SourceRequestError,
+    TaxonomyCatalog,
 )
 from legal_scraper.national.store import NationalStore
 from legal_scraper.national.sync import (
@@ -235,6 +237,19 @@ def _build_parser() -> argparse.ArgumentParser:
     review_decide_parser.add_argument("--basis", required=True)
     review_decide_parser.add_argument("--proposal", type=Path)
     review_decide_parser.add_argument("--data-dir", type=Path)
+
+    enrich_parser = subparsers.add_parser(
+        "enrich",
+        help="Replay stored or offline/live responses to resolve missing metadata",
+    )
+    enrich_parser.add_argument("--ids-file", required=True, type=Path)
+    enrich_parser.add_argument("--from-store", action="store_true")
+    enrich_parser.add_argument("--taxonomy", type=Path)
+    enrich_parser.add_argument("--live", action="store_true")
+    enrich_parser.add_argument("--live-policy", type=Path)
+    enrich_parser.add_argument("--save-export", type=Path)
+    enrich_parser.add_argument("--offline-export", type=Path)
+    enrich_parser.add_argument("--data-dir", type=Path)
     return parser
 
 
@@ -285,6 +300,83 @@ def _read_ids_file(path: Path) -> list[str]:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "enrich":
+        mode_flags = [
+            bool(args.from_store),
+            bool(args.live),
+            args.offline_export is not None,
+        ]
+        if sum(mode_flags) != 1:
+            print(
+                "enrich requires exactly one of --from-store, --live, or --offline-export",
+                file=sys.stderr,
+            )
+            return 2
+        if args.live and (args.live_policy is None or args.save_export is None):
+            print("enrich --live requires --live-policy and --save-export", file=sys.stderr)
+            return 2
+        try:
+            source_ids = _read_ids_file(args.ids_file)
+        except OSError as exc:
+            print(f"cannot read ids file: {exc}", file=sys.stderr)
+            return 2
+        taxonomy = None
+        if args.taxonomy is not None:
+            try:
+                taxonomy = TaxonomyCatalog.from_file(
+                    args.taxonomy,
+                    expected_source=SourceConfig().name,
+                )
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                print(f"invalid taxonomy: {exc}", file=sys.stderr)
+                return 2
+        try:
+            store = NationalStore(args.data_dir)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        portal = None
+        portal_mode = "from_store"
+        if args.live:
+            try:
+                authorization = _load_live_authorization(args.live_policy)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                print(f"invalid live policy: {exc}", file=sys.stderr)
+                return 2
+            portal = Portal(
+                SourceConfig(),
+                live=True,
+                authorization=authorization,
+                taxonomy=taxonomy,
+            )
+            portal_mode = "portal"
+        elif args.offline_export is not None:
+            try:
+                transport = OfflineTransport.from_file(args.offline_export)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                print(f"invalid offline export: {exc}", file=sys.stderr)
+                return 2
+            portal = Portal(
+                SourceConfig(),
+                transport=transport,
+                taxonomy=taxonomy,
+            )
+            portal_mode = "portal"
+        try:
+            payload = enrich_documents(
+                store,
+                source_ids,
+                mode=portal_mode,
+                portal=portal,
+                taxonomy=taxonomy,
+                save_export=args.save_export,
+            )
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(payload)
+        return 0
 
     if args.command == "review":
         try:
