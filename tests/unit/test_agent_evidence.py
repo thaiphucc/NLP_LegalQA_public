@@ -1126,6 +1126,87 @@ def test_non_temporal_question_does_not_force_transitional_basis() -> None:
     assert issues == []
 
 
+def test_locator_parser_supports_cua_connector_for_point_list_with_direct_relations() -> (
+    None
+):
+    source_uid = "118/2025/QH15::article::9::clause::1::point::a"
+    target_c = "36/2024/QH15::article::7::clause::1::point::c"
+    target_d = "36/2024/QH15::article::7::clause::1::point::d"
+    source = make_evidence(
+        EV_A,
+        uid=source_uid,
+        label="Point",
+        quote="Sửa đổi, bổ sung điểm c và điểm d của khoản 1 Điều 7.",
+        document_number="118/2025/QH15",
+    )
+    relation_c = make_relation(
+        amending_uid=source_uid,
+        amended_uid=target_c,
+        relation_type="sửa đổi, bổ sung",
+    )
+    relation_d = make_relation(
+        amending_uid=source_uid,
+        amended_uid=target_d,
+        relation_type="sửa đổi, bổ sung",
+    )
+    claim = make_claim(
+        "Điểm a khoản 1 Điều 9 Luật 118/2025/QH15 sửa đổi, bổ sung điểm c "
+        "và điểm d của khoản 1 Điều 7 Luật 36/2024/QH15.",
+        EV_A,
+    )
+
+    issues = validate_claims(
+        "Câu hỏi.", [claim], FakeSource([source], [relation_c, relation_d])
+    )
+
+    assert issues == []
+
+
+def test_locator_parser_supports_cua_connector_between_clause_and_article() -> None:
+    source_uid = "118/2025/QH15::article::9::clause::1::point::a"
+    target_clause = "36/2024/QH15::article::7::clause::1"
+    source = make_evidence(
+        EV_A,
+        uid=source_uid,
+        label="Point",
+        quote="Sửa đổi, bổ sung khoản 1 của Điều 7.",
+        document_number="118/2025/QH15",
+    )
+    relation = make_relation(
+        amending_uid=source_uid,
+        amended_uid=target_clause,
+        relation_type="sửa đổi, bổ sung",
+    )
+    claim = make_claim(
+        "Điểm a khoản 1 Điều 9 Luật 118/2025/QH15 sửa đổi, bổ sung khoản 1 "
+        "của Điều 7 Luật 36/2024/QH15.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source], [relation]))
+
+    assert issues == []
+
+
+def test_content_fallback_treats_ancestor_mention_as_amending_subject() -> None:
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote="Bãi bỏ Điều 6 của văn bản 100/2019/NĐ-CP.",
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Điều 52 và điểm d khoản 8 Điều 52 Nghị định 168/2024/NĐ-CP bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source]))
+
+    assert issues == []
+
+
 def test_validate_claims_optional_question_context_drives_temporal_basis() -> None:
     question_context = (
         "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "

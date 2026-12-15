@@ -26,10 +26,10 @@ _AMOUNT_SCALES = {
 _LOCATOR_RE = re.compile(
     r"(?:(?:điểm)\s+"
     r"(?P<points>[a-zđ0-9]{1,4}(?:\s*(?:,|và)\s*(?:điểm\s+)?[a-zđ0-9]{1,4})*)"
-    r"(?:\s*,\s*|\s+))?"
+    r"(?:\s*,\s*|\s+)(?:của\s+|thuộc\s+)?)?"
     r"(?:(?:khoản)\s+"
     r"(?P<clauses>\d+[a-z]?(?:\s*(?:,|và)\s*(?:khoản\s+)?\d+[a-z]?)*)"
-    r"(?:\s*,\s*|\s+))?"
+    r"(?:\s*,\s*|\s+)(?:của\s+|thuộc\s+)?)?"
     r"điều\s+(?P<articles>\d+[a-z]?(?:\s*(?:,|và)\s*(?:điều\s+)?\d+[a-z]?)*)",
     re.IGNORECASE | re.UNICODE,
 )
@@ -673,7 +673,7 @@ def _content_amendment_bindings(
         target_mentions = [
             mention
             for mention in mentions
-            if not _uid_matches_mention_exact(parsed_evidence, mention)
+            if not _uid_matches_mention(parsed_evidence, mention)
         ]
         if not target_mentions:
             continue
