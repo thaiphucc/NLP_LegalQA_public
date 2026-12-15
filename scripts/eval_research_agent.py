@@ -190,7 +190,8 @@ def _run_legacy(
         record["output_tokens"] = turn.output_tokens
         record["status"] = "answered" if (turn.content or "").strip() else "error"
         record["stop_reason"] = "legacy_generation"
-        record["tool_calls"] = len(retrieval.final_results)
+        record["tool_calls"] = 0
+        record["retrieved_evidence_items"] = len(retrieval.final_results)
         record["_observed_evidence"] = observed
     except ProviderError as exc:
         record["error_code"] = exc.code
