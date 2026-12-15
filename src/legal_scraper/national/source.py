@@ -9,18 +9,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 import requests
 
+
+logger = logging.getLogger(__name__)
 
 FORBIDDEN_PATH_MARKERS = ("/download",)
 DEFAULT_ALLOWED_PATHS = frozenset(
@@ -88,6 +91,22 @@ class OfflineResponseMissingError(SourceRequestError):
         super().__init__("offline_response_missing", detail=detail)
 
 
+class SourceNotFoundError(NationalError):
+    """A detail endpoint returned HTTP 404 for a known source identifier."""
+
+    def __init__(
+        self,
+        source_id: str,
+        source_url: str | None = None,
+        readable_url: str | None = None,
+    ) -> None:
+        self.source_id = source_id
+        self.source_url = source_url
+        self.readable_url = readable_url
+        self.status_code = 404
+        super().__init__(f"source_not_found: {source_id}")
+
+
 def to_ddmmyyyy(value: date) -> str:
     return value.strftime("%d/%m/%Y")
 
@@ -148,7 +167,22 @@ def _text(value: Any) -> str | None:
     if value is None:
         return None
     if isinstance(value, Mapping):
-        for key in ("name", "title", "value", "docGroupName", "docTypeName", "fieldName", "organName"):
+        for key in (
+            "name",
+            "title",
+            "value",
+            "docGroupName",
+            "docTypeName",
+            "effectStatusName",
+            "fieldName",
+            "organName",
+            "signerName",
+            "regionCode",
+            "regionName",
+            "localityCode",
+            "localityName",
+            "code",
+        ):
             nested = value.get(key)
             if isinstance(nested, str) and nested.strip():
                 return nested.strip()
@@ -549,6 +583,30 @@ class OfflineTransport:
     ) -> RawResponse:
         body = json or {}
         path = urlsplit(url).path
+        if method.upper() == "GET" and path == "/api/legal-documents/detail":
+            query = params or {}
+            wanted_id = str(query.get("docGUId", "")).strip()
+            wanted_tab = str(query.get("tabName", "noidung")).strip()
+            for entry in self._responses:
+                if entry.get("kind") != "detail":
+                    continue
+                entry_id = str(entry.get("source_id", entry.get("doc_id", ""))).strip()
+                entry_tab = str(entry.get("tab", "noidung")).strip()
+                if entry_id != wanted_id or entry_tab != wanted_tab:
+                    continue
+                status = int(entry.get("status", 200))
+                headers_out = {"content-type": "application/json; charset=utf-8"}
+                headers_out.update(
+                    {str(key): str(value) for key, value in (entry.get("headers") or {}).items()}
+                )
+                if "payload" in entry:
+                    raw_body = json_mod_dumps(entry["payload"])
+                else:
+                    raw_body = str(entry.get("body", "")).encode("utf-8")
+                return RawResponse(status_code=status, headers=headers_out, body=raw_body, url=url)
+            raise OfflineResponseMissingError(
+                f"no offline detail response for {wanted_id} tab {wanted_tab}"
+            )
         if method.upper() != "POST" or path != "/api/legal-documents":
             raise OfflineResponseMissingError(f"unsupported offline request: {method} {path}")
         wanted_start = self._as_iso(body.get("issueDateFrom"))
@@ -583,6 +641,13 @@ class OfflineTransport:
 
 def json_mod_dumps(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _decode_json_response(raw: RawResponse) -> Any:
+    try:
+        return json.loads(raw.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SchemaMismatchError("invalid JSON response") from exc
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:
@@ -801,10 +866,86 @@ class Portal:
         params: dict[str, Any] | None = None,
     ) -> Any:
         raw = self._request_raw(method, url, json_payload=json_payload, params=params)
+        return _decode_json_response(raw)
+
+    def detail(self, source_id: str) -> Any:
+        """Fetch one document detail, consulting the summary tab only if needed."""
+        cleaned_id = str(source_id).strip()
+        if not cleaned_id:
+            raise ValueError("source_id must be non-empty")
+        from legal_scraper.national.documents import (
+            detail_needs_summary,
+            merge_detail_metadata,
+            parse_detail_response,
+        )
+
+        params = {"docGUId": cleaned_id, "tabName": "noidung"}
+        source_url = f"{self.config.detail_url}?{urlencode(params)}"
+        readable_url = (
+            f"{self.config.base_url.rstrip('/')}/legal-documents/"
+            f"{quote(cleaned_id, safe='')}"
+        )
         try:
-            return json.loads(raw.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise SchemaMismatchError("invalid JSON response") from exc
+            raw = self._request_raw("GET", self.config.detail_url, params=params)
+        except SourceBlockedError as exc:
+            if exc.status_code == 404:
+                raise SourceNotFoundError(cleaned_id, source_url, readable_url) from exc
+            raise
+        payload = _decode_json_response(raw)
+        response_hash = hashlib.sha256(raw.body).hexdigest()
+        fetched_at = datetime.fromtimestamp(self._wall_clock(), tz=timezone.utc)
+        document = parse_detail_response(
+            payload,
+            source=self.config.name,
+            source_id=cleaned_id,
+            source_url=source_url,
+            readable_url=readable_url,
+            response_hash=response_hash,
+            fetched_at=fetched_at,
+            http_status=raw.status_code,
+            response_body=raw.body,
+            converter_version="html-v1",
+        )
+        if not detail_needs_summary(document):
+            return document
+        summary_params = {"docGUId": cleaned_id, "tabName": "tomtat"}
+        summary_url = f"{self.config.detail_url}?{urlencode(summary_params)}"
+        try:
+            summary_raw = self._request_raw(
+                "GET",
+                self.config.detail_url,
+                params=summary_params,
+            )
+        except SourceBlockedError as exc:
+            if exc.status_code == 404:
+                logger.warning(
+                    "summary tab missing for source_id=%s; keeping explicit missing fields",
+                    cleaned_id,
+                )
+                return document
+            raise
+        summary_payload = _decode_json_response(summary_raw)
+        summary_hash = hashlib.sha256(summary_raw.body).hexdigest()
+        summary_document = parse_detail_response(
+            summary_payload,
+            source=self.config.name,
+            source_id=cleaned_id,
+            source_url=summary_url,
+            readable_url=readable_url,
+            response_hash=summary_hash,
+            fetched_at=fetched_at,
+            http_status=summary_raw.status_code,
+            response_body=summary_raw.body,
+            converter_version="html-v1",
+        )
+        return merge_detail_metadata(
+            document,
+            summary_document,
+            summary_response_hash=summary_hash,
+            summary_source_url=summary_url,
+            summary_fetched_at=fetched_at,
+            summary_response_body=summary_raw.body,
+        )
 
     def search(
         self,

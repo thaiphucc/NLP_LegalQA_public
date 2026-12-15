@@ -28,7 +28,7 @@ from legal_scraper.national.source import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def default_data_dir() -> Path:
@@ -202,6 +202,197 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             "CREATE INDEX idx_page_records_source ON page_records(source, source_id)",
             "CREATE INDEX idx_discoveries_run_kind ON discoveries(run_id, discovery_kind)",
             "CREATE INDEX idx_source_records_issue ON source_records(issue_date)",
+        ),
+    ),
+    (
+        2,
+        (
+            """
+            CREATE TABLE documents (
+                document_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                canonical_number TEXT,
+                normalized_number TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                source_title TEXT NOT NULL DEFAULT '',
+                issue_date TEXT,
+                effect_date TEXT,
+                expire_date TEXT,
+                doc_group TEXT,
+                doc_type TEXT,
+                effect_status TEXT,
+                jurisdiction TEXT,
+                level TEXT,
+                current_revision_id TEXT,
+                missing_fields_json TEXT NOT NULL DEFAULT '[]'
+            )
+            """,
+            """
+            CREATE TABLE source_documents (
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                document_id TEXT NOT NULL,
+                match_basis TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 1.0,
+                evidence_json TEXT NOT NULL DEFAULT '{}',
+                link_status TEXT NOT NULL DEFAULT 'linked',
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (source, source_id),
+                FOREIGN KEY (document_id) REFERENCES documents(document_id)
+            )
+            """,
+            """
+            CREATE TABLE document_fields (
+                document_id TEXT NOT NULL,
+                field_name TEXT NOT NULL,
+                PRIMARY KEY (document_id, field_name),
+                FOREIGN KEY (document_id) REFERENCES documents(document_id)
+            )
+            """,
+            """
+            CREATE TABLE document_organs (
+                document_id TEXT NOT NULL,
+                organ_name TEXT NOT NULL,
+                PRIMARY KEY (document_id, organ_name),
+                FOREIGN KEY (document_id) REFERENCES documents(document_id)
+            )
+            """,
+            """
+            CREATE TABLE document_regions (
+                document_id TEXT NOT NULL,
+                region_code TEXT NOT NULL,
+                valid_from TEXT NOT NULL,
+                valid_to TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (document_id, region_code, valid_from),
+                FOREIGN KEY (document_id) REFERENCES documents(document_id)
+            )
+            """,
+            """
+            CREATE TABLE link_losses (
+                loss_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                detected_at TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                source_url TEXT,
+                readable_url TEXT,
+                reason TEXT NOT NULL,
+                detail_json TEXT NOT NULL DEFAULT '{}'
+            )
+            """,
+            """
+            CREATE TABLE objects (
+                kind TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                object_path TEXT NOT NULL,
+                byte_size INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (kind, content_hash)
+            )
+            """,
+            """
+            CREATE TABLE source_responses (
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                response_hash TEXT NOT NULL,
+                tab TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                readable_url TEXT,
+                fetched_at TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                converter_version TEXT NOT NULL,
+                content_type TEXT,
+                byte_size INTEGER NOT NULL,
+                object_path TEXT NOT NULL,
+                legal_content_hash TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (source, source_id, response_hash, tab)
+            )
+            """,
+            """
+            CREATE TABLE legal_revisions (
+                revision_id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                legal_content_hash TEXT NOT NULL,
+                response_hash TEXT,
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                document_number TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                issue_date TEXT,
+                effect_date TEXT,
+                expire_date TEXT,
+                doc_group TEXT,
+                doc_type TEXT,
+                effect_status TEXT,
+                fields_json TEXT NOT NULL DEFAULT '[]',
+                organs_json TEXT NOT NULL DEFAULT '[]',
+                regions_json TEXT NOT NULL DEFAULT '[]',
+                jurisdiction TEXT,
+                level TEXT,
+                object_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                is_current INTEGER NOT NULL DEFAULT 1,
+                UNIQUE (document_id, legal_content_hash),
+                FOREIGN KEY (document_id) REFERENCES documents(document_id)
+            )
+            """,
+            """
+            CREATE TABLE review_approvals (
+                approval_id TEXT PRIMARY KEY,
+                document_id TEXT NOT NULL,
+                revision_id TEXT NOT NULL,
+                effect_date TEXT,
+                scope_json TEXT NOT NULL DEFAULT '{}',
+                approved_by TEXT NOT NULL,
+                basis TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'valid',
+                invalidated_at TEXT,
+                invalidation_reason TEXT,
+                FOREIGN KEY (document_id) REFERENCES documents(document_id),
+                FOREIGN KEY (revision_id) REFERENCES legal_revisions(revision_id)
+            )
+            """,
+            """
+            CREATE TABLE attachments (
+                attachment_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                url TEXT,
+                file_type TEXT,
+                data_source_id TEXT,
+                allowed INTEGER NOT NULL DEFAULT 0,
+                scanned INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                page_count INTEGER,
+                images_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE ocr_queue (
+                attachment_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending_review',
+                page_count INTEGER,
+                images_json TEXT NOT NULL DEFAULT '[]',
+                reason TEXT,
+                queued_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (attachment_id) REFERENCES attachments(attachment_id)
+            )
+            """,
+            "CREATE INDEX idx_documents_norm_number ON documents(normalized_number)",
+            "CREATE INDEX idx_source_documents_doc ON source_documents(document_id)",
+            "CREATE INDEX idx_legal_revisions_doc ON legal_revisions(document_id)",
+            "CREATE INDEX idx_review_approvals_doc ON review_approvals(document_id)",
+            "CREATE INDEX idx_link_losses_item ON link_losses(source, source_id)",
         ),
     ),
 ]
@@ -1006,3 +1197,1073 @@ class NationalStore:
                     """,
                     (status, timestamp, source, source_id),
                 )
+
+    # ── Documents and identity ─────────────────────────────────────────────
+
+    def _record_dates(self, record: Any) -> tuple[str | None, str | None, str | None]:
+        issue = getattr(record, "issue_date", None)
+        effect = getattr(record, "effect_date", None)
+        expire = getattr(record, "expire_date", None)
+        return (
+            issue.isoformat() if issue else None,
+            effect.isoformat() if effect else None,
+            expire.isoformat() if expire else None,
+        )
+
+    def _write_document_collections(
+        self,
+        connection: sqlite3.Connection,
+        document_id: str,
+        record: Any,
+        *,
+        effect_date_iso: str | None,
+        expire_date_iso: str | None,
+        timestamp: str,
+    ) -> None:
+        fields = tuple(getattr(record, "fields", ()) or ())
+        organs = tuple(getattr(record, "organs", ()) or ())
+        regions = tuple(getattr(record, "regions", ()) or ())
+        for field_name in fields:
+            connection.execute(
+                "INSERT OR IGNORE INTO document_fields(document_id, field_name) VALUES (?, ?)",
+                (document_id, str(field_name)),
+            )
+        for organ_name in organs:
+            connection.execute(
+                "INSERT OR IGNORE INTO document_organs(document_id, organ_name) VALUES (?, ?)",
+                (document_id, str(organ_name)),
+            )
+        issue_date_iso = (
+            record.issue_date.isoformat() if getattr(record, "issue_date", None) else None
+        )
+        valid_from = effect_date_iso or issue_date_iso or ""
+        for region_code in regions:
+            connection.execute(
+                """
+                INSERT INTO document_regions(
+                    document_id, region_code, valid_from, valid_to, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(document_id, region_code, valid_from) DO UPDATE SET
+                    valid_to = excluded.valid_to,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    document_id,
+                    str(region_code),
+                    valid_from,
+                    expire_date_iso,
+                    timestamp,
+                ),
+            )
+
+    def _update_document_row(
+        self,
+        connection: sqlite3.Connection,
+        document_id: str,
+        record: Any,
+        normalized_number: str | None,
+        timestamp: str,
+    ) -> None:
+        issue_date_iso, effect_date_iso, expire_date_iso = self._record_dates(record)
+        title = getattr(record, "title", "") or ""
+        missing_fields = list(getattr(record, "missing_fields", ()) or ())
+        connection.execute(
+            """
+            UPDATE documents SET
+                canonical_number = COALESCE(?, canonical_number),
+                normalized_number = COALESCE(?, normalized_number),
+                title = CASE WHEN ? != '' THEN ? ELSE title END,
+                source_title = CASE WHEN ? != '' THEN ? ELSE source_title END,
+                issue_date = COALESCE(?, issue_date),
+                effect_date = COALESCE(?, effect_date),
+                expire_date = COALESCE(?, expire_date),
+                doc_group = COALESCE(?, doc_group),
+                doc_type = COALESCE(?, doc_type),
+                effect_status = COALESCE(?, effect_status),
+                jurisdiction = COALESCE(?, jurisdiction),
+                level = COALESCE(?, level),
+                missing_fields_json = ?,
+                updated_at = ?
+            WHERE document_id = ?
+            """,
+            (
+                getattr(record, "document_number", None),
+                normalized_number,
+                title,
+                title,
+                title,
+                title,
+                issue_date_iso,
+                effect_date_iso,
+                expire_date_iso,
+                getattr(record, "doc_group", None),
+                getattr(record, "doc_type", None),
+                getattr(record, "effect_status", None),
+                getattr(record, "jurisdiction", None),
+                getattr(record, "level", None),
+                json.dumps(missing_fields, ensure_ascii=False),
+                timestamp,
+                document_id,
+            ),
+        )
+
+    def create_document_record(
+        self,
+        *,
+        document_id: str,
+        record: Any,
+        normalized_number: str | None,
+        source_match_basis: str,
+        confidence: float = 1.0,
+        evidence: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        issue_date_iso, effect_date_iso, expire_date_iso = self._record_dates(record)
+        title = getattr(record, "title", "") or ""
+        missing_fields = list(getattr(record, "missing_fields", ()) or ())
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO documents(
+                    document_id, created_at, updated_at, canonical_number,
+                    normalized_number, title, source_title, issue_date,
+                    effect_date, expire_date, doc_group, doc_type, effect_status,
+                    jurisdiction, level, current_revision_id, missing_fields_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (
+                    document_id,
+                    timestamp,
+                    timestamp,
+                    getattr(record, "document_number", None),
+                    normalized_number,
+                    title,
+                    title,
+                    issue_date_iso,
+                    effect_date_iso,
+                    expire_date_iso,
+                    getattr(record, "doc_group", None),
+                    getattr(record, "doc_type", None),
+                    getattr(record, "effect_status", None),
+                    getattr(record, "jurisdiction", None),
+                    getattr(record, "level", None),
+                    json.dumps(missing_fields, ensure_ascii=False),
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO source_documents(
+                    source, source_id, document_id, match_basis, confidence,
+                    evidence_json, link_status, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'linked', ?, ?)
+                """,
+                (
+                    record.source,
+                    record.source_id,
+                    document_id,
+                    source_match_basis,
+                    float(confidence),
+                    _json_text(evidence or {}),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            self._write_document_collections(
+                connection,
+                document_id,
+                record,
+                effect_date_iso=effect_date_iso,
+                expire_date_iso=expire_date_iso,
+                timestamp=timestamp,
+            )
+
+    def link_document_record(
+        self,
+        *,
+        document_id: str,
+        record: Any,
+        normalized_number: str | None,
+        match_basis: str,
+        confidence: float = 1.0,
+        evidence: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        _, effect_date_iso, expire_date_iso = self._record_dates(record)
+        with self.transaction() as connection:
+            self._update_document_row(
+                connection,
+                document_id,
+                record,
+                normalized_number,
+                timestamp,
+            )
+            connection.execute(
+                """
+                INSERT INTO source_documents(
+                    source, source_id, document_id, match_basis, confidence,
+                    evidence_json, link_status, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'linked', ?, ?)
+                ON CONFLICT(source, source_id) DO UPDATE SET
+                    document_id = excluded.document_id,
+                    match_basis = excluded.match_basis,
+                    confidence = excluded.confidence,
+                    evidence_json = excluded.evidence_json,
+                    link_status = 'linked',
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (
+                    record.source,
+                    record.source_id,
+                    document_id,
+                    match_basis,
+                    float(confidence),
+                    _json_text(evidence or {}),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            self._write_document_collections(
+                connection,
+                document_id,
+                record,
+                effect_date_iso=effect_date_iso,
+                expire_date_iso=expire_date_iso,
+                timestamp=timestamp,
+            )
+
+    def touch_source_document(
+        self,
+        source: str,
+        source_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE source_documents
+                SET last_seen_at = ?
+                WHERE source = ? AND source_id = ?
+                """,
+                (timestamp, source, source_id),
+            )
+
+    def restore_source_document(
+        self,
+        source: str,
+        source_id: str,
+        *,
+        record: Any,
+        normalized_number: str | None,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        _, effect_date_iso, expire_date_iso = self._record_dates(record)
+        with self.transaction() as connection:
+            link = connection.execute(
+                """
+                SELECT document_id FROM source_documents
+                WHERE source = ? AND source_id = ?
+                """,
+                (source, source_id),
+            ).fetchone()
+            if link is None:
+                return
+            document_id = str(link["document_id"])
+            connection.execute(
+                """
+                UPDATE source_documents
+                SET link_status = 'linked', last_seen_at = ?
+                WHERE source = ? AND source_id = ?
+                """,
+                (timestamp, source, source_id),
+            )
+            self._update_document_row(
+                connection,
+                document_id,
+                record,
+                normalized_number,
+                timestamp,
+            )
+            self._write_document_collections(
+                connection,
+                document_id,
+                record,
+                effect_date_iso=effect_date_iso,
+                expire_date_iso=expire_date_iso,
+                timestamp=timestamp,
+            )
+
+    def update_document_metadata(
+        self,
+        document_id: str,
+        *,
+        record: Any,
+        normalized_number: str | None,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        _, effect_date_iso, expire_date_iso = self._record_dates(record)
+        with self.transaction() as connection:
+            self._update_document_row(
+                connection,
+                document_id,
+                record,
+                normalized_number,
+                timestamp,
+            )
+            self._write_document_collections(
+                connection,
+                document_id,
+                record,
+                effect_date_iso=effect_date_iso,
+                expire_date_iso=expire_date_iso,
+                timestamp=timestamp,
+            )
+
+    def get_document(self, document_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM documents WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def list_documents(self) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM documents ORDER BY created_at, document_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_source_document(self, source: str, source_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM source_documents
+                WHERE source = ? AND source_id = ?
+                """,
+                (source, source_id),
+            ).fetchone()
+        return self._dict(row)
+
+    def list_source_documents(self, document_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            if document_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM source_documents ORDER BY source, source_id"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM source_documents
+                    WHERE document_id = ?
+                    ORDER BY source, source_id
+                    """,
+                    (document_id,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_document_fields(self, document_id: str) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT field_name FROM document_fields
+                WHERE document_id = ? ORDER BY field_name
+                """,
+                (document_id,),
+            ).fetchall()
+        return [str(row["field_name"]) for row in rows]
+
+    def get_document_organs(self, document_id: str) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT organ_name FROM document_organs
+                WHERE document_id = ? ORDER BY organ_name
+                """,
+                (document_id,),
+            ).fetchall()
+        return [str(row["organ_name"]) for row in rows]
+
+    def get_document_regions(self, document_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT document_id, region_code, valid_from, valid_to, updated_at
+                FROM document_regions
+                WHERE document_id = ?
+                ORDER BY region_code, valid_from
+                """,
+                (document_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_link_loss(
+        self,
+        *,
+        source: str,
+        source_id: str,
+        source_url: str | None,
+        readable_url: str | None,
+        status_code: int,
+        detected_at: datetime | None,
+        reason: str,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        timestamp = _utc_now(detected_at)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO link_losses(
+                    source, source_id, detected_at, status_code,
+                    source_url, readable_url, reason, detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    source,
+                    source_id,
+                    timestamp,
+                    int(status_code),
+                    source_url,
+                    readable_url,
+                    reason,
+                    _json_text(detail or {}),
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE source_documents
+                SET link_status = 'lost_404', last_seen_at = ?
+                WHERE source = ? AND source_id = ?
+                """,
+                (timestamp, source, source_id),
+            )
+            connection.execute(
+                """
+                UPDATE source_records
+                SET fetch_status = CASE
+                        WHEN fetch_status = 'pending' THEN 'failed'
+                        ELSE fetch_status
+                    END,
+                    fetch_reason = 'link_lost_404',
+                    last_seen_at = ?
+                WHERE source = ? AND source_id = ?
+                """,
+                (timestamp, source, source_id),
+            )
+
+    def get_link_losses(self, source: str, source_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM link_losses
+                WHERE source = ? AND source_id = ?
+                ORDER BY detected_at, loss_id
+                """,
+                (source, source_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ── Objects, responses, and legal revisions ─────────────────────────────
+
+    def register_object(
+        self,
+        *,
+        kind: str,
+        content_hash: str,
+        object_path: str,
+        byte_size: int,
+        now: datetime | None = None,
+    ) -> bool:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO objects(
+                    kind, content_hash, object_path, byte_size, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (kind, content_hash, object_path, int(byte_size), timestamp),
+            )
+            return cursor.rowcount > 0
+
+    def count_objects(self, kind: str | None = None) -> int:
+        with self._connect() as connection:
+            if kind is None:
+                row = connection.execute("SELECT COUNT(*) AS total FROM objects").fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM objects WHERE kind = ?",
+                    (kind,),
+                ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def record_source_response(
+        self,
+        *,
+        source: str,
+        source_id: str,
+        response_hash: str,
+        tab: str,
+        source_url: str,
+        readable_url: str | None,
+        fetched_at: datetime | str,
+        status_code: int,
+        converter_version: str,
+        content_type: str | None,
+        byte_size: int,
+        object_path: str,
+        legal_content_hash: str | None,
+        metadata: str | Mapping[str, Any],
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        if isinstance(fetched_at, datetime):
+            fetched_iso = _utc_now(fetched_at)
+        elif isinstance(fetched_at, str) and fetched_at:
+            fetched_iso = fetched_at
+        else:
+            fetched_iso = timestamp
+        metadata_json = metadata if isinstance(metadata, str) else _json_text(metadata)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO source_responses(
+                    source, source_id, response_hash, tab, source_url,
+                    readable_url, fetched_at, status_code, converter_version,
+                    content_type, byte_size, object_path, legal_content_hash,
+                    metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, source_id, response_hash, tab) DO UPDATE SET
+                    source_url = excluded.source_url,
+                    readable_url = excluded.readable_url,
+                    fetched_at = excluded.fetched_at,
+                    status_code = excluded.status_code,
+                    converter_version = excluded.converter_version,
+                    content_type = excluded.content_type,
+                    byte_size = excluded.byte_size,
+                    object_path = excluded.object_path,
+                    legal_content_hash = excluded.legal_content_hash,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    source,
+                    source_id,
+                    response_hash,
+                    tab,
+                    source_url,
+                    readable_url,
+                    fetched_iso,
+                    int(status_code),
+                    converter_version,
+                    content_type,
+                    int(byte_size),
+                    object_path,
+                    legal_content_hash,
+                    metadata_json,
+                ),
+            )
+
+    def get_source_responses(self, source: str, source_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM source_responses
+                WHERE source = ? AND source_id = ?
+                ORDER BY fetched_at, tab, response_hash
+                """,
+                (source, source_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def count_source_responses(
+        self,
+        source: str | None = None,
+        source_id: str | None = None,
+    ) -> int:
+        with self._connect() as connection:
+            if source is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM source_responses"
+                ).fetchone()
+            elif source_id is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM source_responses WHERE source = ?",
+                    (source,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    SELECT COUNT(*) AS total FROM source_responses
+                    WHERE source = ? AND source_id = ?
+                    """,
+                    (source, source_id),
+                ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def _invalidate_approvals_in_tx(
+        self,
+        connection: sqlite3.Connection,
+        document_id: str,
+        timestamp: str,
+        reason: str,
+    ) -> list[str]:
+        rows = connection.execute(
+            """
+            SELECT approval_id FROM review_approvals
+            WHERE document_id = ? AND status = 'valid'
+            """,
+            (document_id,),
+        ).fetchall()
+        approval_ids = [str(row["approval_id"]) for row in rows]
+        if approval_ids:
+            connection.execute(
+                """
+                UPDATE review_approvals
+                SET status = 'invalidated', invalidated_at = ?,
+                    invalidation_reason = ?
+                WHERE document_id = ? AND status = 'valid'
+                """,
+                (timestamp, reason, document_id),
+            )
+        return approval_ids
+
+    def create_legal_revision(
+        self,
+        *,
+        document_id: str,
+        source: str,
+        source_id: str,
+        legal_content_hash: str,
+        response_hash: str | None,
+        document_number: str | None,
+        title: str,
+        issue_date: date | None,
+        effect_date: date | None,
+        expire_date: date | None,
+        doc_group: str | None,
+        doc_type: str | None,
+        effect_status: str | None,
+        fields: Iterable[str],
+        organs: Iterable[str],
+        regions: Iterable[str],
+        jurisdiction: str | None,
+        level: str | None,
+        object_path: str,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        timestamp = _utc_now(now)
+        issue_iso = issue_date.isoformat() if issue_date else None
+        effect_iso = effect_date.isoformat() if effect_date else None
+        expire_iso = expire_date.isoformat() if expire_date else None
+        with self.transaction() as connection:
+            existing = connection.execute(
+                """
+                SELECT revision_id FROM legal_revisions
+                WHERE document_id = ? AND legal_content_hash = ?
+                """,
+                (document_id, legal_content_hash),
+            ).fetchone()
+            document_row = connection.execute(
+                "SELECT current_revision_id FROM documents WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+            current_revision_id = (
+                str(document_row["current_revision_id"])
+                if document_row is not None and document_row["current_revision_id"]
+                else None
+            )
+            if existing is not None:
+                existing_id = str(existing["revision_id"])
+                invalidated: list[str] = []
+                if current_revision_id != existing_id:
+                    invalidated = self._invalidate_approvals_in_tx(
+                        connection,
+                        document_id,
+                        timestamp,
+                        "legal_revision_changed",
+                    )
+                    connection.execute(
+                        "UPDATE legal_revisions SET is_current = 0 WHERE document_id = ?",
+                        (document_id,),
+                    )
+                    connection.execute(
+                        "UPDATE legal_revisions SET is_current = 1 WHERE revision_id = ?",
+                        (existing_id,),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE documents SET current_revision_id = ?, updated_at = ?
+                        WHERE document_id = ?
+                        """,
+                        (existing_id, timestamp, document_id),
+                    )
+                return {
+                    "revision_id": existing_id,
+                    "created_new": False,
+                    "invalidated_approval_ids": tuple(invalidated),
+                }
+
+            invalidated = self._invalidate_approvals_in_tx(
+                connection,
+                document_id,
+                timestamp,
+                "legal_revision_changed",
+            )
+            revision_id = "rev_" + hashlib.sha256(
+                f"{document_id}|{legal_content_hash}".encode("utf-8")
+            ).hexdigest()[:32]
+            connection.execute(
+                "UPDATE legal_revisions SET is_current = 0 WHERE document_id = ?",
+                (document_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO legal_revisions(
+                    revision_id, document_id, legal_content_hash, response_hash,
+                    source, source_id, document_number, title, issue_date,
+                    effect_date, expire_date, doc_group, doc_type, effect_status,
+                    fields_json, organs_json, regions_json, jurisdiction, level,
+                    object_path, created_at, is_current
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    revision_id,
+                    document_id,
+                    legal_content_hash,
+                    response_hash,
+                    source,
+                    source_id,
+                    document_number,
+                    title,
+                    issue_iso,
+                    effect_iso,
+                    expire_iso,
+                    doc_group,
+                    doc_type,
+                    effect_status,
+                    json.dumps(list(fields), ensure_ascii=False),
+                    json.dumps(list(organs), ensure_ascii=False),
+                    json.dumps(list(regions), ensure_ascii=False),
+                    jurisdiction,
+                    level,
+                    object_path,
+                    timestamp,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE documents SET
+                    current_revision_id = ?, updated_at = ?,
+                    canonical_number = COALESCE(?, canonical_number),
+                    title = CASE WHEN ? != '' THEN ? ELSE title END,
+                    issue_date = COALESCE(?, issue_date),
+                    effect_date = COALESCE(?, effect_date),
+                    expire_date = COALESCE(?, expire_date),
+                    doc_group = COALESCE(?, doc_group),
+                    doc_type = COALESCE(?, doc_type),
+                    effect_status = COALESCE(?, effect_status),
+                    jurisdiction = COALESCE(?, jurisdiction),
+                    level = COALESCE(?, level)
+                WHERE document_id = ?
+                """,
+                (
+                    revision_id,
+                    timestamp,
+                    document_number,
+                    title,
+                    title,
+                    issue_iso,
+                    effect_iso,
+                    expire_iso,
+                    doc_group,
+                    doc_type,
+                    effect_status,
+                    jurisdiction,
+                    level,
+                    document_id,
+                ),
+            )
+            return {
+                "revision_id": revision_id,
+                "created_new": True,
+                "invalidated_approval_ids": tuple(invalidated),
+            }
+
+    def get_legal_revision(self, revision_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM legal_revisions WHERE revision_id = ?",
+                (revision_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def get_current_revision(self, document_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT lr.* FROM legal_revisions lr
+                JOIN documents d ON d.current_revision_id = lr.revision_id
+                WHERE d.document_id = ?
+                """,
+                (document_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def count_legal_revisions(self, document_id: str | None = None) -> int:
+        with self._connect() as connection:
+            if document_id is None:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM legal_revisions"
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS total FROM legal_revisions WHERE document_id = ?",
+                    (document_id,),
+                ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def approve_review(
+        self,
+        document_id: str,
+        revision_id: str,
+        *,
+        approved_by: str,
+        basis: str,
+        effect_date: str | None = None,
+        scope: Mapping[str, Any] | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        timestamp = _utc_now(now)
+        revision = self.get_legal_revision(revision_id)
+        if revision is None or revision["document_id"] != document_id:
+            raise ValueError("revision does not belong to document")
+        approval_id = uuid.uuid4().hex
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO review_approvals(
+                    approval_id, document_id, revision_id, effect_date,
+                    scope_json, approved_by, basis, created_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'valid')
+                """,
+                (
+                    approval_id,
+                    document_id,
+                    revision_id,
+                    effect_date,
+                    _json_text(scope or {}),
+                    approved_by,
+                    basis,
+                    timestamp,
+                ),
+            )
+        return approval_id
+
+    def get_review_approval(self, approval_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM review_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def review_approval_is_valid(self, approval_id: str) -> bool:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT ra.status, d.current_revision_id AS current_revision_id,
+                       ra.revision_id AS revision_id
+                FROM review_approvals ra
+                JOIN documents d ON d.document_id = ra.document_id
+                WHERE ra.approval_id = ?
+                """,
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        return (
+            row["status"] == "valid"
+            and row["current_revision_id"] == row["revision_id"]
+        )
+
+    def invalidate_approvals(
+        self,
+        document_id: str,
+        reason: str,
+        *,
+        now: datetime | None = None,
+    ) -> list[str]:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            return self._invalidate_approvals_in_tx(
+                connection,
+                document_id,
+                timestamp,
+                reason,
+            )
+
+    # ── Attachments and OCR queue ──────────────────────────────────────────
+
+    def upsert_attachments(
+        self,
+        *,
+        source: str,
+        source_id: str,
+        attachments: Iterable[Any],
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        items = list(attachments)
+        if not items:
+            return
+        with self.transaction() as connection:
+            for attachment in items:
+                allowed = bool(getattr(attachment, "allowed", False))
+                scanned = bool(getattr(attachment, "scanned", False))
+                if not allowed:
+                    status = "attachment_blocked"
+                elif scanned:
+                    status = "ocr_review"
+                else:
+                    status = "available"
+                images_json = json.dumps(
+                    list(getattr(attachment, "images", ()) or ()),
+                    ensure_ascii=False,
+                )
+                page_count = getattr(attachment, "page_count", None)
+                connection.execute(
+                    """
+                    INSERT INTO attachments(
+                        attachment_id, source, source_id, url, file_type,
+                        data_source_id, allowed, scanned, status, page_count,
+                        images_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(attachment_id) DO UPDATE SET
+                        url = excluded.url,
+                        file_type = excluded.file_type,
+                        data_source_id = excluded.data_source_id,
+                        allowed = excluded.allowed,
+                        scanned = excluded.scanned,
+                        status = excluded.status,
+                        page_count = excluded.page_count,
+                        images_json = excluded.images_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        attachment.attachment_id,
+                        source,
+                        source_id,
+                        getattr(attachment, "url", None),
+                        getattr(attachment, "file_type", None),
+                        getattr(attachment, "data_source_id", None),
+                        int(allowed),
+                        int(scanned),
+                        status,
+                        page_count,
+                        images_json,
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                if status == "ocr_review":
+                    connection.execute(
+                        """
+                        INSERT INTO ocr_queue(
+                            attachment_id, source, source_id, status,
+                            page_count, images_json, reason, queued_at, updated_at
+                        ) VALUES (?, ?, ?, 'pending_review', ?, ?, ?, ?, ?)
+                        ON CONFLICT(attachment_id) DO UPDATE SET
+                            page_count = excluded.page_count,
+                            images_json = excluded.images_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            attachment.attachment_id,
+                            source,
+                            source_id,
+                            page_count,
+                            images_json,
+                            "scanned_attachment_pending_ocr",
+                            timestamp,
+                            timestamp,
+                        ),
+                    )
+
+    def get_attachments(self, source: str, source_id: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM attachments
+                WHERE source = ? AND source_id = ?
+                ORDER BY created_at, attachment_id
+                """,
+                (source, source_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_ocr_queue(
+        self,
+        source: str | None = None,
+        source_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            if source is None:
+                rows = connection.execute(
+                    "SELECT * FROM ocr_queue ORDER BY queued_at, attachment_id"
+                ).fetchall()
+            elif source_id is None:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM ocr_queue
+                    WHERE source = ? ORDER BY queued_at, attachment_id
+                    """,
+                    (source,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM ocr_queue
+                    WHERE source = ? AND source_id = ?
+                    ORDER BY queued_at, attachment_id
+                    """,
+                    (source, source_id),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def upsert_source_record_from_document(
+        self,
+        document: Any,
+        *,
+        fetch_status: str,
+        fetch_reason: str | None,
+        now: datetime | None = None,
+    ) -> None:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            self._upsert_source_record(
+                connection,
+                document,
+                range_start=None,
+                range_end=None,
+                run_id=None,
+                timestamp=timestamp,
+            )
+            connection.execute(
+                """
+                UPDATE source_records
+                SET fetch_status = ?, fetch_reason = ?, last_seen_at = ?
+                WHERE source = ? AND source_id = ?
+                """,
+                (
+                    fetch_status,
+                    fetch_reason,
+                    timestamp,
+                    document.source,
+                    document.source_id,
+                ),
+            )
