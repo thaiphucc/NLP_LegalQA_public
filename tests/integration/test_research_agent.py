@@ -41,10 +41,22 @@ _ENVIRONMENT_NAMES = (
 _HIERARCHY_TYPES = "HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT"
 _PLANTED_PHRASE = "Cấm bấm còi liên tục"
 _TRANSITION_MARKER = "thời điểm thực hiện"
+_OLD_LAW_APPLICATION_RE = re.compile(
+    r"(?<!không\s)(?<!không\sđược\s)(?<!không\sphải\s)"
+    r"(?:(?:áp dụng|theo)\s+(?:các\s+)?quy định\s+(?:tại\s+)?thời điểm thực hiện"
+    r"|quy định\s+(?:tại\s+)?thời điểm thực hiện[^.;\n]{0,30}được\s+áp dụng)"
+)
 _TRANSITION_NEW_LAW_RE = re.compile(
     r"(?<!không\s)(?<!không\sđược\s)(?<!không\sphải\s)"
     r"(?:áp dụng\s+(?:quy định\s+)?(?:tại\s+)?ngày\s+01/01/2025"
     r"|theo\s+(?:quy định\s+)?ngày\s+01/01/2025)"
+)
+_REVERSED_NEW_LAW_RE = re.compile(
+    r"(?<!không\s)(?<!không\sđược\s)(?<!không\sphải\s)"
+    r"(?:áp dụng\s+(?:quy định\s+)?(?:tại\s+)?ngày\s+01/01/2025\s+"
+    r"(?:cho|đối với)\s+(?:hành vi|trường hợp)[^.;\n]{0,80}(?:đã kết thúc|12/2024)"
+    r"|(?:hành vi|trường hợp)[^.;\n]{0,80}(?:đã kết thúc|12/2024)"
+    r"[^.;\n]{0,120}(?<!không\s)áp dụng\s+(?:quy định\s+)?(?:tại\s+)?ngày\s+01/01/2025)"
 )
 _GENERIC_ABSTAIN_ANSWER = (
     "Không thể đưa ra kết luận có căn cứ cho câu hỏi này từ các thông tin "
@@ -362,8 +374,10 @@ def _transition_claim_supported(result: AgentResult, amending_doc: str) -> bool:
 def _assert_transition_conclusion(result: AgentResult, amending_doc: str) -> None:
     assert _transition_claim_supported(result, amending_doc)
     text = _normalize_text(_claims_and_answer_text(result))
+    claims_text = _normalize_text(" ".join(claim.text for claim in result.claims))
     assert _TRANSITION_MARKER in text
-    assert _TRANSITION_NEW_LAW_RE.search(text) is None
+    assert _OLD_LAW_APPLICATION_RE.search(claims_text)
+    assert _REVERSED_NEW_LAW_RE.search(claims_text) is None
 
 
 def _assert_abstention_reason(result: AgentResult) -> None:
