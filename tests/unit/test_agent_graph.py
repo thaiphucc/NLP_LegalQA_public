@@ -796,6 +796,60 @@ def test_no_amendment_edge_is_not_evidence_of_remaining_in_force() -> None:
     assert toolbox.observed_relations() == []
 
 
+@pytest.mark.parametrize(
+    ("root", "locator", "parents", "child"),
+    [
+        (
+            node(ARTICLE_UID, "Article"),
+            ("100/2019/NĐ-CP", "6"),
+            [],
+            node(CLAUSE_UID, "Clause"),
+        ),
+        (
+            node(CLAUSE_UID, "Clause"),
+            ("100/2019/NĐ-CP", "6", "1"),
+            [node(ARTICLE_UID, "Article")],
+            node(POINT_UID, "Point"),
+        ),
+    ],
+)
+def test_recorded_cypher_uses_native_map_projection(
+    root: dict[str, Any],
+    locator: tuple[str, ...],
+    parents: list[dict[str, Any]],
+    child: dict[str, Any],
+) -> None:
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            return [read_record(root, parents=parents)]
+        if "descendant_path =" in query:
+            return [{"node": child, "relative_path": [root, child]}]
+        if "MATCH (node:" in query:
+            return [{"node": root}]
+        return []
+
+    toolbox, _, driver = graph_tool(embedder=FakeEmbedder(FakeDriver(handler)))
+    ref = toolbox.locate_provision(*locator).candidates[0].candidate_id
+    toolbox.read_provision(ref)
+    toolbox.follow_amendments(ref, "incoming")
+    toolbox.follow_amendments(ref, "outgoing")
+
+    recorded_cypher = "\n".join(query for query, _ in driver.queries)
+    assert all(
+        projection in recorded_cypher
+        for projection in (
+            "root {.*, node_labels: labels(root)}",
+            "node {.*, node_labels: labels(node)}",
+            "descendant {.*, node_labels: labels(descendant)}",
+            "path_node {.*, node_labels: labels(path_node)}",
+            "amending {.*, node_labels: labels(amending)}",
+            "amended {.*, node_labels: labels(amended)}",
+        )
+    )
+    assert "+ {node_labels:" not in recorded_cypher
+    assert "properties(" not in recorded_cypher.replace("properties(document)", "")
+
+
 def test_all_tool_sessions_are_read_only_and_queries_have_no_write_clauses() -> None:
     target = node(ARTICLE_UID, "Article")
 

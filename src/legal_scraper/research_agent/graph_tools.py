@@ -55,9 +55,9 @@ _READ_QUERY = f"""
 MATCH path = (document:Document)-[:{_HIERARCHY_RELATIONSHIPS}*1..{_MAX_DOCUMENT_DEPTH}]->(root)
 WHERE root.uid = $uid AND (root:Article OR root:Clause OR root:Point)
 OPTIONAL MATCH (document)-[:HAS_STATUS]->(effect_status:EffectStatus)
-RETURN properties(root) + {{node_labels: labels(root)}} AS root,
+RETURN root {{.*, node_labels: labels(root)}} AS root,
        [node IN nodes(path)[1..] |
-           properties(node) + {{node_labels: labels(node)}}] AS hierarchy,
+           node {{.*, node_labels: labels(node)}}] AS hierarchy,
        properties(document) AS document,
        effect_status.name AS status
 ORDER BY length(path) DESC
@@ -66,17 +66,17 @@ LIMIT 1
 _ARTICLE_DESCENDANTS_QUERY = """
 MATCH descendant_path = (root:Article {uid: $uid})-[:HAS_CLAUSE|HAS_POINT*1..2]->(descendant)
 WHERE descendant:Clause OR descendant:Point
-RETURN properties(descendant) + {node_labels: labels(descendant)} AS node,
+RETURN descendant {.*, node_labels: labels(descendant)} AS node,
        [path_node IN nodes(descendant_path) |
-           properties(path_node) + {node_labels: labels(path_node)}] AS relative_path
+           path_node {.*, node_labels: labels(path_node)}] AS relative_path
 ORDER BY descendant.order, descendant.uid
 LIMIT $query_limit
 """
 _CLAUSE_DESCENDANTS_QUERY = """
 MATCH descendant_path = (root:Clause {uid: $uid})-[:HAS_POINT*1..1]->(descendant:Point)
-RETURN properties(descendant) + {node_labels: labels(descendant)} AS node,
+RETURN descendant {.*, node_labels: labels(descendant)} AS node,
        [path_node IN nodes(descendant_path) |
-           properties(path_node) + {node_labels: labels(path_node)}] AS relative_path
+           path_node {.*, node_labels: labels(path_node)}] AS relative_path
 ORDER BY descendant.order, descendant.uid
 LIMIT $query_limit
 """
@@ -91,8 +91,8 @@ WHERE (amended.uid = target.uid
   AND (amended:Article OR amended:Clause OR amended:Point)
 OPTIONAL MATCH amendment_path = (document:Document)-[:HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT*1..6]->(amending)
 OPTIONAL MATCH (document)-[:HAS_STATUS]->(effect_status:EffectStatus)
-RETURN properties(amending) + {node_labels: labels(amending)} AS amending,
-       properties(amended) + {node_labels: labels(amended)} AS amended,
+RETURN amending {.*, node_labels: labels(amending)} AS amending,
+       amended {.*, node_labels: labels(amended)} AS amended,
        target.uid AS start_uid,
        coalesce(relation.type, 'không xác định') AS relation_type,
        properties(document) AS document,
@@ -107,8 +107,8 @@ MATCH (amending)-[relation:AMENDS]->(amended)
 WHERE amended:Article OR amended:Clause OR amended:Point
 OPTIONAL MATCH amendment_path = (document:Document)-[:HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT*1..6]->(amending)
 OPTIONAL MATCH (document)-[:HAS_STATUS]->(effect_status:EffectStatus)
-RETURN properties(amending) + {node_labels: labels(amending)} AS amending,
-       properties(amended) + {node_labels: labels(amended)} AS amended,
+RETURN amending {.*, node_labels: labels(amending)} AS amending,
+       amended {.*, node_labels: labels(amended)} AS amended,
        amending.uid AS start_uid,
        coalesce(relation.type, 'không xác định') AS relation_type,
        properties(document) AS document,
@@ -388,7 +388,7 @@ class GraphToolbox:
         with self._translate_failures(), self._session() as session:
             result = session.run(
                 f"MATCH (node:{label} {{uid: $uid}}) "
-                "RETURN properties(node) + {node_labels: labels(node)} AS node "
+                "RETURN node {.*, node_labels: labels(node)} AS node "
                 "LIMIT 1",
                 uid=uid,
             )
