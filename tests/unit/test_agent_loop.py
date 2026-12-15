@@ -2156,6 +2156,79 @@ def test_question_context_cap_truncates_original_but_keeps_current() -> None:
     assert question_context.endswith("Xe mô tô")
 
 
+def test_question_context_reserves_original_when_current_is_4000_chars() -> None:
+    dated_question = (
+        "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "
+        "thì xử lý thế nào?"
+    )
+    history = [
+        {"role": "user", "content": dated_question},
+        {"role": "assistant", "content": "Bạn cho biết loại xe?"},
+    ]
+    current_question = "Xe mô tô " + "a" * (4000 - len("Xe mô tô "))
+    assert len(current_question) == 4000
+    claim = make_claim("Áp dụng nghị định mới cho hành vi này.", EV_ID)
+    effect_evidence = make_evidence(
+        quote=("Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 năm 2025.")
+    )
+    transitional_evidence = make_evidence(
+        quote=(
+            "Trường hợp hành vi đã kết thúc trước ngày Nghị định này có hiệu "
+            "lực thi hành thì áp dụng quy định tại thời điểm thực hiện hành vi "
+            "để xử phạt."
+        )
+    )
+
+    bad_model = FakeModel(
+        [
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit_1"),
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit_2"),
+        ]
+    )
+    bad_result = run_agent(
+        current_question,
+        history,
+        bad_model,
+        FakeTools(evidence=[effect_evidence]),
+        AgentLimits(),
+    )
+
+    assert bad_result.status == "abstained"
+    assert bad_result.stop_reason == "validation_failed"
+    first_error = json.loads(bad_model.calls[1]["messages"][-1]["content"])
+    assert first_error["validation_errors"] == [
+        {
+            "claim_index": 0,
+            "code": "temporal_basis_missing",
+            "evidence_id": None,
+        }
+    ]
+
+    good_model = FakeModel(
+        [
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit"),
+            verification_turn("supported", (EV_ID,)),
+        ]
+    )
+    good_result = run_agent(
+        current_question,
+        history,
+        good_model,
+        FakeTools(evidence=[transitional_evidence]),
+        AgentLimits(),
+    )
+
+    assert good_result.status == "answered"
+    assert good_result.stop_reason == "submitted"
+    question_context = json.loads(good_model.calls[1]["messages"][1]["content"])[
+        "question"
+    ]
+    assert len(question_context) <= 4000
+    assert dated_question in question_context
+    assert current_question[:50] in question_context
+    assert "Bạn cho biết loại xe?" not in question_context
+
+
 def test_question_context_keeps_dated_original_across_multiple_clarifications() -> None:
     dated_question = (
         "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "

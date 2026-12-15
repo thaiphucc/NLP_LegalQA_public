@@ -356,32 +356,37 @@ def _build_question_context(history: list[dict[str, str]], question: str) -> str
         return context
     current_index = selected_indices[-1]
     current = user_messages[current_index]
-    if len(current) >= _QUESTION_CONTEXT_MAX_CHARS or len(selected_indices) == 1:
-        return current[-_QUESTION_CONTEXT_MAX_CHARS:]
-    kept: dict[int, str] = {current_index: current}
-    used = len(current)
+    if len(selected_indices) == 1:
+        return current[:_QUESTION_CONTEXT_MAX_CHARS]
     first_index = selected_indices[0]
-    priority_indices: list[int] = []
-    if first_index != current_index:
-        priority_indices.append(first_index)
-    for index in reversed(selected_indices[:-1]):
-        if index != first_index:
-            priority_indices.append(index)
-    for index in priority_indices:
-        message = user_messages[index]
-        remaining = _QUESTION_CONTEXT_MAX_CHARS - used - 1
-        if remaining <= 0:
+    first = user_messages[first_index]
+    earliest_cap = max(1, _QUESTION_CONTEXT_MAX_CHARS // 3)
+    first_part = first[:earliest_cap]
+    remaining_for_current = _QUESTION_CONTEXT_MAX_CHARS - len(first_part) - 1
+    if len(current) <= remaining_for_current:
+        current_part = current
+        spare = remaining_for_current - len(current)
+        if spare > 0 and len(first) > len(first_part):
+            first_part = first[: len(first_part) + spare]
+    else:
+        current_part = current[: max(0, remaining_for_current)]
+    kept: dict[int, str] = {
+        first_index: first_part,
+        current_index: current_part,
+    }
+    used = len("\n".join(kept[index] for index in sorted(kept)))
+    for index in reversed(selected_indices[1:-1]):
+        if index == current_index or index in kept:
             continue
-        if len(message) <= remaining:
-            kept[index] = message
-            used += len(message) + 1
-        elif index == first_index:
-            kept[index] = message[:remaining]
-            used += remaining + 1
+        message = user_messages[index]
+        if used + 1 + len(message) > _QUESTION_CONTEXT_MAX_CHARS:
+            continue
+        kept[index] = message
+        used += 1 + len(message)
     ordered = [kept[index] for index in sorted(kept)]
     bounded = "\n".join(ordered)
     if len(bounded) > _QUESTION_CONTEXT_MAX_CHARS:
-        return bounded[-_QUESTION_CONTEXT_MAX_CHARS:]
+        return bounded[:_QUESTION_CONTEXT_MAX_CHARS]
     return bounded
 
 

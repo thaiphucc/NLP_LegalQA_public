@@ -1248,6 +1248,31 @@ def test_locator_parser_supports_cua_connector_between_clause_and_article() -> N
     assert issues == []
 
 
+@pytest.mark.parametrize("separator", [". ", "; ", "\n"])
+def test_content_fallback_rejects_term_and_target_in_different_segments(
+    separator: str,
+) -> None:
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote=(
+            "Bãi bỏ Điều 5 Nghị định 100/2019/NĐ-CP"
+            f"{separator}Điều 6 Nghị định 100/2019/NĐ-CP tiếp tục có hiệu lực."
+        ),
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Theo Nghị định 168/2024/NĐ-CP, điểm d khoản 8 Điều 52 bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source]))
+
+    assert "amendment_relation_missing" in codes(issues)
+
+
 def test_content_fallback_rejects_quote_missing_claim_target_document() -> None:
     source = make_evidence(
         EV_A,

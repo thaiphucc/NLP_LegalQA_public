@@ -142,6 +142,7 @@ _BEHAVIOR_CONCLUSION_TERMS = (
     "vi phạm",
 )
 _CLAIM_BOUNDARY_RE = re.compile(r"[;\r\n]+|(?<=[.!?])\s+")
+_EVIDENCE_SEGMENT_RE = re.compile(r"[;\r\n]+|(?<=[.!?])\s+")
 _CLAIM_COMMA_SPLIT_RE = re.compile(r",\s+")
 _CLAIM_COORDINATION_SPLIT_RE = re.compile(
     r"\b(?:trong\s+khi|và|nhưng|còn)\b",
@@ -674,12 +675,6 @@ def _content_amendment_bindings(
             _uid_matches_mention_exact(parsed_evidence, mention) for mention in mentions
         ):
             continue
-        quote_norm = _normalize_text(evidence.quote)
-        if not _relation_type_matches(claim_norm, quote_norm):
-            continue
-        quote_mentions = _extract_locator_mentions(evidence.quote)
-        if not quote_mentions:
-            continue
         target_mentions = [
             mention
             for mention in mentions
@@ -687,7 +682,26 @@ def _content_amendment_bindings(
         ]
         if not target_mentions:
             continue
-        bindings.append((target_mentions, quote_mentions))
+        relevant_quote_mentions: list[_LocatorMention] = []
+        for segment in _EVIDENCE_SEGMENT_RE.split(evidence.quote):
+            segment = segment.strip()
+            if not segment:
+                continue
+            segment_norm = _normalize_text(segment)
+            if not _relation_type_matches(claim_norm, segment_norm):
+                continue
+            relevant_quote_mentions.extend(_extract_locator_mentions(segment))
+        if not relevant_quote_mentions:
+            continue
+        if not all(
+            any(
+                _mentions_match_exact(quote_mention, target)
+                for quote_mention in relevant_quote_mentions
+            )
+            for target in target_mentions
+        ):
+            continue
+        bindings.append((target_mentions, relevant_quote_mentions))
     return bindings
 
 
