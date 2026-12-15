@@ -288,9 +288,10 @@ _TOOL_DESCRIPTIONS = {
         "only evidence IDs returned by read_provision are citable."
     ),
     "follow_amendments": (
-        "Follow amendments: incoming targets the ref or its enclosing Article/Clause "
-        "(scope direct or via_parent); outgoing originates at the ref. "
-        "Missing edges do not prove currency."
+        "Amendments: incoming on target or its Article/Clause finds amenders/repealers "
+        "(scope direct/via_parent); outgoing only follows edges originating at exact "
+        "ref (Article excludes Clause/Point descendants). Missing edges do not prove "
+        "currency."
     ),
     "ask_clarification": "Terminal action: ask a structured clarification question.",
     "abstain": "Terminal action: stop and list the missing information.",

@@ -1118,6 +1118,10 @@ def test_system_prompt_states_rules_and_limits_without_target_references() -> No
         "hiệu lực",
         "chuyển tiếp",
         "chủ thể",
+        "incoming trên điều khoản đích",
+        "outgoing chỉ theo cạnh xuất phát từ chính ref",
+        "Clause/Point con",
+        "tránh tách thành các nhận định trùng lặp",
         "3 lượt tra cứu",
         "5 lượt gọi mô hình",
         "45 giây",
@@ -1125,6 +1129,14 @@ def test_system_prompt_states_rules_and_limits_without_target_references() -> No
         "5000 ký tự",
     ):
         assert fragment in system
+    follow_description = next(
+        item["function"]["description"]
+        for item in tool_definitions()
+        if item["function"]["name"] == "follow_amendments"
+    )
+    assert "incoming on target or its Article/Clause" in follow_description
+    assert "exact ref" in follow_description
+    assert "Article excludes Clause/Point descendants" in follow_description
     for forbidden in (
         "168/2024",
         "100/2019",
