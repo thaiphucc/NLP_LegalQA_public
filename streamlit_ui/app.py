@@ -419,9 +419,6 @@ def render_agent_message(message: dict) -> None:
     for claim in message.get("claims") or []:
         if not isinstance(claim, dict):
             continue
-        claim_text = claim.get("text")
-        if claim_text:
-            st.markdown(f"- {claim_text}")
         for evidence_id in claim.get("evidence_ids") or []:
             source = sources_by_id.get(evidence_id)
             if source is None:
@@ -550,16 +547,17 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
     with st.chat_message("assistant"):
         with st.spinner("Analyzing and searching…"):
             try:
+                recent_history = st.session_state.chat_history[-40:]
                 if chat_runtime == "agent":
                     payload = {
                         "query": prompt,
-                        "chat_history": st.session_state.chat_history,
+                        "chat_history": recent_history,
                         "conversation_id": st.session_state.conversation_id,
                     }
                 else:
                     payload = {
                         "query": prompt,
-                        "chat_history": st.session_state.chat_history,
+                        "chat_history": recent_history,
                         "decompose": decompose,
                         "hybrid": hybrid,
                         "aggregate": aggregate,

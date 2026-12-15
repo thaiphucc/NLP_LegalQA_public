@@ -52,7 +52,7 @@ SOURCE_C = {
     "evidence_excerpt": "Trích đoạn C",
 }
 AGENT_RESPONSE = {
-    "answer": "Câu trả lời agent có căn cứ.",
+    "answer": "Nhận định A.\nNhận định B.",
     "intent": "retrieve",
     "mode": "real",
     "strategy": "agent",
@@ -238,8 +238,8 @@ def test_agent_renders_sources_by_evidence_id_without_fake_score(agent_chat):
     assert "score: None" not in _all_visible_text(app)
 
     visible = _all_visible_text(app)
-    assert "Nhận định A." in visible
-    assert "Nhận định B." in visible
+    assert visible.count("Nhận định A.") == 1
+    assert visible.count("Nhận định B.") == 1
     assert "Loại xe" in visible
     assert "Trạng thái: answered" in visible
     trace_panels = [panel for panel in app.expander if panel.label == "Chi tiết agent"]
@@ -343,12 +343,36 @@ def test_connection_and_timeout_errors_keep_conversation_id(agent_chat):
         item.value for item in app.error
     )
     assert app.session_state["conversation_id"] == conversation_id
-    assert "Câu trả lời agent" not in _all_visible_text(app)
+    assert "Nhận định A." not in _all_visible_text(app)
 
     state["post_error"] = requests.exceptions.Timeout("slow")
     app.chat_input[0].set_value("Câu hỏi quá hạn").run()
     assert any("timeout" in item.value.lower() for item in app.error)
     assert app.session_state["conversation_id"] == conversation_id
+
+
+def test_agent_payload_trims_history_to_last_forty_messages(agent_chat):
+    start, state = agent_chat
+    app = start()
+    app.session_state["chat_history"] = [
+        {
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": f"msg-{index}",
+        }
+        for index in range(60)
+    ]
+    app.run()
+
+    app.chat_input[0].set_value("Câu hỏi mới").run()
+
+    assert not app.exception
+    payload = state["posts"][0]
+    assert len(payload["chat_history"]) == 40
+    assert payload["chat_history"][0] == {"role": "user", "content": "msg-20"}
+    assert payload["chat_history"][-1] == {
+        "role": "assistant",
+        "content": "msg-59",
+    }
 
 
 def test_page_switch_clears_conversation_id(agent_chat):
