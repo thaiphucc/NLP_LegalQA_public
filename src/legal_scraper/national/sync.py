@@ -1290,7 +1290,12 @@ def _activate_if_published(
     if not manifest_file.is_file():
         return None
     if store.get_active_snapshot_id() == snapshot_id:
-        return None
+        from legal_scraper.national.release import load_manifest
+
+        active = store.get_active_snapshot() or {}
+        artifact = load_manifest(store, snapshot_id)
+        if str(active.get("active_manifest_hash") or "") == artifact.manifest_hash:
+            return None
     from legal_scraper.national.release import activate_snapshot as release_activate
 
     return release_activate(store, snapshot_id, now=now)

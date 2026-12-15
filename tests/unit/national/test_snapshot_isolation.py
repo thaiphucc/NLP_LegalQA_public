@@ -401,3 +401,44 @@ def test_building_hybrid_index_pins_vector_config_against_later_rows(
     assert pinned_after["index_name"] == spec.index_name
     assert pinned_after["chunk_count"] != 99
     assert snapshot_embedding_spec(store, "snap-vector") == spec
+
+
+def test_sync_activation_fast_path_checks_active_manifest_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from legal_scraper.national import release, sync
+
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    document = make_source_document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung kiểm tra activation.</p>",
+        source_id="sync-activation-doc",
+        document_number="05/2024/QH15",
+    )
+    _, revision_id, _ = persist_document(store, document)
+    store.create_snapshot("snap-sync", [revision_id], status="ready", now=now)
+    manifest = build_manifest(store, "snap-sync", profile="fulltext")
+    verify_manifest(store, manifest)
+    artifact = write_manifest(store, manifest)
+    store.set_active_snapshot("snap-sync", manifest_hash="stale-hash", now=now)
+    calls: list[str] = []
+
+    def fake_activate(store, snapshot_id, *, now=None, **kwargs):
+        calls.append(snapshot_id)
+        return {"snapshot_id": snapshot_id}
+
+    monkeypatch.setattr(release, "activate_snapshot", fake_activate)
+    assert sync._activate_if_published(store, "snap-sync", now=now) == {
+        "snapshot_id": "snap-sync"
+    }
+    assert calls == ["snap-sync"]
+
+    store.set_active_snapshot(
+        "snap-sync",
+        manifest_hash=artifact.manifest_hash,
+        now=now,
+    )
+    calls.clear()
+    assert sync._activate_if_published(store, "snap-sync", now=now) is None
+    assert calls == []

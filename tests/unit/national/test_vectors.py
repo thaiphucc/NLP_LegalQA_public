@@ -1178,3 +1178,54 @@ def test_hybrid_search_rejects_unrelated_topic_of_existing_document(
     )
 
     assert results == []
+
+
+def test_models_differing_only_by_name_do_not_share_vectors_or_chunks(
+    tmp_path: Path,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    first_spec = _spec()
+    second_spec = _spec(model_name="local/other-embedding")
+    first_provider = FakeEmbeddingProvider(first_spec)
+    second_provider = FakeEmbeddingProvider(second_spec, seed=0.5)
+
+    first = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=first_spec,
+        provider=first_provider,
+    )
+    first_chunks = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_name=first_spec.model_name,
+        model_version=first_spec.model_version,
+        preprocessing=first_spec.preprocessing,
+        dimensions=first_spec.dimensions,
+        chunking_version=first_spec.chunking_signature,
+    )
+    second = build_vector_index(
+        store,
+        snapshot_id,
+        mode="hybrid",
+        spec=second_spec,
+        provider=second_provider,
+    )
+    second_chunks = store.list_vector_chunks_for_snapshot(
+        snapshot_id,
+        model_name=second_spec.model_name,
+        model_version=second_spec.model_version,
+        preprocessing=second_spec.preprocessing,
+        dimensions=second_spec.dimensions,
+        chunking_version=second_spec.chunking_signature,
+    )
+
+    assert first_chunks and second_chunks
+    assert {chunk["vector_key"] for chunk in first_chunks}.isdisjoint(
+        {chunk["vector_key"] for chunk in second_chunks}
+    )
+    assert {chunk["chunk_id"] for chunk in first_chunks}.isdisjoint(
+        {chunk["chunk_id"] for chunk in second_chunks}
+    )
+    assert second.computed_vectors == first.unique_vector_keys
+    assert store.count_embedding_vectors() == first.unique_vector_keys * 2
