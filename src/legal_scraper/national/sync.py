@@ -16,6 +16,7 @@ from legal_scraper.national.catalog import (
     inventory,
     year_partitions,
 )
+from legal_scraper.national.coverage import write_coverage
 from legal_scraper.national.documents import (
     SourceDocument,
     load_legal_payload,
@@ -454,7 +455,7 @@ def sync_document(
             document.source,
             document.source_id,
             stage="parse",
-            status="parsed",
+            status="parsed" if parsed_document.spans else "empty",
             now=now,
         )
         parsed = True
@@ -764,7 +765,7 @@ def parse_pending_documents(
         if str(record.get("fetch_status") or "") != "fetched":
             skipped += 1
             continue
-        if str(record.get("parse_status") or "") == "parsed":
+        if str(record.get("parse_status") or "") in {"parsed", "empty"}:
             skipped += 1
             continue
         checked += 1
@@ -782,7 +783,7 @@ def parse_pending_documents(
                 source_name,
                 source_id,
                 stage="parse",
-                status="parsed",
+                status="parsed" if store.list_spans(revision_id) else "empty",
                 now=now,
             )
             skipped += 1
@@ -841,6 +842,7 @@ def create_snapshot_from_store(
     store: NationalStore,
     *,
     snapshot_id: str | None = None,
+    coverage_path: str | None = None,
     now: datetime | None = None,
 ) -> tuple[str, list[str]]:
     revision_ids = current_parsed_revision_ids(store)
@@ -850,7 +852,13 @@ def create_snapshot_from_store(
     effective_id = snapshot_id or (
         f"snap-{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     )
-    store.create_snapshot(effective_id, revision_ids, status="pending", now=now)
+    store.create_snapshot(
+        effective_id,
+        revision_ids,
+        status="pending",
+        coverage_path=coverage_path,
+        now=now,
+    )
     return effective_id, revision_ids
 
 
@@ -966,6 +974,7 @@ def run_sync_plan(
     parse_summary: dict[str, Any] | None = None
     publish_summary: dict[str, Any] | None = None
     resolved_snapshot_id: str | None = None
+    inventory_run_ids: list[str] = []
     stop_heartbeat = threading.Event()
     lease_errors: list[BaseException] = []
     heartbeat_thread: threading.Thread | None = None
@@ -1075,6 +1084,9 @@ def run_sync_plan(
                         )
                 task_reports.append(task_report)
                 if summary["status"] == "completed":
+                    run_id_value = summary.get("run_id")
+                    if run_id_value and store.get_run(str(run_id_value)) is not None:
+                        inventory_run_ids.append(str(run_id_value))
                     if task.kind == "history":
                         store.set_sync_state(
                             "history_cursor",
@@ -1159,6 +1171,10 @@ def run_sync_plan(
                             "fetch": _fetch_summary(batch),
                         }
                     )
+        latest_coverage_path: str | None = None
+        for run_id_value in inventory_run_ids:
+            coverage_path = write_coverage(run_id_value, store=store)
+            latest_coverage_path = str(coverage_path.relative_to(store.data_dir))
         if parse_runner is not None and not blocked:
             parse_result = dict(
                 parse_runner(store, source=portal.config.name, now=now)
@@ -1204,8 +1220,18 @@ def run_sync_plan(
                 else:
                     ready_snapshots = store.list_snapshots("ready")
                     latest_ready = ready_snapshots[-1] if ready_snapshots else None
+                    latest_ready_coverage = (
+                        str(latest_ready.get("coverage_path") or "")
+                        if latest_ready is not None
+                        else ""
+                    )
+                    coverage_valid = bool(
+                        latest_ready_coverage
+                        and (store.data_dir / latest_ready_coverage).is_file()
+                    )
                     if (
                         latest_ready is not None
+                        and coverage_valid
                         and set(
                             store.list_snapshot_revisions(str(latest_ready["snapshot_id"]))
                         )
@@ -1221,6 +1247,7 @@ def run_sync_plan(
                     else:
                         resolved_snapshot_id, _ = create_snapshot_from_store(
                             store,
+                            coverage_path=latest_coverage_path,
                             now=now,
                         )
                         vector_summary: dict[str, Any] | None = None

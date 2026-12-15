@@ -67,7 +67,11 @@ class NationalNeo4jConfig:
     store_id: str
 
     def create_driver(self) -> Any:
-        return GraphDatabase.driver(self.uri, auth=(self.user, self.password))
+        return GraphDatabase.driver(
+            self.uri,
+            auth=(self.user, self.password),
+            notifications_min_severity="OFF",
+        )
 
 
 @dataclass(frozen=True)
