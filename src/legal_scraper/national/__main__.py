@@ -5,15 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from legal_scraper.national.acceptance import (
     run_acceptance,
     write_acceptance_report,
 )
-from legal_scraper.national.catalog import inventory
+from legal_scraper.national.catalog import ingest_supplemental_ids, inventory
 from legal_scraper.national.coverage import build_coverage, write_coverage
 from legal_scraper.national.graph import initialize_store, load_national_config
 from legal_scraper.national.release import (
@@ -31,6 +31,14 @@ from legal_scraper.national.source import (
     SourceRequestError,
 )
 from legal_scraper.national.store import NationalStore
+from legal_scraper.national.sync import (
+    create_snapshot_from_store,
+    fetch_documents,
+    parse_pending_documents,
+    plan_sync_round,
+    run_sync_daemon,
+    run_sync_pipeline,
+)
 from legal_scraper.national.vectors import (
     EmbeddingSpec,
     build_vector_index,
@@ -56,6 +64,56 @@ def _build_parser() -> argparse.ArgumentParser:
     inventory_parser.add_argument("--live-policy", type=Path)
     inventory_parser.add_argument("--offline-export", type=Path)
     inventory_parser.add_argument("--data-dir", type=Path)
+
+    fetch_parser = subparsers.add_parser(
+        "fetch",
+        help="Fetch/parse detail documents for an inventory run or explicit IDs file",
+    )
+    fetch_parser.add_argument("--run-id")
+    fetch_parser.add_argument("--ids-file", type=Path)
+    fetch_parser.add_argument("--limit", type=int)
+    fetch_parser.add_argument("--live", action="store_true")
+    fetch_parser.add_argument("--live-policy", type=Path)
+    fetch_parser.add_argument("--offline-export", type=Path)
+    fetch_parser.add_argument("--data-dir", type=Path)
+
+    parse_parser = subparsers.add_parser(
+        "parse",
+        help="Parse fetched documents lacking a valid parsed revision",
+    )
+    parse_parser.add_argument("--run-id")
+    parse_parser.add_argument("--data-dir", type=Path)
+
+    snapshot_parser = subparsers.add_parser(
+        "snapshot",
+        help="Create an immutable snapshot from current parsed revisions",
+    )
+    snapshot_parser.add_argument("--data-dir", type=Path)
+
+    sync_parser = subparsers.add_parser(
+        "sync",
+        help="Run the end-to-end discover/fetch/parse/snapshot/publish update",
+    )
+    sync_parser.add_argument("--from", dest="history_start", type=date.fromisoformat)
+    sync_parser.add_argument("--to", dest="history_end", type=date.fromisoformat)
+    sync_parser.add_argument("--recent-days", type=int, default=7)
+    sync_parser.add_argument("--overlap-days", type=int, default=3)
+    sync_parser.add_argument("--recheck-window-days", type=int, default=180)
+    sync_parser.add_argument(
+        "--profile",
+        choices=["fulltext", "hybrid"],
+        default="fulltext",
+    )
+    sync_parser.add_argument("--no-publish", action="store_true")
+    sync_parser.add_argument("--max-fetch", type=int)
+    sync_parser.add_argument("--daemon", action="store_true")
+    sync_parser.add_argument("--interval-seconds", type=float, default=3600.0)
+    sync_parser.add_argument("--max-runs", type=int)
+    sync_parser.add_argument("--writer-id", default="sync")
+    sync_parser.add_argument("--live", action="store_true")
+    sync_parser.add_argument("--live-policy", type=Path)
+    sync_parser.add_argument("--offline-export", type=Path)
+    sync_parser.add_argument("--data-dir", type=Path)
 
     coverage_parser = subparsers.add_parser(
         "coverage",
@@ -134,6 +192,39 @@ def _load_live_authorization(path: Path) -> LiveAuthorization:
 
 def _print_json(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False))
+
+
+def _portal_from_args(args: argparse.Namespace) -> Portal:
+    live = bool(getattr(args, "live", False))
+    offline_export = getattr(args, "offline_export", None)
+    if live and offline_export:
+        raise ValueError("accepts either --live or --offline-export, not both")
+    if live:
+        policy_path = getattr(args, "live_policy", None)
+        if policy_path is None:
+            raise ValueError("--live requires --live-policy")
+        try:
+            authorization = _load_live_authorization(policy_path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid live policy: {exc}") from exc
+        return Portal(SourceConfig(), live=True, authorization=authorization)
+    if offline_export is not None:
+        try:
+            transport = OfflineTransport.from_file(offline_export)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid offline export: {exc}") from exc
+        return Portal(SourceConfig(), transport=transport)
+    raise ValueError("requires --offline-export or --live with --live-policy")
+
+
+def _read_ids_file(path: Path) -> list[str]:
+    ids: list[str] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        ids.append(line)
+    return ids
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -312,6 +403,155 @@ def main(argv: Sequence[str] | None = None) -> int:
             }
         )
         return 0
+
+    if args.command == "fetch":
+        if args.run_id is None and args.ids_file is None:
+            print("fetch requires --run-id or --ids-file", file=sys.stderr)
+            return 2
+        try:
+            portal = _portal_from_args(args)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        store = NationalStore(args.data_dir)
+        source_ids: list[str] = []
+        if args.run_id:
+            source_ids.extend(store.run_source_ids(args.run_id))
+        if args.ids_file is not None:
+            try:
+                ids = _read_ids_file(args.ids_file)
+            except OSError as exc:
+                print(f"cannot read ids file: {exc}", file=sys.stderr)
+                return 2
+            ingest_supplemental_ids(
+                store,
+                source=portal.config.name,
+                ids=ids,
+                discovery_kind="ids_file",
+                run_id=args.run_id,
+                now=None,
+            )
+            source_ids.extend(ids)
+        source_ids = list(dict.fromkeys(source_ids))
+        try:
+            batch = fetch_documents(
+                store,
+                portal,
+                source_ids,
+                only_pending=False,
+                limit=args.limit,
+            )
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(
+            {
+                "checked": batch.checked,
+                "changed": batch.changed,
+                "unchanged": batch.unchanged,
+                "parsed": batch.parsed,
+                "errors": len(batch.errors),
+                "error_details": list(batch.errors),
+                "requests_used": batch.requests_used,
+            }
+        )
+        return 0 if not batch.errors else 1
+
+    if args.command == "parse":
+        store = NationalStore(args.data_dir)
+        try:
+            result = parse_pending_documents(store, run_id=args.run_id)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(result)
+        return 0 if not result["errors"] else 1
+
+    if args.command == "snapshot":
+        store = NationalStore(args.data_dir)
+        try:
+            snapshot_id, revision_ids = create_snapshot_from_store(store)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(
+            {
+                "snapshot_id": snapshot_id,
+                "status": "pending",
+                "revision_count": len(revision_ids),
+            }
+        )
+        return 0
+
+    if args.command == "sync":
+        try:
+            portal = _portal_from_args(args)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.history_start is None and args.history_end is None:
+            history_start = datetime.now(timezone.utc).date()
+            history_end = history_start
+        elif args.history_start is None:
+            history_start = args.history_end
+        elif args.history_end is None:
+            history_end = args.history_start
+        else:
+            history_start = args.history_start
+            history_end = args.history_end
+        store = NationalStore(args.data_dir)
+        publish_enabled = not args.no_publish
+        try:
+            if args.daemon:
+                def _on_report(report: Any) -> None:
+                    _print_json(report.to_dict())
+
+                try:
+                    reports = run_sync_daemon(
+                        store,
+                        portal=portal,
+                        interval_seconds=args.interval_seconds,
+                        history_start=history_start,
+                        history_end=history_end,
+                        recent_days=args.recent_days,
+                        overlap_days=args.overlap_days,
+                        recheck_window_days=args.recheck_window_days,
+                        max_runs=args.max_runs,
+                        profile=args.profile,
+                        publish_enabled=publish_enabled,
+                        max_fetch=args.max_fetch,
+                        writer_id=args.writer_id,
+                        on_report=_on_report,
+                        portal_factory=lambda: _portal_from_args(args),
+                    )
+                except KeyboardInterrupt:
+                    return 0
+                if not reports:
+                    return 0
+                return 0 if all(report.status == "completed" for report in reports) else 1
+            plan = plan_sync_round(
+                store,
+                now=None,
+                history_start=history_start,
+                history_end=history_end,
+                recent_days=args.recent_days,
+                overlap_days=args.overlap_days,
+                recheck_window_days=args.recheck_window_days,
+            )
+            report = run_sync_pipeline(
+                store,
+                plan,
+                portal=portal,
+                profile=args.profile,
+                publish_enabled=publish_enabled,
+                max_fetch=args.max_fetch,
+                writer_id=args.writer_id,
+            )
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(report.to_dict())
+        return 0 if report.status == "completed" else 1
 
     if args.command == "inventory":
         if args.live and args.offline_export:

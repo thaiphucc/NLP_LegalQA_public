@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -15,13 +16,18 @@ from legal_scraper.national.catalog import (
     inventory,
     year_partitions,
 )
-from legal_scraper.national.documents import SourceDocument, store_document
+from legal_scraper.national.documents import (
+    SourceDocument,
+    load_legal_payload,
+    store_document,
+)
 from legal_scraper.national.parse import parse_document, store_parsed_document
 from legal_scraper.national.source import (
     NationalError,
     Portal,
     SourceBlockedError,
     SourceNotFoundError,
+    parse_issue_date,
 )
 from legal_scraper.national.store import NationalStore, SyncWriterBusyError
 
@@ -134,6 +140,11 @@ class SyncRunReport:
     requests_used: int
     last_successful_sync: str | None
     errors: tuple[dict[str, Any], ...] = ()
+    changed: int = 0
+    parsed: int = 0
+    snapshot_id: str | None = None
+    publish: dict[str, Any] | None = None
+    parse: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -143,6 +154,11 @@ class SyncRunReport:
             "requests_used": self.requests_used,
             "last_successful_sync": self.last_successful_sync,
             "errors": list(self.errors),
+            "changed": self.changed,
+            "parsed": self.parsed,
+            "snapshot_id": self.snapshot_id,
+            "publish": self.publish,
+            "parse": self.parse,
         }
 
 
@@ -248,7 +264,9 @@ def plan_sync_round(
     intervals = _rotation_intervals(history_start, history_end, recheck_window_days)
     if intervals:
         interval_start, interval_end = intervals[rotation_index % len(intervals)]
-        source_ids = tuple(store.source_ids_between(source, interval_start, interval_end))
+        source_ids = tuple(
+            store.ingested_source_ids_between(source, interval_start, interval_end)
+        )
         update_tasks.append(
             SyncTask(
                 task_id=f"recheck:{interval_start.isoformat()}:{interval_end.isoformat()}",
@@ -551,6 +569,323 @@ def recheck_documents(
     )
 
 
+def _record_needs_fetch(record: Mapping[str, Any] | None) -> bool:
+    if record is None:
+        return True
+    fetch_status = str(record.get("fetch_status") or "pending")
+    parse_status = str(record.get("parse_status") or "pending")
+    return fetch_status in {"pending", "failed"} or (
+        fetch_status == "fetched" and parse_status in {"pending", "failed"}
+    )
+
+
+def _pending_ids_from(
+    store: NationalStore,
+    source: str,
+    source_ids: Sequence[str],
+) -> list[str]:
+    pending: list[str] = []
+    for raw_id in source_ids:
+        source_id = str(raw_id).strip()
+        if source_id and _record_needs_fetch(
+            store.get_source_record(source, source_id)
+        ):
+            pending.append(source_id)
+    return sorted(set(pending))
+
+
+def _read_pending_fetch_queue(store: NationalStore) -> list[str]:
+    raw_value = store.get_sync_state("pending_fetch")
+    if not isinstance(raw_value, list):
+        return []
+    return [str(item) for item in raw_value if str(item).strip()]
+
+
+def _merge_pending_fetch_queue(
+    store: NationalStore,
+    source: str,
+    source_ids: Sequence[str],
+    *,
+    now: datetime | None,
+) -> list[str]:
+    queued = set(_read_pending_fetch_queue(store))
+    queued.update(_pending_ids_from(store, source, source_ids))
+    ordered = sorted(queued)
+    store.set_sync_state("pending_fetch", ordered, now=now)
+    return ordered
+
+
+def fetch_documents(
+    store: NationalStore,
+    portal: Portal,
+    source_ids: Sequence[str],
+    *,
+    now: datetime | None = None,
+    only_pending: bool = False,
+    limit: int | None = None,
+) -> SyncBatchReport:
+    """Fetch detail documents, parse/store them, and keep failures explicit."""
+    source_name = portal.config.name
+    if limit is not None and int(limit) < 0:
+        raise ValueError("limit must be >= 0")
+    candidates: list[str] = []
+    for raw_id in source_ids:
+        source_id = str(raw_id).strip()
+        if not source_id:
+            continue
+        if only_pending and not _record_needs_fetch(
+            store.get_source_record(source_name, source_id)
+        ):
+            continue
+        candidates.append(source_id)
+    if limit is not None:
+        candidates = candidates[: int(limit)]
+    requests_before = int(getattr(portal, "requests_made", 0) or 0)
+    results: list[DocumentSyncResult] = []
+    errors: list[dict[str, Any]] = []
+    for source_id in candidates:
+        try:
+            document = portal.detail(source_id)
+        except SourceNotFoundError as exc:
+            store.record_link_loss(
+                source=source_name,
+                source_id=source_id,
+                source_url=exc.source_url,
+                readable_url=exc.readable_url,
+                status_code=404,
+                detected_at=now,
+                reason="http_404",
+                detail={"source_id": source_id},
+            )
+            errors.append(
+                {
+                    "source": source_name,
+                    "source_id": source_id,
+                    "error": "source_not_found",
+                    "status_code": 404,
+                }
+            )
+            continue
+        except SourceBlockedError:
+            raise
+        except NationalError as exc:
+            logger.warning(
+                "national_fetch_detail_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            errors.append(
+                {
+                    "source": source_name,
+                    "source_id": source_id,
+                    "error": type(exc).__name__,
+                    "detail": str(exc),
+                }
+            )
+            continue
+        try:
+            results.append(sync_document(store, document, now=now))
+        except SourceBlockedError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "national_fetch_store_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            errors.append(
+                {
+                    "source": document.source,
+                    "source_id": document.source_id,
+                    "error": type(exc).__name__,
+                    "detail": str(exc),
+                }
+            )
+    requests_after = int(getattr(portal, "requests_made", 0) or 0)
+    return SyncBatchReport(
+        checked=len(candidates),
+        changed=sum(1 for item in results if item.changed),
+        unchanged=sum(1 for item in results if not item.changed),
+        parsed=sum(1 for item in results if item.parsed),
+        results=tuple(results),
+        errors=tuple(errors),
+        requests_used=max(0, requests_after - requests_before),
+    )
+
+
+def _source_document_from_payload(
+    *,
+    source: str,
+    source_id: str,
+    payload: Mapping[str, Any],
+) -> SourceDocument:
+    def _payload_date(key: str) -> date | None:
+        raw_value = payload.get(key)
+        if not raw_value:
+            return None
+        return parse_issue_date(str(raw_value))
+
+    return SourceDocument(
+        source=source,
+        source_id=source_id,
+        title=str(payload.get("title") or ""),
+        document_number=payload.get("document_number"),
+        issue_date=_payload_date("issue_date"),
+        effect_date=_payload_date("effect_date"),
+        expire_date=_payload_date("expire_date"),
+        doc_group=payload.get("doc_group"),
+        doc_type=payload.get("doc_type"),
+        effect_status=payload.get("effect_status"),
+        organs=tuple(payload.get("organs") or ()),
+        fields=tuple(payload.get("fields") or ()),
+        regions=tuple(payload.get("regions") or ()),
+        content_text=str(payload.get("content_text") or ""),
+        content_html=None,
+        raw_metadata={},
+    )
+
+
+def parse_pending_documents(
+    store: NationalStore,
+    *,
+    source: str | None = None,
+    run_id: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Parse fetched documents lacking a valid parsed revision, without network access."""
+    allowed_ids = set(store.run_source_ids(run_id)) if run_id else None
+    checked = 0
+    parsed_count = 0
+    skipped = 0
+    errors: list[dict[str, Any]] = []
+    for record in store.list_source_records(source):
+        source_name = str(record["source"])
+        source_id = str(record["source_id"])
+        if allowed_ids is not None and source_id not in allowed_ids:
+            continue
+        if str(record.get("fetch_status") or "") != "fetched":
+            skipped += 1
+            continue
+        if str(record.get("parse_status") or "") == "parsed":
+            skipped += 1
+            continue
+        checked += 1
+        link = store.get_source_document(source_name, source_id)
+        if link is None:
+            skipped += 1
+            continue
+        document = store.get_document(str(link["document_id"]))
+        revision_id = str((document or {}).get("current_revision_id") or "")
+        if not revision_id:
+            skipped += 1
+            continue
+        if store.get_parsed_revision(revision_id) is not None:
+            store.update_stage_status(
+                source_name,
+                source_id,
+                stage="parse",
+                status="parsed",
+                now=now,
+            )
+            skipped += 1
+            continue
+        try:
+            payload = load_legal_payload(store, revision_id)
+            parsed_document = parse_document(
+                _source_document_from_payload(
+                    source=source_name,
+                    source_id=source_id,
+                    payload=payload,
+                ),
+                document_id=str(link["document_id"]),
+                revision_id=revision_id,
+            )
+            store_parsed_document(store, parsed_document, now=now)
+            parsed_count += 1
+        except Exception as exc:
+            logger.warning(
+                "national_parse_pending_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            store.update_stage_status(
+                source_name,
+                source_id,
+                stage="parse",
+                status="failed",
+                now=now,
+            )
+            errors.append(
+                {
+                    "source": source_name,
+                    "source_id": source_id,
+                    "error": type(exc).__name__,
+                    "detail": str(exc),
+                }
+            )
+    return {
+        "checked": checked,
+        "parsed": parsed_count,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def current_parsed_revision_ids(store: NationalStore) -> list[str]:
+    revision_ids: list[str] = []
+    for document in store.list_documents():
+        revision_id = str(document.get("current_revision_id") or "")
+        if revision_id and store.get_parsed_revision(revision_id) is not None:
+            revision_ids.append(revision_id)
+    return sorted(set(revision_ids))
+
+
+def create_snapshot_from_store(
+    store: NationalStore,
+    *,
+    snapshot_id: str | None = None,
+    now: datetime | None = None,
+) -> tuple[str, list[str]]:
+    revision_ids = current_parsed_revision_ids(store)
+    if not revision_ids:
+        raise ValueError("no parsed revisions available for snapshot")
+    timestamp = _now_utc(now)
+    effective_id = snapshot_id or (
+        f"snap-{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    )
+    store.create_snapshot(effective_id, revision_ids, status="pending", now=now)
+    return effective_id, revision_ids
+
+
+def _publish_summary(report: Any) -> dict[str, Any]:
+    keys = (
+        "snapshot_id",
+        "publish_run_id",
+        "status",
+        "profile",
+        "manifest_path",
+        "manifest_hash",
+        "counts_expected",
+        "counts_actual",
+        "indexes",
+    )
+    if isinstance(report, Mapping):
+        return {key: report[key] for key in keys if key in report}
+    summary: dict[str, Any] = {}
+    for key in keys:
+        if hasattr(report, key):
+            summary[key] = getattr(report, key)
+    return summary
+
+
+def _fetch_summary(batch: SyncBatchReport) -> dict[str, Any]:
+    return {
+        "checked": batch.checked,
+        "changed": batch.changed,
+        "unchanged": batch.unchanged,
+        "parsed": batch.parsed,
+        "errors": len(batch.errors),
+        "requests_used": batch.requests_used,
+    }
+
+
 def _coverage_summary(coverage: Any) -> dict[str, Any]:
     if isinstance(coverage, Mapping):
         inventory_info = coverage.get("inventory") or {}
@@ -599,7 +934,18 @@ def run_sync_plan(
     inventory_runner: Callable[..., Any] = inventory,
     recheck_runner: Callable[..., SyncBatchReport] | None = None,
     sitemap_scanner: Callable[..., int] | None = None,
+    fetch_runner: Callable[..., SyncBatchReport] | None = None,
+    parse_runner: Callable[..., Mapping[str, Any]] | None = None,
+    publish_enabled: bool = False,
+    profile: str = "fulltext",
+    publish_runner: Callable[..., Any] | None = None,
+    index_runner: Callable[..., Any] | None = None,
+    max_fetch: int | None = None,
 ) -> SyncRunReport:
+    if max_fetch is not None and int(max_fetch) < 0:
+        raise ValueError("max_fetch must be >= 0")
+    if publish_enabled and profile not in {"fulltext", "hybrid"}:
+        raise ValueError("profile must be fulltext or hybrid")
     sync_id = "sync_" + uuid.uuid4().hex[:24]
     started = _now_utc(now)
     store.acquire_sync_writer(writer_id, now=started, lease_seconds=lease_seconds)
@@ -614,6 +960,12 @@ def run_sync_plan(
     task_reports: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     blocked = False
+    changed_total = 0
+    parsed_total = 0
+    fetched_total = 0
+    parse_summary: dict[str, Any] | None = None
+    publish_summary: dict[str, Any] | None = None
+    resolved_snapshot_id: str | None = None
     stop_heartbeat = threading.Event()
     lease_errors: list[BaseException] = []
     heartbeat_thread: threading.Thread | None = None
@@ -678,16 +1030,50 @@ def run_sync_plan(
                             run_id=summary["run_id"],
                             now=now,
                         )
-                task_reports.append(
-                    {
-                        "task_id": task.task_id,
-                        "kind": task.kind,
-                        "status": summary["status"],
-                        "run_id": summary["run_id"],
-                        "unique_source_ids": summary["unique_source_ids"],
-                        "sitemap_ids": sitemap_count,
-                    }
-                )
+                task_report: dict[str, Any] = {
+                    "task_id": task.task_id,
+                    "kind": task.kind,
+                    "status": summary["status"],
+                    "run_id": summary["run_id"],
+                    "unique_source_ids": summary["unique_source_ids"],
+                    "sitemap_ids": sitemap_count,
+                }
+                if (
+                    fetch_runner is not None
+                    and summary["status"] == "completed"
+                    and summary.get("run_id")
+                ):
+                    discovered_ids = store.run_source_ids(str(summary["run_id"]))
+                    if discovered_ids:
+                        # Newest documents always get the fetch budget first;
+                        # historical backfill/backlog waits for remaining budget.
+                        if task.kind == "recent":
+                            remaining = (
+                                None
+                                if max_fetch is None
+                                else max(0, max_fetch - fetched_total)
+                            )
+                            if remaining != 0:
+                                batch = fetch_runner(
+                                    store,
+                                    portal,
+                                    discovered_ids,
+                                    now=now,
+                                    only_pending=True,
+                                    limit=remaining,
+                                )
+                                fetched_total += batch.checked
+                                changed_total += batch.changed
+                                parsed_total += batch.parsed
+                                errors.extend(batch.errors)
+                                task_report["fetch"] = _fetch_summary(batch)
+                        _merge_pending_fetch_queue(
+                            store,
+                            portal.config.name,
+                            discovered_ids,
+                            now=now,
+                        )
+                task_reports.append(task_report)
                 if summary["status"] == "completed":
                     if task.kind == "history":
                         store.set_sync_state(
@@ -731,6 +1117,8 @@ def run_sync_plan(
                         "errors": len(batch.errors),
                     }
                 )
+                changed_total += batch.changed
+                parsed_total += batch.parsed
                 errors.extend(batch.errors)
                 rotation = int(store.get_sync_state("rotation_index") or 0)
                 store.set_sync_state("rotation_index", rotation + 1, now=now)
@@ -738,6 +1126,147 @@ def run_sync_plan(
                 raise ValueError(f"unsupported sync task kind: {task.kind}")
         if lease_errors:
             raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
+        if fetch_runner is not None and not blocked:
+            queued_ids = _read_pending_fetch_queue(store)
+            pending_ids = _pending_ids_from(store, portal.config.name, queued_ids)
+            store.set_sync_state("pending_fetch", pending_ids, now=now)
+            if pending_ids:
+                remaining = None if max_fetch is None else max(0, max_fetch - fetched_total)
+                if remaining != 0:
+                    batch = fetch_runner(
+                        store,
+                        portal,
+                        pending_ids,
+                        now=now,
+                        only_pending=True,
+                        limit=remaining,
+                    )
+                    fetched_total += batch.checked
+                    changed_total += batch.changed
+                    parsed_total += batch.parsed
+                    errors.extend(batch.errors)
+                    remaining_queue = _pending_ids_from(
+                        store,
+                        portal.config.name,
+                        pending_ids,
+                    )
+                    store.set_sync_state("pending_fetch", remaining_queue, now=now)
+                    task_reports.append(
+                        {
+                            "task_id": "pending_fetch",
+                            "kind": "pending_fetch",
+                            "status": "completed" if not batch.errors else "failed",
+                            "fetch": _fetch_summary(batch),
+                        }
+                    )
+        if parse_runner is not None and not blocked:
+            parse_result = dict(
+                parse_runner(store, source=portal.config.name, now=now)
+            )
+            parse_summary = {
+                "checked": int(parse_result.get("checked", 0) or 0),
+                "parsed": int(parse_result.get("parsed", 0) or 0),
+                "skipped": int(parse_result.get("skipped", 0) or 0),
+                "errors": list(parse_result.get("errors", [])),
+            }
+            parsed_now = int(parse_summary["parsed"])
+            parsed_total += parsed_now
+            changed_total += parsed_now
+            errors.extend(parse_summary["errors"])
+            task_reports.append(
+                {
+                    "task_id": "parse",
+                    "kind": "parse",
+                    "status": "completed"
+                    if not parse_summary["errors"]
+                    else "failed",
+                    "checked": parse_summary["checked"],
+                    "parsed": parse_summary["parsed"],
+                    "errors": len(parse_summary["errors"]),
+                }
+            )
+        if publish_enabled:
+            if blocked:
+                publish_summary = {
+                    "status": "skipped",
+                    "reason": "source_blocked",
+                }
+            else:
+                current_ids = current_parsed_revision_ids(store)
+                if not current_ids:
+                    publish_summary = {
+                        "status": "failed",
+                        "reason": "no_parsed_revisions",
+                    }
+                    errors.append(
+                        {"task_id": "publish", "error": "no_parsed_revisions"}
+                    )
+                else:
+                    ready_snapshots = store.list_snapshots("ready")
+                    latest_ready = ready_snapshots[-1] if ready_snapshots else None
+                    if (
+                        latest_ready is not None
+                        and set(
+                            store.list_snapshot_revisions(str(latest_ready["snapshot_id"]))
+                        )
+                        == set(current_ids)
+                    ):
+                        resolved_snapshot_id = str(latest_ready["snapshot_id"])
+                        publish_summary = {
+                            "snapshot_id": resolved_snapshot_id,
+                            "status": "skipped",
+                            "reason": "snapshot_up_to_date",
+                            "profile": profile,
+                        }
+                    else:
+                        resolved_snapshot_id, _ = create_snapshot_from_store(
+                            store,
+                            now=now,
+                        )
+                        vector_summary: dict[str, Any] | None = None
+                        if profile == "hybrid":
+                            if index_runner is None:
+                                raise ValueError(
+                                    "hybrid profile requires an index_runner"
+                                )
+                            vector_report = index_runner(
+                                store,
+                                resolved_snapshot_id,
+                                mode="hybrid",
+                            )
+                            vector_summary = (
+                                dict(vector_report)
+                                if isinstance(vector_report, Mapping)
+                                else _publish_summary(vector_report)
+                            )
+                        runner = publish_runner
+                        if runner is None:
+                            from legal_scraper.national.release import (
+                                publish as release_publish,
+                            )
+                            runner = release_publish
+                        publish_report = runner(
+                            resolved_snapshot_id,
+                            store=store,
+                            profile=profile,
+                            now=now,
+                        )
+                        publish_summary = _publish_summary(publish_report)
+                        if publish_summary.get("status") != "ready":
+                            raise RuntimeError(
+                                f"publish did not reach ready status: {publish_summary}"
+                            )
+                        if vector_summary is not None:
+                            publish_summary["vector_index"] = vector_summary
+                        store.update_snapshot_status(
+                            resolved_snapshot_id,
+                            "ready",
+                            now=now,
+                        )
+                        store.mark_published_for_snapshot(
+                            resolved_snapshot_id,
+                            now=now,
+                        )
         if blocked:
             status = "blocked"
             run_error: str | None = "source_blocked"
@@ -751,6 +1280,12 @@ def run_sync_plan(
             "tasks": task_reports,
             "requests_used": int(getattr(portal, "requests_made", 0) or 0),
             "error_count": len(errors),
+            "changed": changed_total,
+            "parsed": parsed_total,
+            "fetch_checked": fetched_total,
+            "snapshot_id": resolved_snapshot_id,
+            "publish": publish_summary,
+            "parse": parse_summary,
         }
         finished_at = _now_utc(now)
         store.finish_sync_run(
@@ -768,6 +1303,11 @@ def run_sync_plan(
             requests_used=int(getattr(portal, "requests_made", 0) or 0),
             last_successful_sync=store.latest_successful_sync(),
             errors=tuple(errors),
+            changed=changed_total,
+            parsed=parsed_total,
+            snapshot_id=resolved_snapshot_id,
+            publish=publish_summary,
+            parse=parse_summary,
         )
     except Exception as exc:
         logger.warning(
@@ -792,3 +1332,128 @@ def run_sync_plan(
             store.release_sync_writer(writer_id, now=_now_utc(now))
         except SyncWriterBusyError:
             logger.warning("national_sync_release_lease_lost")
+
+def _default_sync_index_runner(
+    store: NationalStore,
+    snapshot_id: str,
+    *,
+    mode: str,
+) -> Any:
+    from legal_scraper.national.vectors import build_vector_index
+
+    return build_vector_index(store, snapshot_id, mode=mode)
+
+
+def run_sync_pipeline(
+    store: NationalStore,
+    plan: SyncPlan,
+    *,
+    portal: Portal,
+    profile: str = "fulltext",
+    publish_enabled: bool = True,
+    max_fetch: int | None = None,
+    publish_runner: Callable[..., Any] | None = None,
+    index_runner: Callable[..., Any] | None = None,
+    parse_runner: Callable[..., Mapping[str, Any]] | None = parse_pending_documents,
+    inventory_runner: Callable[..., Any] = inventory,
+    recheck_runner: Callable[..., SyncBatchReport] | None = None,
+    sitemap_scanner: Callable[..., int] | None = None,
+    writer_id: str = "sync",
+    now: datetime | None = None,
+    lease_seconds: int = 3600,
+) -> SyncRunReport:
+    """One automatic round: discover -> fetch/parse -> snapshot -> publish."""
+    return run_sync_plan(
+        store,
+        plan,
+        portal=portal,
+        writer_id=writer_id,
+        now=now,
+        lease_seconds=lease_seconds,
+        inventory_runner=inventory_runner,
+        recheck_runner=recheck_runner,
+        sitemap_scanner=sitemap_scanner,
+        fetch_runner=fetch_documents,
+        parse_runner=parse_runner,
+        publish_enabled=publish_enabled,
+        profile=profile,
+        publish_runner=publish_runner,
+        index_runner=index_runner or _default_sync_index_runner,
+        max_fetch=max_fetch,
+    )
+
+
+def run_sync_daemon(
+    store: NationalStore,
+    *,
+    portal: Portal,
+    interval_seconds: float,
+    history_start: date,
+    history_end: date,
+    recent_days: int = DEFAULT_RECENT_DAYS,
+    overlap_days: int = DEFAULT_OVERLAP_DAYS,
+    recheck_window_days: int = DEFAULT_RECHECK_WINDOW_DAYS,
+    max_runs: int | None = None,
+    profile: str = "fulltext",
+    publish_enabled: bool = True,
+    max_fetch: int | None = None,
+    writer_id: str = "sync",
+    stop_event: threading.Event | None = None,
+    on_report: Callable[[SyncRunReport], None] | None = None,
+    portal_factory: Callable[[], Portal] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    publish_runner: Callable[..., Any] | None = None,
+    index_runner: Callable[..., Any] | None = None,
+    inventory_runner: Callable[..., Any] = inventory,
+    recheck_runner: Callable[..., SyncBatchReport] | None = None,
+    sitemap_scanner: Callable[..., int] | None = None,
+) -> list[SyncRunReport]:
+    """Repeat full sync rounds on an interval until stopped or blocked."""
+    if interval_seconds < 0:
+        raise ValueError("interval_seconds must be >= 0")
+    if max_runs is not None and max_runs < 1:
+        raise ValueError("max_runs must be >= 1 when provided")
+    reports: list[SyncRunReport] = []
+    while max_runs is None or len(reports) < max_runs:
+        if stop_event is not None and stop_event.is_set():
+            break
+        current = now_fn() if now_fn is not None else datetime.now(timezone.utc)
+        active_portal = portal_factory() if portal_factory is not None else portal
+        plan = plan_sync_round(
+            store,
+            now=current,
+            history_start=history_start,
+            history_end=history_end,
+            recent_days=recent_days,
+            overlap_days=overlap_days,
+            recheck_window_days=recheck_window_days,
+            source=active_portal.config.name,
+        )
+        report = run_sync_pipeline(
+            store,
+            plan,
+            portal=active_portal,
+            profile=profile,
+            publish_enabled=publish_enabled,
+            max_fetch=max_fetch,
+            writer_id=writer_id,
+            now=current if now_fn is not None else None,
+            publish_runner=publish_runner,
+            index_runner=index_runner,
+            inventory_runner=inventory_runner,
+            recheck_runner=recheck_runner,
+            sitemap_scanner=sitemap_scanner,
+        )
+        reports.append(report)
+        if on_report is not None:
+            on_report(report)
+        if report.status == "blocked":
+            break
+        if max_runs is not None and len(reports) >= max_runs:
+            break
+        if stop_event is not None:
+            if stop_event.wait(interval_seconds):
+                break
+        elif interval_seconds > 0:
+            time.sleep(interval_seconds)
+    return reports

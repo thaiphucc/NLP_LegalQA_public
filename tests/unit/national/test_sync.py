@@ -13,9 +13,14 @@ import pytest
 
 import legal_scraper.national.sync as sync_module
 from legal_scraper.national.applicability import approve_rule, register_rule
+from legal_scraper.national.catalog import ingest_supplemental_records
 from legal_scraper.national.coverage import build_coverage
 from legal_scraper.national.documents import SourceDocument
-from legal_scraper.national.source import SourceBlockedError, SourceNotFoundError
+from legal_scraper.national.source import (
+    SourceBlockedError,
+    SourceNotFoundError,
+    SourceRecord,
+)
 from legal_scraper.national.store import NationalStore, SyncWriterBusyError
 from legal_scraper.national.sync import (
     SyncBatchReport,
@@ -154,6 +159,51 @@ def test_plan_interleaves_history_with_overlapping_recent_and_rotated_rechecks(
         history_end=date(2025, 12, 31),
     )
     assert all(task.kind != "history" for task in done.tasks)
+
+
+def test_recheck_task_includes_only_ingested_documents_not_pending_ids(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    ingest_supplemental_records(
+        store,
+        records=[
+            SourceRecord(
+                source="phapluat.gov.vn",
+                source_id="pending-old",
+                issue_date=date(2024, 6, 1),
+                title="Chưa fetch",
+            )
+        ],
+        discovery_kind="search",
+        now=now,
+    )
+    pending_plan = plan_sync_round(
+        store,
+        now=now,
+        history_start=date(2024, 6, 1),
+        history_end=date(2024, 6, 1),
+        recheck_window_days=180,
+    )
+    pending_recheck = next(task for task in pending_plan.tasks if task.kind == "recheck")
+    assert pending_recheck.source_ids == ()
+
+    ingested = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung đã nạp.</p>",
+        source_id="pending-old",
+        issue_date=date(2024, 6, 1),
+    )
+    sync_documents(store, [ingested], now=now)
+    ingested_plan = plan_sync_round(
+        store,
+        now=now,
+        history_start=date(2024, 6, 1),
+        history_end=date(2024, 6, 1),
+        recheck_window_days=180,
+    )
+    ingested_recheck = next(task for task in ingested_plan.tasks if task.kind == "recheck")
+    assert ingested_recheck.source_ids == ("pending-old",)
 
 
 def test_single_writer_lease_blocks_concurrent_sync(tmp_path: Path) -> None:

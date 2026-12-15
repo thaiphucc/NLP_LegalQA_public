@@ -1,0 +1,499 @@
+"""End-to-end national sync pipeline tests."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from legal_scraper.national.catalog import ingest_supplemental_ids
+from legal_scraper.national.documents import SourceDocument
+from legal_scraper.national.source import (
+    Portal,
+    RawResponse,
+    SourceConfig,
+    SourceNotFoundError,
+)
+from legal_scraper.national.store import NationalStore
+from legal_scraper.national.sync import (
+    SyncPlan,
+    SyncTask,
+    fetch_documents,
+    run_sync_daemon,
+    run_sync_pipeline,
+    scan_sitemap_supplements,
+)
+
+
+def _raw(payload: dict[str, Any], *, status: int = 200, url: str = "") -> RawResponse:
+    return RawResponse(
+        status_code=status,
+        headers={"content-type": "application/json; charset=utf-8"},
+        body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        url=url,
+    )
+
+
+def _search_payload(
+    ids: list[str],
+    *,
+    issue_date: str = "2024-06-27T00:00:00",
+) -> dict[str, Any]:
+    docs = [
+        {
+            "docGUId": source_id,
+            "docIdentity": f"{index}/2024/QH15",
+            "issueDate": issue_date,
+            "docName": f"Luật thử nghiệm {index}",
+            "docGroup": {"docGroupName": "Văn bản pháp quy"},
+            "docType": {"docTypeName": "Luật"},
+            "fields": [{"fieldName": "Giao thông"}],
+        }
+        for index, source_id in enumerate(ids, start=1)
+    ]
+    return {"success": True, "data": {"rowCount": len(docs), "docs": docs}}
+
+
+def _detail_payload(source_id: str, *, content: str | None = None) -> dict[str, Any]:
+    return {
+        "success": True,
+        "data": {
+            "docGUId": source_id,
+            "docIdentity": f"TEST/{source_id}",
+            "docName": f"Luật thử nghiệm {source_id}",
+            "issueDate": "2024-06-27T00:00:00",
+            "effectDate": "2025-01-01T00:00:00",
+            "docGroup": {"docGroupName": "Văn bản pháp quy"},
+            "docType": {"docTypeName": "Luật"},
+            "effectStatus": {"effectStatusName": "Còn hiệu lực"},
+            "organs": [{"organName": "Quốc hội"}],
+            "fields": [{"fieldName": "Giao thông"}],
+            "docContent": content
+            or "<p>Điều 1. Phạm vi</p><p>1. Nội dung thật cần ingest.</p>",
+        },
+    }
+
+
+class SearchAndDetailTransport:
+    def __init__(self, ids: list[str], *, details: dict[str, str] | None = None) -> None:
+        self.ids = ids
+        self.details = details or {}
+        self.calls: list[dict[str, Any]] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, Any] | None = None,
+        timeout: float = 0.0,
+        verify: bool = True,
+        allow_redirects: bool = False,
+        max_bytes: int = 0,
+    ) -> RawResponse:
+        self.calls.append({"method": method, "url": url, "json": json, "params": params})
+        if url.endswith("/api/legal-documents"):
+            return _raw(_search_payload(self.ids), url=url)
+        if url.endswith("/api/legal-documents/detail"):
+            source_id = str((params or {}).get("docGUId") or "")
+            return _raw(
+                _detail_payload(source_id, content=self.details.get(source_id)),
+                url=url,
+            )
+        if url.endswith("/sitemap.xml"):
+            locs = "".join(
+                f"<url><loc>https://phapluat.gov.vn/legal-documents/{item}</loc></url>"
+                for item in self.ids
+            )
+            return RawResponse(
+                status_code=200,
+                headers={"content-type": "application/xml"},
+                body=(
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                    f"{locs}</urlset>"
+                ).encode("utf-8"),
+                url=url,
+            )
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+
+class DetailPortal:
+    def __init__(
+        self,
+        documents: dict[str, SourceDocument],
+        *,
+        missing: tuple[str, ...] = (),
+    ) -> None:
+        self.documents = documents
+        self.missing = set(missing)
+        self.config = SimpleNamespace(name="phapluat.gov.vn")
+        self.requests_made = 0
+
+    def detail(self, source_id: str) -> SourceDocument:
+        self.requests_made += 1
+        if source_id in self.missing:
+            raise SourceNotFoundError(source_id, None, None)
+        return self.documents[source_id]
+
+
+def _source_document(source_id: str) -> SourceDocument:
+    return SourceDocument(
+        source="phapluat.gov.vn",
+        source_id=source_id,
+        document_number=f"TEST/{source_id}",
+        title=f"Luật thử nghiệm {source_id}",
+        issue_date=date(2024, 6, 27),
+        effect_date=date(2025, 1, 1),
+        doc_group="Văn bản pháp quy",
+        doc_type="Luật",
+        effect_status="Còn hiệu lực",
+        organs=("Quốc hội",),
+        fields=("Giao thông",),
+        content_html="<p>Điều 1. Phạm vi</p><p>1. Nội dung thật cần ingest.</p>",
+        raw_metadata={"docGUId": source_id},
+        source_url=f"https://phapluat.gov.vn/api/legal-documents/detail?docGUId={source_id}&tabName=noidung",
+        readable_url=f"https://phapluat.gov.vn/legal-documents/{source_id}",
+        fetched_at=datetime(2026, 12, 15, tzinfo=timezone.utc),
+    )
+
+
+def _recent_plan(now: datetime) -> SyncPlan:
+    task = SyncTask(
+        task_id="recent:2024-06-27:2024-06-27",
+        kind="recent",
+        start=date(2024, 6, 27),
+        end=date(2024, 6, 27),
+        reason="test_recent",
+    )
+    return SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(task,),
+        recent_window=(task.start, task.end),
+        history_cursor=date(2024, 6, 28),
+        rotation_index=0,
+    )
+
+
+def test_fetch_documents_stores_parses_and_records_missing_links(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    portal = DetailPortal(
+        {"doc-1": _source_document("doc-1")},
+        missing=("missing-1",),
+    )
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    ingest_supplemental_ids(
+        store,
+        source="phapluat.gov.vn",
+        ids=["doc-1", "missing-1"],
+        discovery_kind="search",
+        now=now,
+    )
+    batch = fetch_documents(
+        store,
+        portal,
+        ["doc-1", "missing-1"],
+        only_pending=True,
+        now=now,
+    )
+    assert batch.checked == 2
+    assert batch.changed == 1
+    assert batch.parsed == 1
+    assert any(error["error"] == "source_not_found" for error in batch.errors)
+    assert store.get_source_record("phapluat.gov.vn", "doc-1")["parse_status"] == "parsed"
+    assert store.get_link_losses("phapluat.gov.vn", "missing-1")
+    second = fetch_documents(
+        store,
+        portal,
+        ["doc-1"],
+        only_pending=True,
+        now=now,
+    )
+    assert second.checked == 0
+    assert second.changed == 0
+
+
+def test_end_to_end_pipeline_fetches_publishes_and_skips_unchanged_republish(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = SearchAndDetailTransport(["doc-1", "doc-2"])
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    published: list[str] = []
+
+    def fake_publish(snapshot_id: str, *, store, profile, now=None):
+        published.append(snapshot_id)
+        return {
+            "snapshot_id": snapshot_id,
+            "publish_run_id": "pub-1",
+            "status": "ready",
+            "profile": profile,
+            "counts_actual": {"documents": 2, "revisions": 2},
+            "counts_expected": {"documents": 2, "revisions": 2},
+            "indexes": {},
+        }
+
+    plan = _recent_plan(now)
+    report = run_sync_pipeline(
+        store,
+        plan,
+        portal=portal,
+        publish_runner=fake_publish,
+        max_fetch=10,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert report.changed == 2
+    assert report.parsed == 2
+    assert report.snapshot_id is not None
+    assert report.publish is not None and report.publish["status"] == "ready"
+    assert published == [report.snapshot_id]
+    assert len(store.run_source_ids(report.tasks[0]["run_id"])) == 2
+    assert store.get_source_record("phapluat.gov.vn", "doc-1")["publish_status"] == "published"
+    assert store.get_snapshot(report.snapshot_id)["status"] == "ready"
+    assert store.get_sync_state("pending_fetch") == []
+
+    second = run_sync_pipeline(
+        store,
+        plan,
+        portal=portal,
+        publish_runner=fake_publish,
+        now=now,
+    )
+    assert second.status == "completed"
+    assert second.snapshot_id == report.snapshot_id
+    assert second.publish is not None
+    assert second.publish["status"] == "skipped"
+    assert second.publish["reason"] == "snapshot_up_to_date"
+    assert published == [report.snapshot_id]
+
+
+def test_publish_failure_leaves_snapshot_pending_and_next_round_retries(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    portal = DetailPortal({"doc-1": _source_document("doc-1")})
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    ingest_supplemental_ids(
+        store,
+        source="phapluat.gov.vn",
+        ids=["doc-1"],
+        discovery_kind="search",
+        now=now,
+    )
+    fetch_documents(store, portal, ["doc-1"], now=now)
+    # Seed a pending snapshot via the pipeline's publish path.
+    calls: list[str] = []
+
+    def failing_publish(snapshot_id: str, *, store, profile, now=None):
+        calls.append(snapshot_id)
+        raise RuntimeError("neo4j unavailable")
+
+    plan = SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(),
+        recent_window=(date(2024, 6, 27), date(2024, 6, 27)),
+        history_cursor=date(2024, 6, 28),
+        rotation_index=0,
+    )
+    with pytest.raises(RuntimeError, match="neo4j unavailable"):
+        run_sync_pipeline(
+            store,
+            plan,
+            portal=portal,
+            publish_runner=failing_publish,
+            now=now,
+        )
+    snapshots = store.list_snapshots()
+    assert snapshots and snapshots[-1]["status"] == "pending"
+
+    def working_publish(snapshot_id: str, *, store, profile, now=None):
+        calls.append(snapshot_id)
+        return {
+            "snapshot_id": snapshot_id,
+            "publish_run_id": "pub-2",
+            "status": "ready",
+            "profile": profile,
+        }
+
+    retried = run_sync_pipeline(
+        store,
+        plan,
+        portal=portal,
+        publish_runner=working_publish,
+        now=now,
+    )
+    assert retried.status == "completed"
+    assert retried.publish is not None and retried.publish["status"] == "ready"
+    assert len(calls) == 2
+    assert store.get_snapshot(retried.snapshot_id)["status"] == "ready"
+
+
+def test_sitemap_supplemental_ids_do_not_trigger_auto_fetch_queue(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    portal = DetailPortal({})
+    portal.sitemap_ids = lambda: ["sitemap-1", "sitemap-2"]  # type: ignore[attr-defined]
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    run_id = store.create_run(
+        "phapluat.gov.vn",
+        date(2024, 6, 27),
+        date(2024, 6, 27),
+        {},
+        now=now,
+    )
+    assert scan_sitemap_supplements(store, portal, run_id=run_id, now=now) == 2
+
+    def fake_inventory(start, end, *, resume, portal, store, now=None):
+        return {
+            "status": "completed",
+            "run_id": run_id,
+            "inventory": {"unique_source_ids": 0},
+        }
+
+    report = run_sync_pipeline(
+        store,
+        _recent_plan(now),
+        portal=portal,
+        inventory_runner=fake_inventory,
+        publish_enabled=False,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert portal.requests_made == 0
+    assert store.get_sync_state("pending_fetch") in (None, [])
+
+
+class RangeSearchTransport(SearchAndDetailTransport):
+    def __init__(self, ranges: dict[tuple[str, str], list[str]]) -> None:
+        SearchAndDetailTransport.__init__(self, [])
+        self.ranges = ranges
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, Any] | None = None,
+        timeout: float = 0.0,
+        verify: bool = True,
+        allow_redirects: bool = False,
+        max_bytes: int = 0,
+    ) -> RawResponse:
+        self.calls.append({"method": method, "url": url, "json": json, "params": params})
+        if url.endswith("/api/legal-documents"):
+            payload = json or {}
+            key = (
+                str(payload.get("issueDateFrom") or ""),
+                str(payload.get("issueDateTo") or ""),
+            )
+            ids = self.ranges.get(key, [])
+            day, month, year = key[0].split("/")
+            issue_date = f"{year}-{month}-{day}T00:00:00"
+            return _raw(_search_payload(ids, issue_date=issue_date), url=url)
+        if url.endswith("/api/legal-documents/detail"):
+            source_id = str((params or {}).get("docGUId") or "")
+            return _raw(_detail_payload(source_id), url=url)
+        if url.endswith("/sitemap.xml"):
+            return RawResponse(
+                status_code=200,
+                headers={"content-type": "application/xml"},
+                body=b'<?xml version="1.0"?><urlset></urlset>',
+                url=url,
+            )
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+
+def test_max_fetch_prioritizes_recent_document_over_queued_history_backlog(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = RangeSearchTransport(
+        {
+            ("27/06/2024", "27/06/2024"): ["old-1"],
+            ("14/12/2026", "15/12/2026"): ["recent-1"],
+        }
+    )
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    history_task = SyncTask(
+        task_id="history:2024-06-27:2024-06-27",
+        kind="history",
+        start=date(2024, 6, 27),
+        end=date(2024, 6, 27),
+        reason="historical_backfill",
+    )
+    recent_task = SyncTask(
+        task_id="recent:2026-12-14:2026-12-15",
+        kind="recent",
+        start=date(2026, 12, 14),
+        end=date(2026, 12, 15),
+        reason="recent_overlap_rescan",
+    )
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    plan = SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(history_task, recent_task),
+        recent_window=(recent_task.start, recent_task.end),
+        history_cursor=date(2024, 6, 28),
+        rotation_index=0,
+    )
+    report = run_sync_pipeline(
+        store,
+        plan,
+        portal=portal,
+        publish_enabled=False,
+        max_fetch=1,
+        now=now,
+    )
+    assert report.status == "completed"
+    recent_record = store.get_source_record("phapluat.gov.vn", "recent-1")
+    old_record = store.get_source_record("phapluat.gov.vn", "old-1")
+    assert recent_record is not None and recent_record["parse_status"] == "parsed"
+    assert old_record is not None and old_record["fetch_status"] == "pending"
+    assert store.get_sync_state("pending_fetch") == ["old-1"]
+    assert report.parsed == 1
+
+
+def test_run_sync_daemon_executes_bounded_rounds_and_stops_when_blocked(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    portal = DetailPortal({})
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    calls: list[str] = []
+
+    def fake_inventory(start, end, *, resume, portal, store, now=None):
+        return {
+            "status": "completed",
+            "run_id": "run-daemon",
+            "inventory": {"unique_source_ids": 0},
+        }
+
+    def fake_publish(snapshot_id: str, *, store, profile, now=None):
+        calls.append(snapshot_id)
+        return {"snapshot_id": snapshot_id, "status": "ready", "profile": profile}
+
+    reports = run_sync_daemon(
+        store,
+        portal=portal,
+        interval_seconds=0,
+        history_start=date(2024, 6, 27),
+        history_end=date(2024, 6, 27),
+        recent_days=1,
+        overlap_days=0,
+        max_runs=2,
+        inventory_runner=fake_inventory,
+        publish_runner=fake_publish,
+        publish_enabled=False,
+        now_fn=lambda: now,
+    )
+    assert len(reports) == 2
+    assert all(report.status == "completed" for report in reports)

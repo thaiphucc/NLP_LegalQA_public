@@ -3866,6 +3866,27 @@ class NationalStore:
             ).fetchall()
         return [str(row["source_id"]) for row in rows]
 
+    def ingested_source_ids_between(
+        self,
+        source: str,
+        start: date,
+        end: date,
+    ) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT sr.source_id
+                FROM source_records sr
+                JOIN source_documents sd
+                  ON sd.source = sr.source AND sd.source_id = sr.source_id
+                WHERE sr.source = ? AND sr.issue_date IS NOT NULL
+                  AND sr.issue_date >= ? AND sr.issue_date <= ?
+                ORDER BY sr.source_id
+                """,
+                (source, start.isoformat(), end.isoformat()),
+            ).fetchall()
+        return [str(row["source_id"]) for row in rows]
+
     def list_source_records(self, source: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as connection:
             if source is None:
@@ -3882,6 +3903,35 @@ class NationalStore:
                     (source,),
                 ).fetchall()
         return [dict(row) for row in rows]
+
+    def mark_published_for_snapshot(
+        self,
+        snapshot_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT sd.source, sd.source_id
+                FROM snapshot_revisions sr
+                JOIN documents d ON d.current_revision_id = sr.revision_id
+                JOIN source_documents sd ON sd.document_id = d.document_id
+                WHERE sr.snapshot_id = ? AND sd.link_status = 'linked'
+                """,
+                (snapshot_id,),
+            ).fetchall()
+            for row in rows:
+                connection.execute(
+                    """
+                    UPDATE source_records
+                    SET publish_status = 'published', last_seen_at = ?
+                    WHERE source = ? AND source_id = ?
+                    """,
+                    (timestamp, row["source"], row["source_id"]),
+                )
+        return len(rows)
 
     def corpus_coverage_counts(self) -> dict[str, Any]:
         with self._connect() as connection:
