@@ -47,6 +47,8 @@ _ABSTAIN_ANSWER = (
     "tra cứu hiện có."
 )
 _OBSERVATION_TRUNCATED_CODE = "observation_truncated"
+_QUESTION_CONTEXT_MAX_USER_MESSAGES = 2
+_QUESTION_CONTEXT_MAX_CHARS = 4000
 _SAFE_TOOL_CODES = frozenset(
     {
         "ok",
@@ -160,6 +162,7 @@ class AgentTimeoutError(RuntimeError):
 @dataclass
 class _RunState:
     question: str
+    question_context: str
     model: ResearchModel
     tools: ResearchTools
     limits: AgentLimits
@@ -279,7 +282,10 @@ def _build_system_prompt(limits: AgentLimits) -> str:
         "cạnh xuất phát từ chính ref, không gồm cạnh của Clause/Point con (kể cả khi "
         "ref là Article), và chú ý phạm vi direct/via_parent. Sửa đổi của điểm/khoản "
         "bên cạnh không mặc nhiên áp dụng cho điểm/khoản đang xét. Không thấy cạnh "
-        "sửa đổi không chứng minh điều khoản còn hiệu lực.\n"
+        "sửa đổi không chứng minh điều khoản còn hiệu lực. Nếu "
+        "không thấy cạnh sửa đổi, có thể tìm bằng nội dung và chỉ mô tả những gì "
+        "điều khoản được trích dẫn nêu rõ, không suy ra hiệu lực chỉ từ việc thiếu "
+        "cạnh.\n"
         "- Nếu thiếu dữ kiện cần thiết để trả lời, dùng ask_clarification để hỏi lại; "
         "nếu không thể kết luận bằng căn cứ hiện có, dùng abstain với danh sách phần "
         "còn thiếu.\n"
@@ -324,6 +330,18 @@ def _validate_history(history: object) -> list[dict[str, str]]:
             raise ValueError("history content must be a string")
         normalized.append({"role": role, "content": content})
     return normalized
+
+
+def _build_question_context(history: list[dict[str, str]], question: str) -> str:
+    """Return bounded user-only context: last 2 user messages, max 4000 chars."""
+
+    user_messages = [item["content"] for item in history if item["role"] == "user"]
+    user_messages.append(question)
+    recent = user_messages[-_QUESTION_CONTEXT_MAX_USER_MESSAGES:]
+    context = "\n".join(recent)
+    if len(context) > _QUESTION_CONTEXT_MAX_CHARS:
+        context = context[-_QUESTION_CONTEXT_MAX_CHARS:]
+    return context
 
 
 def _resolve_session_id(session_id: object) -> str:
@@ -385,6 +403,47 @@ def _execute_tool_with_deadline(
     return payload
 
 
+def _complete_model_with_deadline(
+    state: _RunState,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    *,
+    timeout_seconds: float,
+) -> ModelTurn:
+    outcome: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            turn = state.model.complete(
+                messages,
+                tools,
+                session_id=state.session_id,
+                max_tokens=state.limits.max_output_tokens,
+                timeout_seconds=timeout_seconds,
+                temperature=0,
+            )
+        except BaseException as exc:
+            outcome.put(("error", exc))
+        else:
+            outcome.put(("result", turn))
+
+    thread = threading.Thread(
+        target=worker,
+        name="legalqa-research-model",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        kind, payload = outcome.get(timeout=timeout_seconds)
+    except queue.Empty:
+        raise AgentTimeoutError() from None
+    if kind == "error":
+        if isinstance(payload, BaseException):
+            raise payload
+        raise RuntimeError("Model worker returned an invalid error payload")
+    return payload
+
+
 def _valid_token(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ProviderError("protocol_error")
@@ -405,6 +464,8 @@ def _action_fingerprint(action: ActionUnion) -> str:
 
 
 def _observation_uid(observation: Observation) -> str | None:
+    if observation.action == "locate_provision" and observation.code == "not_found":
+        return None
     if observation.provision_uid:
         return observation.provision_uid
     if observation.start_uid:
@@ -418,6 +479,18 @@ def _observation_uid(observation: Observation) -> str | None:
 
 def _json_text(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_root_evidence(item: dict[str, Any], root_uid: object) -> bool:
+    return root_uid is not None and item.get("uid") == root_uid
+
+
+def _pop_last_matching(items: list[Any], predicate: Callable[[Any], bool]) -> bool:
+    for index in range(len(items) - 1, -1, -1):
+        if predicate(items[index]):
+            items.pop(index)
+            return True
+    return False
 
 
 def _cap_observation_strings(node: Any, cap: int) -> None:
@@ -457,19 +530,41 @@ def _bounded_tool_result(
         text = _json_text(wrapper)
         if len(text) <= max_chars:
             return text
+    root_uid = observation_data.get("provision_uid")
     while len(text) > max_chars:
+        evidence_items = observation_data.get("evidence")
+        if isinstance(evidence_items, list) and _pop_last_matching(
+            evidence_items,
+            lambda item: not _is_root_evidence(item, root_uid),
+        ):
+            text = _json_text(wrapper)
+            if len(text) <= max_chars:
+                return text
+            continue
         list_keys = [
-            key
-            for key in ("relations", "evidence", "candidates")
-            if observation_data.get(key)
+            key for key in ("relations", "candidates") if observation_data.get(key)
         ]
-        if not list_keys:
-            break
-        key = max(list_keys, key=lambda name: (len(observation_data[name]), name))
-        observation_data[key].pop()
-        text = _json_text(wrapper)
-        if len(text) <= max_chars:
-            return text
+        if list_keys:
+            key = max(list_keys, key=lambda name: (len(observation_data[name]), name))
+            observation_data[key].pop()
+            text = _json_text(wrapper)
+            if len(text) <= max_chars:
+                return text
+            continue
+        root_items = observation_data.get("evidence")
+        if isinstance(root_items, list):
+            root_indices = [
+                index
+                for index, item in enumerate(root_items)
+                if _is_root_evidence(item, root_uid)
+            ]
+            if len(root_indices) > 1:
+                root_items.pop(root_indices[-1])
+                text = _json_text(wrapper)
+                if len(text) <= max_chars:
+                    return text
+                continue
+        break
     while len(text) > max_chars and errors:
         errors.pop()
         text = _json_text(wrapper)
@@ -540,7 +635,7 @@ def _collect_cited_evidence(
 
 
 def _verification_messages(
-    question: str, claim: Claim, tools: EvidenceSource
+    question_context: str, claim: Claim, tools: EvidenceSource
 ) -> list[dict[str, Any]]:
     excerpts: list[dict[str, str]] = []
     for evidence_id in claim.evidence_ids:
@@ -557,7 +652,7 @@ def _verification_messages(
             }
         )
     payload = {
-        "question": question,
+        "question": question_context,
         "claim": claim.text,
         "evidence": excerpts,
     }
@@ -639,7 +734,12 @@ def _process_submit(
     turn: ModelTurn,
 ) -> AgentResult | None:
     validate_started = state.limits.clock()
-    issues = validate_claims(state.question, action.claims, state.tools)
+    issues = validate_claims(
+        state.question,
+        action.claims,
+        state.tools,
+        question_context=state.question_context,
+    )
     validate_end = state.limits.clock()
     validate_elapsed = _elapsed_ms(validate_started, validate_end)
     state.append_trace(
@@ -684,19 +784,17 @@ def _process_submit(
         if state.model_calls >= state.limits.max_model_calls:
             return state.finish_abstained("max_model_calls")
         verification_messages = _verification_messages(
-            state.question, claim, state.tools
+            state.question_context, claim, state.tools
         )
         call_started = state.limits.clock()
         remaining_seconds = _ensure_time(state, call_started)
         state.model_calls += 1
         try:
-            verification_turn = state.model.complete(
+            verification_turn = _complete_model_with_deadline(
+                state,
                 verification_messages,
                 None,
-                session_id=state.session_id,
-                max_tokens=state.limits.max_output_tokens,
                 timeout_seconds=remaining_seconds,
-                temperature=0,
             )
         except ProviderError as exc:
             if exc.code == "timeout":
@@ -826,6 +924,7 @@ def run_agent(
 
     validated_question = _validate_question(question)
     validated_history = _validate_history(history)
+    question_context = _build_question_context(validated_history, validated_question)
     if not isinstance(limits, AgentLimits):
         raise TypeError("limits must be AgentLimits")
     resolved_session_id = _resolve_session_id(session_id)
@@ -838,6 +937,7 @@ def run_agent(
     started_at = limits.clock()
     state = _RunState(
         question=validated_question,
+        question_context=question_context,
         model=model,
         tools=tools,
         limits=limits,
@@ -854,13 +954,11 @@ def run_agent(
 
         state.model_calls += 1
         try:
-            turn = model.complete(
+            turn = _complete_model_with_deadline(
+                state,
                 list(messages),
                 tool_definitions(),
-                session_id=resolved_session_id,
-                max_tokens=limits.max_output_tokens,
                 timeout_seconds=remaining_seconds,
-                temperature=0,
             )
         except ProviderError as exc:
             if exc.code == "timeout":

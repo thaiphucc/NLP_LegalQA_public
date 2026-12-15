@@ -110,6 +110,13 @@ _AMENDMENT_TERMS = (
     "thay đổi",
     "đình chỉ",
 )
+_AMENDMENT_TYPE_GROUPS = (
+    ("bãi bỏ", "hủy bỏ"),
+    ("sửa đổi", "bổ sung"),
+    ("thay thế",),
+    ("thay đổi",),
+    ("đình chỉ",),
+)
 _EFFECT_TERMS = ("hiệu lực", "có hiệu lực", "hiệu lực thi hành")
 _TRANSITION_TERMS = (
     "chuyển tiếp",
@@ -245,9 +252,16 @@ def validate_claims(
     question: str,
     claims: Sequence[Claim],
     toolbox: EvidenceSource,
+    *,
+    question_context: str | None = None,
 ) -> list[ValidationIssue]:
-    """Run every hard claim check that must not be bypassed by the verifier."""
+    """Run every hard claim check that must not be bypassed by the verifier.
 
+    ``question_context`` optionally supplies bounded user-role conversation
+    context (including the current question); when absent, ``question`` is used.
+    """
+
+    effective_question = question if question_context is None else question_context
     issues: list[ValidationIssue] = []
     seen_targets: set[tuple[str, int, str | None]] = set()
 
@@ -263,7 +277,7 @@ def validate_claims(
 
     for claim_index, claim in enumerate(claims):
         _validate_one_claim(
-            question=question,
+            question=effective_question,
             claim=claim,
             claim_index=claim_index,
             toolbox=toolbox,
@@ -326,20 +340,35 @@ def _validate_one_claim(
                 allowed_parsed.append(parsed_endpoint)
 
     mentions = _extract_locator_mentions(claim.text)
-    for mention in mentions:
-        if not any(_uid_matches_mention(parsed, mention) for parsed in allowed_parsed):
-            add("locator_mismatch", claim_index, None)
-
     claim_norm = _normalize_text(claim.text)
+    fallback_target_mentions: set[_LocatorMention] = set()
+    if not relevant_relations:
+        for target_mentions, quote_mentions in _content_amendment_bindings(
+            claim_norm, mentions, cited, parsed_by_id
+        ):
+            for target in target_mentions:
+                if any(
+                    _mentions_match_exact(quote_mention, target)
+                    for quote_mention in quote_mentions
+                ):
+                    fallback_target_mentions.add(target)
+    for mention in mentions:
+        if (
+            any(_uid_matches_mention(parsed, mention) for parsed in allowed_parsed)
+            or mention in fallback_target_mentions
+        ):
+            continue
+        add("locator_mismatch", claim_index, None)
 
     _check_amounts(claim.text, cited, claim_index, add)
     _check_dates(question, claim, cited, claim_index, add)
-    _check_temporal_basis(claim_norm, claim.text, cited, claim_index, add)
+    _check_temporal_basis(question, claim_norm, claim.text, cited, claim_index, add)
     _check_subjects(claim.text, cited, claim_index, add)
     _check_amendments(
         claim_norm=claim_norm,
         claim_index=claim_index,
         mentions=mentions,
+        cited=cited,
         cited_uids=cited_uids,
         parsed_by_id=parsed_by_id,
         relations=observed,
@@ -472,6 +501,67 @@ def _uid_matches_mention(parsed: _ParsedUid, mention: _LocatorMention) -> bool:
     return True
 
 
+def _uid_matches_mention_exact(parsed: _ParsedUid, mention: _LocatorMention) -> bool:
+    if _normalize_value(parsed.article) != _normalize_value(mention.article):
+        return False
+    if mention.document is not None and _normalize_document(
+        parsed.document
+    ) != _normalize_document(mention.document):
+        return False
+    if mention.point is not None:
+        if parsed.point is None or _normalize_value(parsed.point) != _normalize_value(
+            mention.point
+        ):
+            return False
+        if mention.clause is not None:
+            if parsed.clause is None or _normalize_value(
+                parsed.clause
+            ) != _normalize_value(mention.clause):
+                return False
+        return True
+    if mention.clause is not None:
+        if parsed.clause is None or _normalize_value(parsed.clause) != _normalize_value(
+            mention.clause
+        ):
+            return False
+        return parsed.point is None
+    return parsed.clause is None and parsed.point is None
+
+
+def _mentions_match_exact(
+    quote_mention: _LocatorMention, claim_mention: _LocatorMention
+) -> bool:
+    if _normalize_value(quote_mention.article) != _normalize_value(
+        claim_mention.article
+    ):
+        return False
+    if (
+        quote_mention.document is not None
+        and claim_mention.document is not None
+        and _normalize_document(quote_mention.document)
+        != _normalize_document(claim_mention.document)
+    ):
+        return False
+    if claim_mention.point is not None:
+        if quote_mention.point is None or _normalize_value(
+            quote_mention.point
+        ) != _normalize_value(claim_mention.point):
+            return False
+        if claim_mention.clause is not None:
+            if quote_mention.clause is None or _normalize_value(
+                quote_mention.clause
+            ) != _normalize_value(claim_mention.clause):
+                return False
+        return True
+    if claim_mention.clause is not None:
+        if quote_mention.clause is None or _normalize_value(
+            quote_mention.clause
+        ) != _normalize_value(claim_mention.clause):
+            return False
+        return quote_mention.point is None
+    return quote_mention.clause is None and quote_mention.point is None
+
+
 def _is_ancestor(ancestor: _ParsedUid, descendant: _ParsedUid) -> bool:
     if _normalize_document(ancestor.document) != _normalize_document(
         descendant.document
@@ -505,16 +595,12 @@ def _relation_touches_evidence(
 
 def _relation_type_matches(claim_norm: str, relation_type: str) -> bool:
     relation_norm = _normalize_text(relation_type)
-    checks: list[bool] = []
-    if "bãi bỏ" in claim_norm or "hủy bỏ" in claim_norm:
-        checks.append("bãi bỏ" in relation_norm or "hủy bỏ" in relation_norm)
-    if "sửa đổi" in claim_norm or "bổ sung" in claim_norm:
-        checks.append("sửa đổi" in relation_norm or "bổ sung" in relation_norm)
-    if "thay thế" in claim_norm:
-        checks.append("thay thế" in relation_norm)
-    if "đình chỉ" in claim_norm:
-        checks.append("đình chỉ" in relation_norm)
-    return all(checks) if checks else True
+    checks = [
+        any(term in relation_norm for term in group)
+        for group in _AMENDMENT_TYPE_GROUPS
+        if any(term in claim_norm for term in group)
+    ]
+    return bool(checks) and all(checks)
 
 
 def _relation_amended_matches_mention(
@@ -523,9 +609,15 @@ def _relation_amended_matches_mention(
     parsed = _parse_uid(relation.amended_uid)
     if parsed is None:
         return False
-    if _uid_matches_mention(parsed, mention):
-        return True
-    return relation.scope == "via_parent" and _mention_within_parsed(parsed, mention)
+    if relation.scope == "direct":
+        return _uid_matches_mention_exact(parsed, mention)
+    if relation.scope == "via_parent":
+        if _uid_matches_mention_exact(parsed, mention):
+            return True
+        if parsed.point is not None:
+            return False
+        return _mention_within_parsed(parsed, mention)
+    return False
 
 
 def _relation_amending_matches_mention(
@@ -555,11 +647,66 @@ def _mention_within_parsed(parsed: _ParsedUid, mention: _LocatorMention) -> bool
     return True
 
 
+def _content_amendment_bindings(
+    claim_norm: str,
+    mentions: Sequence[_LocatorMention],
+    cited: Sequence[Evidence],
+    parsed_by_id: dict[str, _ParsedUid],
+) -> list[tuple[list[_LocatorMention], list[_LocatorMention]]]:
+    if not any(term in claim_norm for term in _AMENDMENT_TERMS):
+        return []
+    bindings: list[tuple[list[_LocatorMention], list[_LocatorMention]]] = []
+    for evidence in cited:
+        parsed_evidence = parsed_by_id.get(evidence.evidence_id)
+        if parsed_evidence is None:
+            continue
+        if not any(
+            _uid_matches_mention_exact(parsed_evidence, mention) for mention in mentions
+        ):
+            continue
+        quote_norm = _normalize_text(evidence.quote)
+        if not _relation_type_matches(claim_norm, quote_norm):
+            continue
+        quote_mentions = _extract_locator_mentions(evidence.quote)
+        if not quote_mentions:
+            continue
+        target_mentions = [
+            mention
+            for mention in mentions
+            if not _uid_matches_mention_exact(parsed_evidence, mention)
+        ]
+        if not target_mentions:
+            continue
+        bindings.append((target_mentions, quote_mentions))
+    return bindings
+
+
+def _content_amendment_fallback_satisfies(
+    claim_norm: str,
+    mentions: Sequence[_LocatorMention],
+    cited: Sequence[Evidence],
+    parsed_by_id: dict[str, _ParsedUid],
+) -> bool:
+    for target_mentions, quote_mentions in _content_amendment_bindings(
+        claim_norm, mentions, cited, parsed_by_id
+    ):
+        if all(
+            any(
+                _mentions_match_exact(quote_mention, target)
+                for quote_mention in quote_mentions
+            )
+            for target in target_mentions
+        ):
+            return True
+    return False
+
+
 def _check_amendments(
     *,
     claim_norm: str,
     claim_index: int,
     mentions: Sequence[_LocatorMention],
+    cited: Sequence[Evidence],
     cited_uids: set[str],
     parsed_by_id: dict[str, _ParsedUid],
     relations: Sequence[AmendmentRelation],
@@ -573,6 +720,10 @@ def _check_amendments(
         if _relation_touches_evidence(relation, cited_uids, parsed_by_id.values())
     ]
     if not involved:
+        if _content_amendment_fallback_satisfies(
+            claim_norm, mentions, cited, parsed_by_id
+        ):
+            return
         add("amendment_relation_missing", claim_index, None)
         return
     target_mentions = [
@@ -729,7 +880,9 @@ def _check_dates(
         add("date_mismatch", claim_index, None)
 
 
-def _temporal_requirement(claim_norm: str, claim_text: str) -> str | None:
+def _temporal_requirement(
+    question: str, claim_norm: str, claim_text: str
+) -> str | None:
     has_date = bool(_extract_dates(claim_text))
     has_transition_trigger = any(
         term in claim_norm for term in _TRANSITION_CLAIM_TRIGGERS
@@ -738,9 +891,16 @@ def _temporal_requirement(claim_norm: str, claim_text: str) -> str | None:
     has_application = any(
         term in claim_norm for term in ("áp dụng", "xử phạt", "xử lý")
     )
+    has_behavior_conclusion = has_application or "hành vi" in claim_norm
+    question_norm = _normalize_text(question)
+    question_temporal_context = bool(_extract_dates(question)) or any(
+        term in question_norm for term in _TRANSITION_CLAIM_TRIGGERS
+    )
     if has_transition_trigger:
         return "effect_transition"
-    if has_date and (has_application or "hành vi" in claim_norm):
+    if has_date and has_behavior_conclusion:
+        return "effect_transition"
+    if question_temporal_context and has_behavior_conclusion:
         return "effect_transition"
     if has_date and has_effect:
         return "effect"
@@ -753,13 +913,14 @@ def _temporal_requirement(claim_norm: str, claim_text: str) -> str | None:
 
 
 def _check_temporal_basis(
+    question: str,
     claim_norm: str,
     claim_text: str,
     cited: Sequence[Evidence],
     claim_index: int,
     add: Callable[[str, int, str | None], None],
 ) -> None:
-    requirement = _temporal_requirement(claim_norm, claim_text)
+    requirement = _temporal_requirement(question, claim_norm, claim_text)
     if requirement is None:
         return
     evidence_norm = _evidence_text(cited)

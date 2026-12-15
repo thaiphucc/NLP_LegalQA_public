@@ -374,7 +374,9 @@ def test_model_chosen_flow_preserves_protocol_and_verifies_separately() -> None:
     ]
     verification_payload = json.loads(verification_messages[1]["content"])
     assert set(verification_payload) == {"question", "claim", "evidence"}
-    assert verification_payload["question"] == "Câu hỏi SECRET_QUESTION"
+    assert verification_payload["question"] == (
+        "HISTORY_SECRET\nCâu hỏi SECRET_QUESTION"
+    )
     assert verification_payload["claim"] == DEFAULT_CLAIM_TEXT
     assert verification_payload["evidence"] == [
         {
@@ -383,7 +385,8 @@ def test_model_chosen_flow_preserves_protocol_and_verifies_separately() -> None:
             "quote": DEFAULT_QUOTE,
         }
     ]
-    assert "HISTORY_SECRET" not in verification_messages[1]["content"]
+    assert "HISTORY_SECRET" in verification_messages[1]["content"]
+    assert "Câu trả lời cũ." not in verification_messages[1]["content"]
     assert "SECRET_REASONING" not in verification_messages[1]["content"]
 
 
@@ -1122,6 +1125,8 @@ def test_system_prompt_states_rules_and_limits_without_target_references() -> No
         "outgoing chỉ theo cạnh xuất phát từ chính ref",
         "Clause/Point con",
         "tránh tách thành các nhận định trùng lặp",
+        "tìm bằng nội dung",
+        "không suy ra hiệu lực chỉ từ việc thiếu cạnh",
         "3 lượt tra cứu",
         "5 lượt gọi mô hình",
         "45 giây",
@@ -1453,7 +1458,8 @@ def test_semantic_failure_allows_one_resubmission_then_answers() -> None:
     assert model.calls[5]["tools"] is None
     first_verify_payload = json.loads(model.calls[3]["messages"][1]["content"])
     assert first_verify_payload["claim"] == claim_one.text
-    assert "SECRET_HISTORY" not in model.calls[3]["messages"][1]["content"]
+    assert first_verify_payload["question"] == "SECRET_HISTORY\nCâu hỏi."
+    assert "SECRET_HISTORY" in model.calls[3]["messages"][1]["content"]
     second_verify_payload = json.loads(model.calls[5]["messages"][1]["content"])
     assert second_verify_payload["claim"] == claim_two.text
     assert second_verify_payload["claim"] != claim_one.text
@@ -1842,6 +1848,283 @@ def test_partial_verification_with_none_supported_abstains() -> None:
     assert result.usage.model_calls == 6
 
 
+def test_blocking_research_model_call_times_out_without_waiting() -> None:
+    release = threading.Event()
+    finished = threading.Event()
+
+    def blocking_call(call: dict[str, Any]) -> ModelTurn:
+        release.wait(timeout=2.0)
+        finished.set()
+        return research_turn(AskClarificationAction(question="x"), call_id="call_1")
+
+    model = FakeModel([blocking_call])
+    try:
+        with pytest.raises(AgentTimeoutError):
+            run_agent(
+                "Câu hỏi.",
+                [],
+                model,
+                FakeTools(),
+                AgentLimits(timeout_seconds=0.1),
+            )
+    finally:
+        release.set()
+        assert finished.wait(timeout=1.0)
+    assert len(model.calls) == 1
+
+
+def test_blocking_verification_model_call_times_out_without_waiting() -> None:
+    release = threading.Event()
+    finished = threading.Event()
+    evidence = make_evidence()
+
+    def blocking_verification(call: dict[str, Any]) -> ModelTurn:
+        assert call["tools"] is None
+        release.wait(timeout=2.0)
+        finished.set()
+        return verification_turn("supported", (EV_ID,))
+
+    model = FakeModel(
+        [
+            research_turn(
+                SubmitAnswerAction(claims=[make_claim()]),
+                call_id="call_submit",
+            ),
+            blocking_verification,
+        ]
+    )
+    try:
+        with pytest.raises(AgentTimeoutError):
+            run_agent(
+                "Câu hỏi.",
+                [],
+                model,
+                FakeTools(evidence=[evidence]),
+                AgentLimits(timeout_seconds=0.2),
+            )
+    finally:
+        release.set()
+        assert finished.wait(timeout=1.0)
+    assert len(model.calls) == 2
+    assert model.calls[1]["tools"] is None
+
+
+def test_locate_not_found_trace_uid_excludes_model_locator() -> None:
+    private_document = "private-locator-marker"
+    locator_uid = f"{private_document}::article::45"
+    tools = FakeTools(
+        script={
+            "locate_provision": Observation(
+                step=0,
+                action="locate_provision",
+                code="not_found",
+                provision_uid=locator_uid,
+            )
+        }
+    )
+
+    def abstain_turn(call: dict[str, Any]) -> ModelTurn:
+        wrapper = last_tool_payload(call)
+        assert wrapper["observation"]["code"] == "not_found"
+        assert wrapper["observation"]["provision_uid"] == locator_uid
+        return research_turn(
+            AbstainAction(missing=["không tìm thấy"]), call_id="call_2"
+        )
+
+    model = FakeModel(
+        [
+            research_turn(
+                LocateProvisionAction(document=private_document, article="45"),
+                call_id="call_1",
+            ),
+            abstain_turn,
+        ]
+    )
+
+    result = run_agent("Câu hỏi.", [], model, tools, AgentLimits())
+
+    tool_events = [event for event in result.trace if event.event == "tool"]
+    assert len(tool_events) == 1
+    assert tool_events[0].result_code == "not_found"
+    assert tool_events[0].uid is None
+    trace_json = json.dumps(
+        [event.model_dump() for event in result.trace], ensure_ascii=False
+    )
+    assert private_document not in trace_json
+
+
+def test_observation_truncation_preserves_root_evidence_id() -> None:
+    root_uid = "100/2019/NĐ-CP::article::6::clause::1::point::a"
+    root_id = "ev_0123abcd_31"
+    ancestors = [
+        make_evidence(
+            f"ev_0123abcd_{index + 1}",
+            uid=f"100/2019/NĐ-CP::article::{100 + index}",
+            label="Article",
+            quote="Nội dung tổ tiên rất dài. " * 60,
+            context="Ngữ cảnh tổ tiên. " * 60,
+        )
+        for index in range(30)
+    ]
+    root = make_evidence(
+        root_id,
+        uid=root_uid,
+        label="Point",
+        quote="Nội dung gốc cần giữ.",
+    )
+    observation = Observation(
+        step=0,
+        action="read_provision",
+        code="ok",
+        candidates=[make_candidate()],
+        evidence=[*ancestors, root],
+        provision_uid=root_uid,
+    )
+    tools = FakeTools(script={"read_provision": observation})
+
+    def inspect_turn(call: dict[str, Any]) -> ModelTurn:
+        tool_content = call["messages"][-1]["content"]
+        assert len(tool_content) <= 900
+        wrapper = last_tool_payload(call)
+        observation_data = wrapper["observation"]
+        assert observation_data["code"] == "observation_truncated"
+        assert observation_data["provision_uid"] == root_uid
+        evidence_ids = [
+            item["evidence_id"] for item in observation_data.get("evidence", [])
+        ]
+        assert root_id in evidence_ids
+        root_entries = [
+            item
+            for item in observation_data["evidence"]
+            if item["evidence_id"] == root_id
+        ]
+        assert root_entries[0]["uid"] == root_uid
+        return research_turn(AbstainAction(missing=["đã xem"]), call_id="call_2")
+
+    model = FakeModel(
+        [
+            research_turn(ReadProvisionAction(ref=CAND_ID), call_id="call_1"),
+            inspect_turn,
+        ]
+    )
+
+    result = run_agent(
+        "Câu hỏi.",
+        [],
+        model,
+        tools,
+        AgentLimits(max_observation_chars=900),
+    )
+
+    assert result.status == "abstained"
+    assert result.missing == ["đã xem"]
+
+
+def test_followup_user_history_supplies_temporal_context_to_validation_and_verification() -> (
+    None
+):
+    dated_question = (
+        "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "
+        "thì xử lý thế nào?"
+    )
+    history = [
+        {"role": "user", "content": dated_question},
+        {"role": "assistant", "content": "Bạn cho biết loại xe?"},
+    ]
+    current_question = "Xe mô tô"
+    claim = make_claim("Áp dụng nghị định mới cho hành vi này.", EV_ID)
+    effective_evidence = make_evidence(
+        quote=("Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 năm 2025.")
+    )
+    transitional_evidence = make_evidence(
+        quote=(
+            "Trường hợp hành vi đã kết thúc trước ngày Nghị định này có hiệu "
+            "lực thi hành thì áp dụng quy định tại thời điểm thực hiện hành vi "
+            "để xử phạt."
+        )
+    )
+
+    bad_model = FakeModel(
+        [
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit_1"),
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit_2"),
+        ]
+    )
+    bad_result = run_agent(
+        current_question,
+        history,
+        bad_model,
+        FakeTools(evidence=[effective_evidence]),
+        AgentLimits(),
+    )
+
+    assert bad_result.status == "abstained"
+    assert bad_result.stop_reason == "validation_failed"
+    assert bad_result.claims == []
+    assert bad_result.evidence == []
+    first_error = json.loads(bad_model.calls[1]["messages"][-1]["content"])
+    assert first_error["validation_errors"] == [
+        {
+            "claim_index": 0,
+            "code": "temporal_basis_missing",
+            "evidence_id": None,
+        }
+    ]
+
+    good_model = FakeModel(
+        [
+            research_turn(SubmitAnswerAction(claims=[claim]), call_id="call_submit"),
+            verification_turn("supported", (EV_ID,)),
+        ]
+    )
+    good_result = run_agent(
+        current_question,
+        history,
+        good_model,
+        FakeTools(evidence=[transitional_evidence]),
+        AgentLimits(),
+    )
+
+    assert good_result.status == "answered"
+    assert good_result.stop_reason == "submitted"
+    verification_payload = json.loads(good_model.calls[1]["messages"][1]["content"])
+    assert verification_payload["question"] == f"{dated_question}\n{current_question}"
+    assert "Bạn cho biết loại xe?" not in verification_payload["question"]
+
+
+def test_question_context_is_bounded_to_last_two_user_messages_and_4000_chars() -> None:
+    evidence = make_evidence()
+    history = [
+        {"role": "user", "content": "OLD_USER_MARKER"},
+        {"role": "user", "content": "A" * 5000},
+        {"role": "assistant", "content": "ASSISTANT_MARKER"},
+    ]
+    model = FakeModel(
+        [
+            research_turn(
+                SubmitAnswerAction(claims=[make_claim()]),
+                call_id="call_submit",
+            ),
+            verification_turn("supported", (EV_ID,)),
+        ]
+    )
+
+    result = run_agent(
+        "Xe mô tô",
+        history,
+        model,
+        FakeTools(evidence=[evidence]),
+        AgentLimits(),
+    )
+
+    assert result.status == "answered"
+    question_context = json.loads(model.calls[1]["messages"][1]["content"])["question"]
+    assert len(question_context) == 4000
+    assert question_context.endswith("Xe mô tô")
+    assert "OLD_USER_MARKER" not in question_context
+    assert "ASSISTANT_MARKER" not in question_context
+
+
 def test_agent_result_missing_field_is_optional_stripped_and_nonblank() -> None:
     base = {
         "status": "abstained",
@@ -1949,4 +2232,5 @@ def test_real_provider_round_trip_preserves_protocol_and_verification_call() -> 
     ]
     verification_payload = json.loads(verification_messages[1]["content"])
     assert set(verification_payload) == {"question", "claim", "evidence"}
-    assert "SECRET_HISTORY" not in verification_messages[1]["content"]
+    assert verification_payload["question"] == "SECRET_HISTORY\nCâu hỏi."
+    assert "SECRET_HISTORY" in verification_messages[1]["content"]

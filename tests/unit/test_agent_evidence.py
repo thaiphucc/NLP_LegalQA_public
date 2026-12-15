@@ -944,6 +944,237 @@ def test_dated_application_requires_transitional_basis() -> None:
     assert supported == []
 
 
+def test_direct_point_amendment_edge_does_not_support_article_or_clause_claim() -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_POINT_A,
+        label="Point",
+        quote="Sửa đổi, bổ sung điểm d.",
+        document_number="118/2025/QH15",
+    )
+    relation = make_relation(
+        amending_uid=AMEND_POINT_A,
+        amended_uid=AMENDED_POINT_D,
+        relation_type="sửa đổi, bổ sung",
+    )
+    evidence = FakeSource([amending], [relation])
+
+    article_claim = make_claim(
+        "Điểm a khoản 1 Điều 7 Luật 118/2025/QH15 sửa đổi Điều 7 Luật 36/2024/QH15.",
+        EV_A,
+    )
+    clause_claim = make_claim(
+        "Điểm a khoản 1 Điều 7 Luật 118/2025/QH15 sửa đổi khoản 1 "
+        "Điều 7 Luật 36/2024/QH15.",
+        EV_A,
+    )
+
+    article_issues = validate_claims("Câu hỏi.", [article_claim], evidence)
+    clause_issues = validate_claims("Câu hỏi.", [clause_claim], evidence)
+
+    assert "amendment_target_mismatch" in codes(article_issues)
+    assert "amendment_target_mismatch" in codes(clause_issues)
+
+
+def test_direct_point_repeal_does_not_contradict_article_effectiveness_claim() -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_POINT_A,
+        label="Point",
+        quote="Bãi bỏ điểm d; quy định có hiệu lực.",
+        document_number="118/2025/QH15",
+    )
+    relation = make_relation(
+        amending_uid=AMEND_POINT_A,
+        amended_uid=AMENDED_POINT_D,
+        relation_type="bãi bỏ",
+    )
+    claim = make_claim("Điều 7 Luật 36/2024/QH15 vẫn còn hiệu lực.", EV_A)
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([amending], [relation]))
+
+    assert issues == []
+
+
+def test_content_fallback_allows_explicit_quote_repeal_without_relation() -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote="Bãi bỏ Điều 6 của văn bản 100/2019/NĐ-CP.",
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Theo Nghị định 168/2024/NĐ-CP, điểm d khoản 8 Điều 52 bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([amending]))
+
+    assert issues == []
+
+
+def test_content_fallback_rejects_vague_quote_without_target_locator() -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_POINT_A,
+        label="Point",
+        quote="Sửa đổi, bổ sung điểm c và điểm d.",
+        document_number="118/2025/QH15",
+    )
+    claim = make_claim(
+        "Điểm a khoản 1 Điều 7 Luật 118/2025/QH15 sửa đổi điểm d khoản 1 "
+        "Điều 7 Luật 36/2024/QH15.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([amending]))
+
+    assert "amendment_relation_missing" in codes(issues)
+
+
+def test_content_fallback_rejects_point_quote_for_article_claim() -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_POINT_A,
+        label="Point",
+        quote="Bãi bỏ điểm d khoản 1 Điều 7 của văn bản 36/2024/QH15.",
+        document_number="118/2025/QH15",
+    )
+    claim = make_claim(
+        "Điểm a khoản 1 Điều 7 Luật 118/2025/QH15 bãi bỏ Điều 7 Luật 36/2024/QH15.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([amending]))
+
+    assert "amendment_relation_missing" in codes(issues)
+
+
+def test_content_fallback_rejects_quote_naming_wrong_target() -> None:
+    amending = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote="Bãi bỏ Điều 5 của văn bản 100/2019/NĐ-CP.",
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Theo Nghị định 168/2024/NĐ-CP, điểm d khoản 8 Điều 52 bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([amending]))
+
+    assert "amendment_relation_missing" in codes(issues)
+
+
+def test_dated_question_requires_transitional_basis_without_claim_date() -> None:
+    question = (
+        "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "
+        "thì xử lý thế nào?"
+    )
+    claim = make_claim("Áp dụng nghị định mới cho hành vi này.", EV_A)
+    effective_only = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    transitional = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Trường hợp hành vi đã kết thúc trước ngày Nghị định này có "
+                    "hiệu lực thi hành thì áp dụng quy định tại thời điểm thực "
+                    "hiện hành vi để xử phạt."
+                )
+            )
+        ]
+    )
+
+    missing = validate_claims(question, [claim], effective_only)
+    supported = validate_claims(question, [claim], transitional)
+
+    assert "temporal_basis_missing" in codes(missing)
+    assert "temporal_basis_missing" not in codes(supported)
+    assert supported == []
+
+
+def test_non_temporal_question_does_not_force_transitional_basis() -> None:
+    effective_only = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    claim = make_claim("Áp dụng nghị định mới cho hành vi này.", EV_A)
+
+    issues = validate_claims("Câu hỏi chung.", [claim], effective_only)
+
+    assert "temporal_basis_missing" not in codes(issues)
+    assert issues == []
+
+
+def test_validate_claims_optional_question_context_drives_temporal_basis() -> None:
+    question_context = (
+        "Hành vi xảy ra tháng 12/2024 nhưng tháng 1/2025 mới phát hiện "
+        "thì xử lý thế nào?\nXe mô tô"
+    )
+    claim = make_claim("Áp dụng nghị định mới cho hành vi này.", EV_A)
+    effective_only = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Nghị định này có hiệu lực thi hành kể từ ngày 01 tháng 01 "
+                    "năm 2025."
+                )
+            )
+        ]
+    )
+    transitional = FakeSource(
+        [
+            make_evidence(
+                quote=(
+                    "Trường hợp hành vi đã kết thúc trước ngày Nghị định này có "
+                    "hiệu lực thi hành thì áp dụng quy định tại thời điểm thực "
+                    "hiện hành vi để xử phạt."
+                )
+            )
+        ]
+    )
+
+    missing = validate_claims(
+        "Xe mô tô",
+        [claim],
+        effective_only,
+        question_context=question_context,
+    )
+    supported = validate_claims(
+        "Xe mô tô",
+        [claim],
+        transitional,
+        question_context=question_context,
+    )
+    no_context = validate_claims("Xe mô tô", [claim], effective_only)
+
+    assert "temporal_basis_missing" in codes(missing)
+    assert "temporal_basis_missing" not in codes(supported)
+    assert supported == []
+    assert "temporal_basis_missing" not in codes(no_context)
+    assert no_context == []
+
+
 def test_dated_behavior_requires_transitional_basis() -> None:
     effective_only = FakeSource(
         [
