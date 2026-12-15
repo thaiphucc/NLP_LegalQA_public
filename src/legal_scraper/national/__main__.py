@@ -24,6 +24,10 @@ from legal_scraper.national.release import (
     restore_backup,
     verify_backup,
 )
+from legal_scraper.national.reconciliation import (
+    ReconciliationError,
+    load_reference_inventory,
+)
 from legal_scraper.national.review import (
     ReviewError,
     ReviewNotFoundError,
@@ -108,6 +112,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Create an immutable snapshot from current parsed revisions",
     )
     snapshot_parser.add_argument("--coverage-run-id")
+    snapshot_parser.add_argument("--reference-inventory", type=Path)
     snapshot_parser.add_argument("--data-dir", type=Path)
 
     sync_parser = subparsers.add_parser(
@@ -141,6 +146,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Write a coverage report from the catalog ledger",
     )
     coverage_parser.add_argument("--run-id", required=True)
+    coverage_parser.add_argument("--reference-inventory", type=Path)
     coverage_parser.add_argument("--data-dir", type=Path)
     coverage_parser.add_argument("--output", type=Path)
 
@@ -424,20 +430,34 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "coverage":
         try:
+            reference_inventory_data = (
+                load_reference_inventory(args.reference_inventory)
+                if args.reference_inventory
+                else None
+            )
             store = NationalStore(args.data_dir)
-            coverage = build_coverage(args.run_id, store)
+            coverage = build_coverage(
+                args.run_id,
+                store,
+                reference_inventory=reference_inventory_data,
+            )
             output_path = write_coverage(
                 args.run_id,
                 store=store,
                 output_path=args.output,
+                reference_inventory=reference_inventory_data,
             )
-        except (KeyError, LookupError) as exc:
+        except (KeyError, LookupError, ReconciliationError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         _print_json(
             {
                 "run_id": coverage.run_id,
                 "status": coverage.status,
+                "national_completeness": coverage.national_completeness,
                 "coverage_path": str(output_path),
             }
         )
@@ -673,27 +693,65 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if not result["errors"] else 1
 
     if args.command == "snapshot":
+        if args.reference_inventory is not None and not args.coverage_run_id:
+            print(
+                "snapshot --reference-inventory requires --coverage-run-id",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            reference_inventory_data = (
+                load_reference_inventory(args.reference_inventory)
+                if args.reference_inventory
+                else None
+            )
+        except (ReconciliationError, ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         store = NationalStore(args.data_dir)
         coverage_path: str | None = None
+        coverage_national: str | None = None
         try:
+            if args.coverage_run_id and store.get_run(args.coverage_run_id) is None:
+                print(
+                    f"unknown run_id: {args.coverage_run_id}",
+                    file=sys.stderr,
+                )
+                return 2
+            snapshot_id, revision_ids = create_snapshot_from_store(store)
             if args.coverage_run_id:
-                coverage_file = write_coverage(args.coverage_run_id, store=store)
+                coverage_file = write_coverage(
+                    args.coverage_run_id,
+                    store=store,
+                    reference_inventory=reference_inventory_data,
+                    snapshot_id=snapshot_id,
+                    snapshot_revision_ids=revision_ids,
+                )
                 coverage_path = str(coverage_file.relative_to(store.data_dir))
-            snapshot_id, revision_ids = create_snapshot_from_store(
-                store,
-                coverage_path=coverage_path,
-            )
+                store.update_snapshot_status(
+                    snapshot_id,
+                    "pending",
+                    coverage_path=coverage_path,
+                )
+                coverage_payload = json.loads(
+                    coverage_file.read_text(encoding="utf-8")
+                )
+                coverage_national = coverage_payload["national_completeness"]
+        except (ReconciliationError, ValueError, KeyError, LookupError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         except Exception as exc:
             print(str(exc), file=sys.stderr)
             return 1
-        _print_json(
-            {
-                "snapshot_id": snapshot_id,
-                "status": "pending",
-                "revision_count": len(revision_ids),
-                "coverage_path": coverage_path,
-            }
-        )
+        payload: dict[str, Any] = {
+            "snapshot_id": snapshot_id,
+            "status": "pending",
+            "revision_count": len(revision_ids),
+            "coverage_path": coverage_path,
+        }
+        if coverage_national is not None:
+            payload["national_completeness"] = coverage_national
+        _print_json(payload)
         return 0
 
     if args.command == "sync":

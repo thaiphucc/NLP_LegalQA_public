@@ -11,6 +11,10 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from legal_scraper.national.reconciliation import (
+    build_reconciliation_report,
+    load_reference_inventory,
+)
 from legal_scraper.national.source import (
     classify_date_bucket,
     classify_field_bucket,
@@ -81,6 +85,8 @@ class Coverage:
     corpus: CorpusCoverage | None = None
     sync_rounds: list[dict[str, Any]] = field(default_factory=list)
     ratios: dict[str, Any] = field(default_factory=dict)
+    national_ratios: dict[str, Any] | None = None
+    reference_inventory: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -179,11 +185,23 @@ def _ratio_entry(numerator: int, denominator: int, method: str) -> dict[str, Any
     return entry
 
 
-def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
+def build_coverage(
+    run_id: str,
+    store: NationalStore | None = None,
+    *,
+    reference_inventory: Any = None,
+    snapshot_id: str | None = None,
+    snapshot_revision_ids: Any = None,
+) -> Coverage:
     store = store or NationalStore()
     run = store.get_run(run_id)
     if run is None:
         raise KeyError(f"unknown run_id: {run_id}")
+    loaded_inventory = (
+        load_reference_inventory(reference_inventory)
+        if reference_inventory is not None
+        else None
+    )
     partitions = store.list_partitions(run_id)
     records = store.run_source_records(run_id)
     start = date.fromisoformat(run["start_date"])
@@ -380,6 +398,21 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
             "documents_with_reviewed_applicability / resolved_documents",
         ),
     }
+    reference_report: dict[str, Any] | None = None
+    national_completeness = "unknown"
+    national_ratios: dict[str, Any] | None = None
+    if loaded_inventory is not None:
+        reference_report = build_reconciliation_report(
+            store,
+            loaded_inventory,
+            run_id=run_id,
+            snapshot_id=snapshot_id,
+            snapshot_revision_ids=snapshot_revision_ids,
+        )
+        national_completeness = str(
+            reference_report.get("national_completeness") or "unknown"
+        )
+        national_ratios = reference_report.get("national_ratios")
     last_successful_sync = store.latest_successful_sync()
     sync_rounds = [
         {
@@ -398,7 +431,7 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
         status=run["status"],
         reason=run.get("reason"),
         generated_at=datetime.now(timezone.utc).isoformat(),
-        national_completeness="unknown",
+        national_completeness=national_completeness,
         inventory=inventory,
         buckets=CoverageBuckets(
             in_range=buckets["in_range"],
@@ -416,6 +449,8 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
         corpus=corpus,
         sync_rounds=sync_rounds,
         ratios=ratios,
+        national_ratios=national_ratios,
+        reference_inventory=reference_report,
     )
 
 
@@ -424,9 +459,18 @@ def write_coverage(
     *,
     store: NationalStore | None = None,
     output_path: str | Path | None = None,
+    reference_inventory: Any = None,
+    snapshot_id: str | None = None,
+    snapshot_revision_ids: Any = None,
 ) -> Path:
     store = store or NationalStore()
-    coverage = build_coverage(run_id, store)
+    coverage = build_coverage(
+        run_id,
+        store,
+        reference_inventory=reference_inventory,
+        snapshot_id=snapshot_id,
+        snapshot_revision_ids=snapshot_revision_ids,
+    )
     path = (
         Path(output_path)
         if output_path is not None
