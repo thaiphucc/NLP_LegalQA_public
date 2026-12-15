@@ -177,6 +177,13 @@ class _IsolatedGraph:
             environment["NEO4J_TEST_PASSWORD"],
             environment["NEO4J_TEST_DATABASE"],
         )
+        try:
+            self.embedder.create_fulltext_indexes()
+            self.embedder.await_indexes()
+        except Exception:
+            self.embedder.close()
+            self.importer.close()
+            raise
 
     def document_id(self, suffix: str) -> str:
         return f"{self.prefix}_{suffix}"
