@@ -376,6 +376,18 @@ def _summarize(records: list[dict[str, Any]], arm: str) -> dict[str, Any]:
     covered_total = sum(item["covered_evidence_count"] for item in arm_records)
     claims_submitted = sum(item["claims_submitted"] for item in arm_records)
     claims_supported = sum(item["claims_supported"] for item in arm_records)
+    required_cases = (
+        item for item in arm_records if item["required_evidence_count"] > 0
+    )
+    required_case_count = 0
+    full_required_cases = 0
+    answered_full_required_cases = 0
+    for item in required_cases:
+        required_case_count += 1
+        if item["covered_evidence_count"] == item["required_evidence_count"]:
+            full_required_cases += 1
+            if item["status"] == "answered":
+                answered_full_required_cases += 1
     unsafe = 0
     for item in arm_records:
         if item["status"] != "answered":
@@ -397,6 +409,12 @@ def _summarize(records: list[dict[str, Any]], arm: str) -> dict[str, Any]:
         "covered_evidence_total": covered_total,
         "required_evidence_coverage": (
             covered_total / required_total if required_total else None
+        ),
+        "cases_with_required_evidence": required_case_count,
+        "cases_all_required_evidence": full_required_cases,
+        "cases_answered_all_required_evidence": answered_full_required_cases,
+        "all_required_evidence_rate": (
+            full_required_cases / required_case_count if required_case_count else None
         ),
         "claims_submitted": claims_submitted,
         "claims_supported": claims_supported,
@@ -430,8 +448,16 @@ def _summarize_groups(records: list[dict[str, Any]], arm: str) -> dict[str, Any]
         ]
         required_total = sum(item["required_evidence_count"] for item in subset)
         covered_total = sum(item["covered_evidence_count"] for item in subset)
+        required_cases = [
+            item for item in subset if item["required_evidence_count"] > 0
+        ]
         groups[group] = {
             "cases": len(subset),
+            "cases_all_required_evidence": sum(
+                1
+                for item in required_cases
+                if item["covered_evidence_count"] == item["required_evidence_count"]
+            ),
             "answered": sum(1 for item in subset if item["status"] == "answered"),
             "abstained": sum(1 for item in subset if item["status"] == "abstained"),
             "clarification": sum(

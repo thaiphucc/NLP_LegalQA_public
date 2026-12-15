@@ -41,3 +41,40 @@ def test_coverage_handles_empty_and_duplicate_required() -> None:
 
     assert (covered, total) == (2, 2)
     assert eval_research_agent._coverage((), []) == (0, 0)
+
+
+def _record(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "arm": "agent",
+        "group": "direct_definition",
+        "expected_status": "answered",
+        "status": "answered",
+        "error_code": None,
+        "required_evidence_count": 2,
+        "covered_evidence_count": 2,
+        "claims_submitted": 1,
+        "claims_supported": 1,
+        "model_calls": 2,
+        "tool_calls": 1,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "elapsed_ms": 100,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_summary_counts_cases_with_all_required_evidence() -> None:
+    records = [
+        _record(),
+        _record(status="abstained"),
+        _record(required_evidence_count=1, covered_evidence_count=0),
+        _record(required_evidence_count=0, covered_evidence_count=0),
+    ]
+
+    summary = eval_research_agent._summarize(records, "agent")
+
+    assert summary["cases_with_required_evidence"] == 3
+    assert summary["cases_all_required_evidence"] == 2
+    assert summary["cases_answered_all_required_evidence"] == 1
+    assert summary["all_required_evidence_rate"] == 2 / 3

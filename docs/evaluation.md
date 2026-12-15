@@ -65,3 +65,35 @@ LLM answer quality was evaluated with automatic text overlap metrics and an LLM 
 - Removing heuristic filtering reduced retrieval quality most clearly in the ablation tables.
 - The hosted zero-shot and few-shot LLM settings produced stronger judged answer quality than the small fine-tuned local model.
 - The fine-tuned model remains useful as a reproducible local experiment, but the best public-facing QA path is the graph/vector RAG pipeline with a stronger external LLM endpoint.
+
+## Adaptive Research Agent Evaluation (Frozen Set v1)
+
+This section reports the new adaptive research-agent work; it is separate from the original Graph RAG coursework evaluation above. The frozen set, agent loop, verification, and comparison harness are new additions.
+
+### Setup
+
+- **Frozen set:** `qa_dataset/research_agent_freeze_v1.jsonl` — 11 hand-reviewed cases across 9 groups, 9 cases with required evidence (12 exact UIDs total), plus one clarification case and one refusal case. Dataset SHA-256: `0a3a3506c6aa326ba6d7cd770b2fe85e0f2cca008a9ecf50f790f0e2de1be696`.
+- **Corpus/model:** the 12-document parsed snapshot plus amendments (7,689 nodes, 7,557 relationships, 470 amendment records), embedded and reranked locally in isolated Neo4j; `deepseek-v4.1-flash` via OpenCode Go for every arm.
+- **Scoring:** exact required evidence UIDs compared by `::` segments (no substring or parent/child credit); `unsafe answered` means an answer on a case whose expected outcome was clarification/refusal, or an answer missing any required evidence. Reference answers are never passed to the model.
+- **Arms:** legacy retrieval pipeline (reference, no claim verification); one-shot retrieval with the same source, observation cap (24,000 chars), and verification; adaptive agent with default limits (8 tool calls, 12 model calls, 120s total); the same agent with `follow_amendments` disabled.
+- **Artifacts:** `scripts/eval_research_agent.py`, frozen set, and ignored raw output `eval_results/research_agent_comparison.json`. Harness edge cases are covered by `tests/unit/test_eval_research_agent.py`.
+
+### Results
+
+| Arm | Answered | Clarify | Abstained | Errors | Cases with all required evidence | Answered + all required evidence | Required-evidence coverage | Claims supported | Unsafe answered | Avg model / tool calls | Tokens in / out | Latency median / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy pipeline | 11 | 0 | 0 | 0 | 6/9 | 6/9 | 7/12 (58.3%) | n/a | 5/11 | 1.00 / 0.00 | 62,501 / 14,824 | 45.3s / 102.6s |
+| One-shot + verify | 2 | 2 | 7 | 0 | 3/9 | 2/9 | 3/12 (25.0%) | 11/32 (34.4%) | 0/11 | 2.27 / 4.00 | 32,758 / 13,544 | 38.8s / 73.1s |
+| Adaptive agent | 3 | 0 | 3 | 5 | 2/9 | 2/9 | 2/12 (16.7%) | 6/6 (100%) | 1/11 | 4.09 / 2.45 | 325,182 / 23,233 | 109.3s / 120.0s |
+| Agent, no `follow_amendments` | 2 | 0 | 0 | 9 | 1/9 | 1/9 | 1/12 (8.3%) | 4/4 (100%) | 1/11 | 1.64 / 0.55 | 60,221 / 6,161 | 120.0s / 887.3s* |
+
+\* One `agent_no_amendments` timeout recorded 887,340 ms. An immediate isolated reproduction of the same case (`penalty_02`) completed in 144s wall time with `elapsed_ms=120,012`, so the 887s full-run latency is an unreproduced outlier; treat p95 for that arm as provisional. Agent/one-shot claims are verified before being returned, so 100% supported for agent arms means verified claims emitted, not that every attempted claim passed verification. Error rows record zero usage, so average call/token figures include errored cases at zero.
+
+### By group and observed failure modes
+
+- **Full required evidence (legacy / one-shot / agent / no-amendments):** direct definition 1/1/0/0 (2 cases); hierarchy definition 2/2/2/1 (2 cases); penalty multi-reference 0/0/0/0 (2 required UIDs); penalty behavior 1/0/0/0; penalty vehicle 1/0/0/0; penalty other conduct 1/0/0/0; amendment transition 0/0/0/0 (3 required UIDs).
+- **Clarification case:** legacy answered (unsafe), one-shot asked for clarification, both agent arms timed out.
+- **Refusal case:** legacy answered (unsafe), one-shot abstained, adaptive agent abstained, no-amendments arm timed out.
+- **Adaptive agent did not show an improvement on this frozen set:** 5/11 timeouts, 2/12 required-evidence coverage, one unsafe answer (`direct_01`, partial verification missing the exact article UID). The no-amendments arm was worse (9/11 timeouts), so the run does not isolate a graph benefit from timeout/latency effects.
+- **Wasted or losing detours:** `direct_01` used 9 model / 5 tool calls for 0/1 required evidence versus one-shot's 4/4 for 1/1; `hierarchy_02` used 11/5 versus one-shot 6/4 with identical 1/1 coverage and answered status; `penalty_01..04` and `clarify_01` ended in timeout instead of answering or clarifying.
+- **Comparison limitation:** the legacy pipeline answers every case and has no structured claim verification, while one-shot/agent use hard verification and strict observation/time budgets. The 11-case single run and stochastic provider/verifier outputs mean these are measured results, not proof of a general improvement or regression.
