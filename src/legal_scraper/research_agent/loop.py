@@ -34,6 +34,7 @@ from legal_scraper.research_agent.evidence import (
     ValidationIssue,
     VerificationFormatError,
     parse_verification_response,
+    temporal_snippets,
     validate_claims,
 )
 from legal_scraper.research_agent.graph_tools import (
@@ -343,55 +344,82 @@ def _validate_history(history: object) -> list[dict[str, str]]:
 
 
 def _build_question_context(history: list[dict[str, str]], question: str) -> str:
-    """Return bounded user-only context: original plus last 2 user messages.
+    """Return bounded user-only context with dated facts preserved.
 
-    Context includes the earliest user message and the most recent user
-    messages (always including the current question), capped at 4000 chars.
+    Context includes the earliest user message, recent user messages, the
+    current question, and temporal snippets extracted from prior user turns,
+    capped at 4000 chars. Assistant/tool text is never included.
     """
 
     user_messages = [item["content"] for item in history if item["role"] == "user"]
     user_messages.append(question)
-    total = len(user_messages)
-    recent_start = max(0, total - _QUESTION_CONTEXT_MAX_USER_MESSAGES)
-    selected_indices = sorted({0, *range(recent_start, total)})
+    prior_messages = user_messages[:-1]
+    recent_start = max(0, len(user_messages) - _QUESTION_CONTEXT_MAX_USER_MESSAGES)
+    selected_indices = sorted({0, *range(recent_start, len(user_messages))})
     selected = [user_messages[index] for index in selected_indices]
     context = "\n".join(selected)
     if len(context) <= _QUESTION_CONTEXT_MAX_CHARS:
-        return context
-    current_index = selected_indices[-1]
-    current = user_messages[current_index]
+        extras = [
+            snippet
+            for snippet in _prior_temporal_snippets(prior_messages)
+            if snippet not in context
+        ]
+        if not extras:
+            return context
+        combined = "\n".join([context, *extras])
+        if len(combined) <= _QUESTION_CONTEXT_MAX_CHARS:
+            return combined
+    current = user_messages[-1]
     if len(selected_indices) == 1:
         return current[:_QUESTION_CONTEXT_MAX_CHARS]
-    first_index = selected_indices[0]
-    first = user_messages[first_index]
-    earliest_cap = max(1, _QUESTION_CONTEXT_MAX_CHARS // 3)
-    first_part = first[:earliest_cap]
-    remaining_for_current = _QUESTION_CONTEXT_MAX_CHARS - len(first_part) - 1
+    first = user_messages[selected_indices[0]]
+    cap = _QUESTION_CONTEXT_MAX_CHARS
+    earliest_cap = max(1, cap // 3)
+    prior_limit = max(1, cap // 2)
+    prefix = first[:earliest_cap]
+    snippets = [
+        snippet
+        for snippet in _prior_temporal_snippets(prior_messages)
+        if snippet not in prefix
+    ]
+    snippets_text = "\n".join(dict.fromkeys(snippets))
+    if len(snippets_text) > prior_limit:
+        snippets_text = snippets_text[:prior_limit]
+    available_for_prefix = prior_limit - (
+        len(snippets_text) + 1 if snippets_text else 0
+    )
+    if available_for_prefix <= 0:
+        prefix = ""
+    else:
+        prefix = first[: min(earliest_cap, available_for_prefix)]
+    prior_parts = [part for part in (prefix, snippets_text) if part]
+    prior_text = "\n".join(prior_parts)
+    remaining_for_current = cap - (len(prior_text) + 1 if prior_text else 0)
+    if remaining_for_current < 1:
+        prior_text = prior_text[: max(0, cap - 2)]
+        remaining_for_current = cap - (len(prior_text) + 1 if prior_text else 0)
     if len(current) <= remaining_for_current:
         current_part = current
         spare = remaining_for_current - len(current)
-        if spare > 0 and len(first) > len(first_part):
-            first_part = first[: len(first_part) + spare]
+        if spare > 0 and not snippets_text and prefix and len(first) > len(prefix):
+            prefix = first[: len(prefix) + min(spare, len(first) - len(prefix))]
+            prior_text = prefix
     else:
         current_part = current[: max(0, remaining_for_current)]
-    kept: dict[int, str] = {
-        first_index: first_part,
-        current_index: current_part,
-    }
-    used = len("\n".join(kept[index] for index in sorted(kept)))
-    for index in reversed(selected_indices[1:-1]):
-        if index == current_index or index in kept:
-            continue
-        message = user_messages[index]
-        if used + 1 + len(message) > _QUESTION_CONTEXT_MAX_CHARS:
-            continue
-        kept[index] = message
-        used += 1 + len(message)
-    ordered = [kept[index] for index in sorted(kept)]
-    bounded = "\n".join(ordered)
-    if len(bounded) > _QUESTION_CONTEXT_MAX_CHARS:
-        return bounded[:_QUESTION_CONTEXT_MAX_CHARS]
+    parts = [part for part in (prior_text, current_part) if part]
+    bounded = "\n".join(parts)
+    if len(bounded) > cap:
+        return bounded[:cap]
     return bounded
+
+
+def _prior_temporal_snippets(prior_messages: list[str]) -> list[str]:
+    snippets: list[str] = []
+    for message in prior_messages:
+        for snippet in temporal_snippets(message):
+            if snippet not in snippets:
+                snippets.append(snippet)
+    return snippets
 
 
 def _resolve_session_id(session_id: object) -> str:

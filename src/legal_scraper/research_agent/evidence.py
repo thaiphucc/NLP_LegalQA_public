@@ -142,7 +142,19 @@ _BEHAVIOR_CONCLUSION_TERMS = (
     "vi phạm",
 )
 _CLAIM_BOUNDARY_RE = re.compile(r"[;\r\n]+|(?<=[.!?])\s+")
-_EVIDENCE_SEGMENT_RE = re.compile(r"[;\r\n]+|(?<=[.!?])\s+")
+_EVIDENCE_SEGMENT_RE = re.compile(
+    r"[;\r\n]+|(?<=[.!?])\s+|,\s*|\b(?:nhưng|tuy\s+nhiên|song)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_CONTEXT_SNIPPET_RE = re.compile(
+    r"[;\r\n]+|(?<=[.!?])\s+|,\s+",
+    re.IGNORECASE | re.UNICODE,
+)
+_NEGATED_AMENDMENT_PREFIX_RE = re.compile(
+    r"(?:^|[\s,;:])(?:không\s+phải|không|chưa|chẳng)\s+"
+    r"(?:(?:bị|được)\s+)?$",
+    re.IGNORECASE | re.UNICODE,
+)
 _CLAIM_COMMA_SPLIT_RE = re.compile(r",\s+")
 _CLAIM_COORDINATION_SPLIT_RE = re.compile(
     r"\b(?:trong\s+khi|và|nhưng|còn)\b",
@@ -614,6 +626,80 @@ def _relation_type_matches(claim_norm: str, relation_type: str) -> bool:
     return bool(checks) and all(checks)
 
 
+def _has_positive_amendment_term(claim_norm: str, segment_norm: str) -> bool:
+    """Require each claimed amendment group to appear un-negated in this clause."""
+    active_groups = [
+        group
+        for group in _AMENDMENT_TYPE_GROUPS
+        if any(term in claim_norm for term in group)
+    ]
+    if not active_groups:
+        return False
+    for group in active_groups:
+        occurrences = [
+            match.start()
+            for term in group
+            for match in re.finditer(re.escape(term), segment_norm)
+        ]
+        if not occurrences:
+            return False
+        if any(
+            _NEGATED_AMENDMENT_PREFIX_RE.search(segment_norm[:start])
+            for start in occurrences
+        ):
+            return False
+    return True
+
+
+_SNIPPET_MAX_CHARS = 800
+_TRANSITION_PATTERNS = tuple(
+    re.compile(
+        r"\b" + r"\s+".join(re.escape(word) for word in term.split()) + r"\b",
+        re.IGNORECASE | re.UNICODE,
+    )
+    for term in _TRANSITION_TERMS
+)
+_DATE_PATTERNS = (_ISO_DATE_RE, _NUMERIC_DATE_RE, _WORD_DATE_RE, _MONTH_YEAR_RE)
+
+
+def _temporal_match_span(text: str) -> tuple[int, int] | None:
+    spans: list[tuple[int, int]] = []
+    for pattern in (*_DATE_PATTERNS, *_TRANSITION_PATTERNS):
+        match = pattern.search(text)
+        if match is not None:
+            spans.append(match.span())
+    if not spans:
+        return None
+    return min(spans, key=lambda span: span[0])
+
+
+def temporal_snippets(text: str) -> list[str]:
+    """Return sentence/clause snippets containing dates or transition terms."""
+    snippets: list[str] = []
+    for part in _CONTEXT_SNIPPET_RE.split(text):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        normalized = _normalize_text(cleaned)
+        if not (
+            _extract_dates(cleaned)
+            or any(term in normalized for term in _TRANSITION_TERMS)
+        ):
+            continue
+        if len(cleaned) > _SNIPPET_MAX_CHARS:
+            span = _temporal_match_span(cleaned)
+            if span is not None:
+                half = _SNIPPET_MAX_CHARS // 2
+                start = max(0, span[0] - half)
+                end = min(len(cleaned), start + _SNIPPET_MAX_CHARS)
+                start = max(0, end - _SNIPPET_MAX_CHARS)
+                cleaned = cleaned[start:end].strip()
+                if not cleaned:
+                    continue
+        snippets.append(cleaned)
+    return snippets
+
+
 def _relation_amended_matches_mention(
     relation: AmendmentRelation, mention: _LocatorMention
 ) -> bool:
@@ -688,7 +774,7 @@ def _content_amendment_bindings(
             if not segment:
                 continue
             segment_norm = _normalize_text(segment)
-            if not _relation_type_matches(claim_norm, segment_norm):
+            if not _has_positive_amendment_term(claim_norm, segment_norm):
                 continue
             relevant_quote_mentions.extend(_extract_locator_mentions(segment))
         if not relevant_quote_mentions:
@@ -1162,5 +1248,6 @@ __all__ = [
     "Verdict",
     "VerificationFormatError",
     "parse_verification_response",
+    "temporal_snippets",
     "validate_claims",
 ]

@@ -1273,6 +1273,53 @@ def test_content_fallback_rejects_term_and_target_in_different_segments(
     assert "amendment_relation_missing" in codes(issues)
 
 
+@pytest.mark.parametrize("separator", [" nhưng ", ", "])
+def test_content_fallback_rejects_negated_amendment_target(
+    separator: str,
+) -> None:
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote=(
+            "Bãi bỏ Điều 5 Nghị định 100/2019/NĐ-CP"
+            f"{separator}không bãi bỏ Điều 6 Nghị định 100/2019/NĐ-CP"
+        ),
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Theo Nghị định 168/2024/NĐ-CP, điểm d khoản 8 Điều 52 bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source]))
+
+    assert "amendment_relation_missing" in codes(issues)
+
+
+def test_content_fallback_allows_positive_repeal_after_contrast() -> None:
+    source = make_evidence(
+        EV_A,
+        uid=AMEND_UID,
+        label="Point",
+        quote=(
+            "Bãi bỏ Điều 5 Nghị định 100/2019/NĐ-CP nhưng bãi bỏ "
+            "Điều 6 Nghị định 100/2019/NĐ-CP"
+        ),
+        document_number="168/2024/NĐ-CP",
+    )
+    claim = make_claim(
+        "Theo Nghị định 168/2024/NĐ-CP, điểm d khoản 8 Điều 52 bãi bỏ "
+        "Điều 6 Nghị định 100/2019/NĐ-CP.",
+        EV_A,
+    )
+
+    issues = validate_claims("Câu hỏi.", [claim], FakeSource([source]))
+
+    assert issues == []
+
+
 def test_content_fallback_rejects_quote_missing_claim_target_document() -> None:
     source = make_evidence(
         EV_A,
