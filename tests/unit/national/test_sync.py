@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -738,6 +739,215 @@ def test_sitemap_supplements_record_late_posted_ids_separately(tmp_path: Path) -
     assert record["field_bucket"] == "unclassified"
     assert store.run_discovery_counts(run_id)["sitemap"] == 1
     assert store.run_source_ids(run_id) == []
+    report = portal.last_sitemap_report
+    assert report["unique_ids"] == 1
+    assert report["duplicate_ids"] == 1
+    assert report["new_ids"] == 1
+
+
+def test_scan_sitemap_supplements_reports_files_new_existing_and_truncation(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    run_id = store.create_run(
+        "phapluat.gov.vn",
+        date(2026, 12, 10),
+        date(2026, 12, 15),
+        {},
+        now=now,
+    )
+    ingest_supplemental_records(
+        store,
+        [
+            SourceRecord(
+                source="phapluat.gov.vn",
+                source_id="existing-doc",
+                document_number=None,
+                issue_date=None,
+                title="",
+                raw={},
+            )
+        ],
+        discovery_kind="sitemap",
+        now=now,
+    )
+    portal = FakePortal({})
+    portal.sitemap_ids = lambda: ["new-doc", "existing-doc", "new-doc"]
+    portal.last_sitemap_report = {
+        "files_fetched": 2,
+        "duplicate_id_count": 1,
+        "truncated": True,
+        "partial": True,
+        "stop_reason": "id_limit",
+        "skipped_counts": {"depth_limit": 1},
+    }
+    count = scan_sitemap_supplements(store, portal, run_id=run_id, now=now)
+    assert count == 2
+    report = portal.last_sitemap_report
+    assert report["files_fetched"] == 2
+    assert report["new_ids"] == 1
+    assert report["existing_ids"] == 1
+    assert report["duplicate_ids"] == 2
+    assert report["truncated"] is True
+    assert report["partial"] is True
+    assert report["stop_reason"] == "id_limit"
+    assert report["skipped_counts"] == {"depth_limit": 1}
+    assert report["run_id"] == run_id
+    assert store.run_discovery_counts(run_id)["sitemap"] == 2
+    assert store.get_sync_state("pending_fetch") in (None, [])
+
+
+def test_run_sync_plan_runs_sitemap_after_seed_inventory_and_pending_fetch(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    run_id = store.create_run(
+        "phapluat.gov.vn",
+        date(2026, 12, 8),
+        date(2026, 12, 15),
+        {},
+        now=now,
+    )
+    ingest_supplemental_records(
+        store,
+        [
+            SourceRecord(
+                source="phapluat.gov.vn",
+                source_id="pending-doc",
+                document_number=None,
+                issue_date=None,
+                title="",
+                raw={},
+            )
+        ],
+        discovery_kind="search",
+        run_id=run_id,
+        now=now,
+    )
+    store.set_sync_state("pending_fetch", ["pending-doc"], now=now)
+    portal = FakePortal({})
+    events: list[str] = []
+
+    def fake_inventory(start, end, *, resume, portal, store, now=None):
+        events.append("inventory")
+        return {
+            "status": "completed",
+            "run_id": run_id,
+            "inventory": {"unique_source_ids": 1},
+        }
+
+    def fake_fetch(store_arg, portal_arg, source_ids, *, now=None, only_pending=False, limit=None):
+        ids = [str(item) for item in source_ids]
+        events.append(f"fetch:{','.join(ids)}")
+        return SyncBatchReport(checked=len(ids), changed=0, unchanged=len(ids), parsed=0)
+
+    def sitemap_scan() -> list[str]:
+        events.append("sitemap")
+        return ["sitemap-late-doc"]
+
+    portal.sitemap_ids = sitemap_scan
+    plan = SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(
+            SyncTask(
+                task_id="recent:2026-12-08:2026-12-15",
+                kind="recent",
+                start=date(2026, 12, 8),
+                end=date(2026, 12, 15),
+                reason="recent_overlap_rescan",
+            ),
+        ),
+        recent_window=(date(2026, 12, 8), date(2026, 12, 15)),
+        history_cursor=date(2026, 12, 16),
+        rotation_index=0,
+    )
+    report = run_sync_plan(
+        store,
+        plan,
+        portal=portal,
+        now=now,
+        inventory_runner=fake_inventory,
+        fetch_runner=fake_fetch,
+        central_seeds=[
+            {
+                "source_id": "seed-doc",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+            }
+        ],
+    )
+    assert report.status == "completed"
+    assert events[0] == "fetch:seed-doc"
+    assert events.index("inventory") < events.index("sitemap")
+    pending_events = [
+        index
+        for index, item in enumerate(events)
+        if index > events.index("inventory")
+        and item.startswith("fetch:")
+        and "pending-doc" in item
+    ]
+    assert pending_events and pending_events[0] < events.index("sitemap")
+    recent_task = next(task for task in report.tasks if task["kind"] == "recent")
+    assert recent_task["sitemap_ids"] == 1
+    assert recent_task["sitemap_report"]["run_id"] == run_id
+    coverage_path = store.runs_dir / run_id / "coverage.json"
+    coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
+    assert coverage["discoveries"]["sitemap"] == 1
+
+
+def test_run_sync_plan_blocks_when_sitemap_scan_is_blocked(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    run_id = store.create_run(
+        "phapluat.gov.vn",
+        date(2026, 12, 8),
+        date(2026, 12, 15),
+        {},
+        now=now,
+    )
+    portal = FakePortal({})
+
+    def blocked_sitemap() -> list[str]:
+        raise SourceBlockedError("captcha")
+
+    portal.sitemap_ids = blocked_sitemap
+
+    def fake_inventory(start, end, *, resume, portal, store, now=None):
+        return {
+            "status": "completed",
+            "run_id": run_id,
+            "inventory": {"unique_source_ids": 1},
+        }
+
+    plan = SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(
+            SyncTask(
+                task_id="recent:2026-12-08:2026-12-15",
+                kind="recent",
+                start=date(2026, 12, 8),
+                end=date(2026, 12, 15),
+                reason="recent_overlap_rescan",
+            ),
+        ),
+        recent_window=(date(2026, 12, 8), date(2026, 12, 15)),
+        history_cursor=date(2026, 12, 16),
+        rotation_index=0,
+    )
+    report = run_sync_plan(
+        store,
+        plan,
+        portal=portal,
+        now=now,
+        inventory_runner=fake_inventory,
+        publish_enabled=True,
+    )
+    assert report.status == "blocked"
+    assert any(error.get("task_id") == "sitemap" for error in report.errors)
+    assert report.publish is not None and report.publish["status"] == "skipped"
+    assert report.last_successful_sync is None
 
 
 def test_coverage_without_documents_marks_ratios_unavailable(tmp_path: Path) -> None:

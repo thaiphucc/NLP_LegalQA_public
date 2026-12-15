@@ -1528,6 +1528,32 @@ class NationalStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def discovery_source_ids(
+        self,
+        *,
+        source: str | None = None,
+        discovery_kind: str | None = None,
+        run_id: str | None = None,
+    ) -> set[str]:
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if source is not None:
+            clauses.append("source = ?")
+            parameters.append(source)
+        if discovery_kind is not None:
+            clauses.append("discovery_kind = ?")
+            parameters.append(discovery_kind)
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            parameters.append(run_id)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"SELECT DISTINCT source_id FROM discoveries{where}",
+                parameters,
+            ).fetchall()
+        return {str(row["source_id"]) for row in rows}
+
     def run_discovery_counts(self, run_id: str) -> dict[str, int]:
         with self._connect() as connection:
             rows = connection.execute(

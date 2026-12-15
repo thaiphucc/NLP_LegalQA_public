@@ -1226,15 +1226,59 @@ def scan_sitemap_supplements(
     now: datetime | None = None,
 ) -> int:
     """Record sitemap IDs separately so late-posted or old documents are not date-filtered out."""
-    ids = portal.sitemap_ids()
-    return ingest_supplemental_ids(
+    source = portal.config.name
+    raw_ids = list(portal.sitemap_ids())
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    scan_duplicates = 0
+    for raw_id in raw_ids:
+        cleaned = str(raw_id).strip()
+        if not cleaned:
+            continue
+        if cleaned in seen:
+            scan_duplicates += 1
+            continue
+        seen.add(cleaned)
+        unique_ids.append(cleaned)
+    existing_sitemap_ids = store.discovery_source_ids(
+        source=source,
+        discovery_kind="sitemap",
+    )
+    new_ids = [item for item in unique_ids if item not in existing_sitemap_ids]
+    existing_ids = [item for item in unique_ids if item in existing_sitemap_ids]
+    ingested = ingest_supplemental_ids(
         store,
-        source=portal.config.name,
-        ids=ids,
+        source=source,
+        ids=unique_ids,
         discovery_kind="sitemap",
         run_id=run_id,
         now=now,
     )
+    crawl_report = getattr(portal, "last_sitemap_report", None)
+    report: dict[str, Any] = (
+        dict(crawl_report) if isinstance(crawl_report, Mapping) else {}
+    )
+    crawl_duplicates = int(report.get("duplicate_id_count", 0) or 0)
+    report.update(
+        {
+            "run_id": run_id,
+            "source": source,
+            "unique_ids": len(unique_ids),
+            "new_ids": len(new_ids),
+            "existing_ids": len(existing_ids),
+            "duplicate_ids": scan_duplicates + crawl_duplicates,
+            "ingested": ingested,
+            "files_fetched": int(report.get("files_fetched", 0) or 0),
+            "total_bytes": int(report.get("total_bytes", 0) or 0),
+            "truncated": bool(report.get("truncated", False)),
+            "partial": bool(report.get("partial", False)),
+            "stop_reason": report.get("stop_reason"),
+            "skipped_counts": dict(report.get("skipped_counts", {}) or {}),
+            "skipped": list(report.get("skipped", []) or []),
+        }
+    )
+    portal.last_sitemap_report = report
+    return ingested
 
 
 def run_sync_plan(
@@ -1286,6 +1330,7 @@ def run_sync_plan(
     publish_summary: dict[str, Any] | None = None
     resolved_snapshot_id: str | None = None
     inventory_run_ids: list[str] = []
+    sitemap_targets: list[tuple[str, dict[str, Any]]] = []
     stop_heartbeat = threading.Event()
     lease_errors: list[BaseException] = []
     heartbeat_thread: threading.Thread | None = None
@@ -1418,32 +1463,17 @@ def run_sync_plan(
                     now=now,
                 )
                 summary = _coverage_summary(coverage)
-                sitemap_count = 0
-                if summary["status"] == "completed" and task.kind == "recent":
-                    if sitemap_scanner is not None:
-                        sitemap_count = int(
-                            sitemap_scanner(
-                                store,
-                                portal,
-                                run_id=summary["run_id"],
-                                now=now,
-                            )
-                        )
-                    elif callable(getattr(portal, "sitemap_ids", None)):
-                        sitemap_count = scan_sitemap_supplements(
-                            store,
-                            portal,
-                            run_id=summary["run_id"],
-                            now=now,
-                        )
                 task_report: dict[str, Any] = {
                     "task_id": task.task_id,
                     "kind": task.kind,
                     "status": summary["status"],
                     "run_id": summary["run_id"],
                     "unique_source_ids": summary["unique_source_ids"],
-                    "sitemap_ids": sitemap_count,
+                    "sitemap_ids": 0,
                 }
+                if summary["status"] == "completed" and task.kind == "recent":
+                    if summary.get("run_id"):
+                        sitemap_targets.append((str(summary["run_id"]), task_report))
                 if (
                     fetch_runner is not None
                     and summary["status"] == "completed"
@@ -1568,6 +1598,87 @@ def run_sync_plan(
                 errors.extend(batch.errors)
                 rotation = int(store.get_sync_state("rotation_index") or 0)
                 store.set_sync_state("rotation_index", rotation + 1, now=now)
+        if not blocked and sitemap_targets:
+            for run_id_value, task_report in sitemap_targets:
+                if sitemap_scanner is None and not callable(
+                    getattr(portal, "sitemap_ids", None)
+                ):
+                    continue
+                if lease_errors:
+                    raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
+                store.renew_sync_writer(
+                    writer_id,
+                    now=_now_utc(now),
+                    lease_seconds=lease_seconds,
+                )
+                sitemap_count = 0
+                try:
+                    if sitemap_scanner is not None:
+                        sitemap_count = int(
+                            sitemap_scanner(
+                                store,
+                                portal,
+                                run_id=run_id_value,
+                                now=now,
+                            )
+                        )
+                    else:
+                        sitemap_count = scan_sitemap_supplements(
+                            store,
+                            portal,
+                            run_id=run_id_value,
+                            now=now,
+                        )
+                except SourceBlockedError as exc:
+                    blocked = True
+                    sitemap_report = getattr(portal, "last_sitemap_report", None)
+                    task_report["sitemap_ids"] = 0
+                    task_report["sitemap_status"] = "blocked"
+                    task_report["sitemap_report"] = (
+                        dict(sitemap_report)
+                        if isinstance(sitemap_report, Mapping)
+                        else None
+                    )
+                    errors.append(
+                        {
+                            "task_id": "sitemap",
+                            "run_id": run_id_value,
+                            "status": "blocked",
+                            "reason": exc.reason,
+                        }
+                    )
+                    task_reports.append(
+                        {
+                            "task_id": "sitemap",
+                            "kind": "sitemap",
+                            "run_id": run_id_value,
+                            "status": "blocked",
+                            "reason": exc.reason,
+                        }
+                    )
+                    break
+                task_report["sitemap_ids"] = sitemap_count
+                sitemap_report = getattr(portal, "last_sitemap_report", None)
+                if isinstance(sitemap_report, Mapping):
+                    report_copy = dict(sitemap_report)
+                    task_report["sitemap_report"] = report_copy
+                    if report_copy.get("partial"):
+                        warnings.append(
+                            {
+                                "kind": "sitemap_partial",
+                                "run_id": run_id_value,
+                                "stop_reason": report_copy.get("stop_reason"),
+                                "skipped_counts": report_copy.get("skipped_counts", {}),
+                            }
+                        )
+                    if report_copy.get("truncated"):
+                        warnings.append(
+                            {
+                                "kind": "sitemap_truncated",
+                                "run_id": run_id_value,
+                                "stop_reason": report_copy.get("stop_reason"),
+                            }
+                        )
         latest_coverage_path: str | None = None
         for run_id_value in inventory_run_ids:
             coverage_path = write_coverage(run_id_value, store=store)

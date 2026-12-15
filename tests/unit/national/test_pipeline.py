@@ -450,6 +450,53 @@ def test_sitemap_supplemental_ids_do_not_trigger_auto_fetch_queue(tmp_path: Path
     assert store.get_sync_state("pending_fetch") in (None, [])
 
 
+def test_sitemap_runs_after_seed_inventory_and_pending_fetch_with_real_portal(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = SearchAndDetailTransport(["recent-1"])
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    report = run_sync_pipeline(
+        store,
+        _recent_plan(now),
+        portal=portal,
+        central_seeds=[
+            {
+                "source_id": "seed-central",
+                "document_number": "37/2024/QH15",
+                "doc_type": "Luật",
+            }
+        ],
+        publish_enabled=False,
+        now=now,
+    )
+    assert report.status == "completed"
+    urls = [call["url"] for call in transport.calls]
+    sitemap_indexes = [index for index, url in enumerate(urls) if url.endswith("/sitemap.xml")]
+    assert len(sitemap_indexes) == 1
+    sitemap_index = sitemap_indexes[0]
+    assert sitemap_index > max(
+        index for index, url in enumerate(urls) if "/api/legal-documents" in url
+    )
+    assert any(
+        call["url"].endswith("/api/legal-documents/detail")
+        and call["params"]["docGUId"] == "recent-1"
+        for call in transport.calls[:sitemap_index]
+    )
+    recent_task = next(task for task in report.tasks if task["kind"] == "recent")
+    assert recent_task["sitemap_ids"] == 1
+    assert recent_task["sitemap_report"]["files_fetched"] == 1
+    assert recent_task["sitemap_report"]["new_ids"] == 1
+    run_id = recent_task["run_id"]
+    coverage = json.loads(
+        (store.runs_dir / str(run_id) / "coverage.json").read_text(encoding="utf-8")
+    )
+    assert coverage["discoveries"]["sitemap"] == 1
+    assert store.run_discovery_counts(str(run_id))["sitemap"] == 1
+    assert store.run_source_ids(str(run_id)) == ["recent-1"]
+
+
 class RangeSearchTransport(SearchAndDetailTransport):
     def __init__(
         self,

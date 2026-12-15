@@ -27,6 +27,7 @@ from legal_scraper.national.source import (
     SourceConfig,
     SourceRecord,
     SourceRequestError,
+    OfflineResponseMissingError,
     parse_sitemap_ids,
 )
 from legal_scraper.national.store import NationalStore
@@ -959,3 +960,412 @@ def test_offline_transport_matches_requested_date_and_page(tmp_path: Path) -> No
 
     assert [record.source_id for record in page.records] == ["offline-1"]
     assert page.reported_total == 1
+
+
+SITEMAP_ROOT_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://phapluat.gov.vn/legal-1.xml</loc></sitemap>
+  <sitemap><loc>https://phapluat.gov.vn/legal-2.xml</loc></sitemap>
+</sitemapindex>
+"""
+
+
+def _urlset_xml(entries: list[str]) -> str:
+    locations = "".join(f"<url><loc>{entry}</loc></url>" for entry in entries)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"{locations}</urlset>"
+    )
+
+
+SITEMAP_CHILDREN: dict[str, str] = {
+    "https://phapluat.gov.vn/legal-1.xml": _urlset_xml(
+        [
+            "https://phapluat.gov.vn/legal-documents/172475",
+            "https://phapluat.gov.vn/legal-documents/172475",
+            "https://phapluat.gov.vn/api/legal-documents/detail?docGUId=abc-123",
+        ]
+    ),
+    "https://phapluat.gov.vn/legal-2.xml": _urlset_xml(
+        [
+            "https://phapluat.gov.vn/download/evil-host",
+            "https://evil.example.com/legal-documents/999",
+            "https://phapluat.gov.vn/legal-documents/%2e%2e",
+            "https://phapluat.gov.vn/api/legal-documents/download?docGUId=abc-123",
+        ]
+    ),
+}
+
+
+def _offline_sitemap_config() -> SourceConfig:
+    return SourceConfig(
+        sitemap_child_paths=frozenset({"/legal-1.xml", "/legal-2.xml"}),
+    )
+
+
+def test_portal_crawls_sitemap_index_and_deduplicates_ids_before_writes() -> None:
+    entries: list[dict[str, Any]] = [
+        {"kind": "sitemap", "url": "https://phapluat.gov.vn/sitemap.xml", "body": SITEMAP_ROOT_XML}
+    ]
+    entries.extend(
+        {"kind": "sitemap", "url": url, "body": body}
+        for url, body in SITEMAP_CHILDREN.items()
+    )
+    transport = OfflineTransport(entries)
+    portal = Portal(_offline_sitemap_config(), transport=transport)
+
+    ids = portal.sitemap_ids()
+
+    assert ids == ["172475", "abc-123"]
+    report = portal.last_sitemap_report
+    assert report is not None
+    assert report["status"] == "completed"
+    assert report["files_fetched"] == 3
+    assert report["unique_ids"] == 2
+    assert report["duplicate_id_count"] == 1
+    assert report["partial"] is False
+    skipped_reasons = report["skipped_counts"]
+    assert skipped_reasons.get("host_not_allowed") == 1
+    assert skipped_reasons.get("path_not_allowed") >= 2
+
+
+def test_portal_sitemap_crawler_stops_on_limits() -> None:
+    urls = [f"https://phapluat.gov.vn/legal-{index}.xml" for index in range(1, 12)]
+    config = SourceConfig(
+        sitemap_child_paths=frozenset({path.replace("https://phapluat.gov.vn", "") for path in urls}),
+        sitemap_max_files=3,
+        sitemap_max_depth=1,
+        sitemap_max_ids=1,
+    )
+    root = '<?xml version="1.0"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+    root += "".join(
+        f"<sitemap><loc>https://phapluat.gov.vn{path}</loc></sitemap>"
+        for path in sorted(config.sitemap_child_paths)
+    )
+    root += "</sitemapindex>"
+    entries: list[dict[str, Any]] = [
+        {"kind": "sitemap", "url": "https://phapluat.gov.vn/sitemap.xml", "body": root}
+    ]
+    for url in urls:
+        entries.append(
+            {
+                "kind": "sitemap",
+                "url": url,
+                "body": _urlset_xml(
+                    [
+                        f"https://phapluat.gov.vn/legal-documents/doc-{index:02d}"
+                        for index in range(1, 6)
+                    ]
+                ),
+            }
+        )
+    transport = OfflineTransport(entries)
+    portal = Portal(config, transport=transport)
+
+    ids = portal.sitemap_ids()
+
+    assert len(ids) == 1
+    assert ids == ["doc-01"]
+    report = portal.last_sitemap_report
+    assert report["files_fetched"] <= 3
+    assert report["truncated"] is True
+    assert report["partial"] is True
+    assert report["stop_reason"] in {"file_limit", "id_limit", "depth_limit"}
+
+
+def test_portal_sitemap_skips_unauthorized_children_without_requests() -> None:
+    transport = OfflineTransport(
+        [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "body": SITEMAP_ROOT_XML,
+            },
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/legal-1.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/auth-child"]
+                ),
+            },
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/legal-2.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/unauth-child"]
+                ),
+            },
+        ]
+    )
+    config = SourceConfig(
+        sitemap_child_paths=frozenset({"/legal-1.xml", "/legal-2.xml"})
+    )
+    portal = Portal(
+        config,
+        live=True,
+        authorization=_authorization(
+            allowed_paths=frozenset({"/sitemap.xml", "/legal-1.xml"})
+        ),
+        transport=transport,
+    )
+
+    ids = portal.sitemap_ids()
+
+    assert ids == ["auth-child"]
+    report = portal.last_sitemap_report
+    assert report["files_fetched"] == 2
+    assert report["partial"] is True
+    assert report["skipped_counts"].get("not_authorized") == 1
+    assert report["stop_reason"] is None
+
+
+def test_portal_sitemap_blocks_real_quota_and_captcha_failures() -> None:
+    transport = OfflineTransport(
+        [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "status": 429,
+            }
+        ]
+    )
+    portal = Portal(SourceConfig(max_retries=0), transport=transport)
+    with pytest.raises(SourceBlockedError) as excinfo:
+        portal.sitemap_ids()
+    assert excinfo.value.reason == "http_429"
+    assert portal.last_sitemap_report["status"] == "blocked"
+
+    transport = OfflineTransport(
+        [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "status": 200,
+                "body": "Captcha check",
+            }
+        ]
+    )
+    portal = Portal(SourceConfig(), transport=transport)
+    with pytest.raises(SourceBlockedError) as excinfo:
+        portal.sitemap_ids()
+    assert excinfo.value.reason == "captcha"
+
+
+def test_offline_transport_replays_sitemap_files_by_url(tmp_path: Path) -> None:
+    export = {
+        "responses": [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "body": SITEMAP_ROOT_XML,
+            },
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/legal-1.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/172475"]
+                ),
+            },
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/legal-2.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/abc-123"]
+                ),
+            },
+        ]
+    }
+    export_path = tmp_path / "offline_sitemap.json"
+    export_path.write_text(json.dumps(export), encoding="utf-8")
+    transport = OfflineTransport.from_file(export_path)
+    portal = Portal(_offline_sitemap_config(), transport=transport)
+
+    assert portal.sitemap_ids() == ["172475", "abc-123"]
+
+    missing_path = tmp_path / "missing_sitemap.json"
+    missing_path.write_text(
+        json.dumps(
+            {
+                "responses": [
+                    {
+                        "kind": "sitemap",
+                        "url": "https://phapluat.gov.vn/sitemap.xml",
+                        "body": SITEMAP_ROOT_XML,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    transport = OfflineTransport.from_file(missing_path)
+    portal = Portal(_offline_sitemap_config(), transport=transport)
+    with pytest.raises(OfflineResponseMissingError):
+        portal.sitemap_ids()
+
+
+def test_parse_sitemap_ids_rejects_index_roots_and_malformed_xml() -> None:
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://phapluat.gov.vn/legal-documents/172475</loc></url>"
+        "</urlset>"
+    )
+    assert parse_sitemap_ids(xml, allowed_host="phapluat.gov.vn") == ["172475"]
+
+    with pytest.raises(SchemaMismatchError):
+        parse_sitemap_ids(
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            "<sitemap><loc>https://phapluat.gov.vn/legal-1.xml</loc></sitemap>"
+            "</sitemapindex>",
+            allowed_host="phapluat.gov.vn",
+        )
+    assert parse_sitemap_ids(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://phapluat.gov.vn/legal-documents/bad</loc>"
+        "<nested><loc>https://phapluat.gov.vn/legal-1.xml</loc></nested>"
+        "</url></urlset>",
+        allowed_host="phapluat.gov.vn",
+    ) == ["bad"]
+    with pytest.raises(SchemaMismatchError):
+        parse_sitemap_ids("not xml", allowed_host="phapluat.gov.vn")
+
+
+def test_portal_rejects_unsafe_sitemap_urls() -> None:
+    cases = [
+        "http://phapluat.gov.vn/legal-documents/doc-http",
+        "https://phapluat.gov.vn:8080/legal-documents/doc-port",
+        "https://user:pass@phapluat.gov.vn/legal-documents/doc-userinfo",
+        "https://phapluat.gov.vn/download/doc-download",
+        "https://phapluat.gov.vn/legal-documents/x%2e%2e",
+        "https://evil.example.com/legal-documents/doc-host",
+    ]
+    transport = OfflineTransport(
+        [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "body": _urlset_xml(cases),
+            }
+        ]
+    )
+    portal = Portal(SourceConfig(), transport=transport)
+    assert portal.sitemap_ids() == []
+    report = portal.last_sitemap_report
+    assert report["status"] == "completed"
+    assert report["unique_ids"] == 0
+    reasons = report["skipped_counts"]
+    assert reasons.get("insecure_scheme") == 1
+    assert reasons.get("port_not_allowed") == 1
+    assert reasons.get("userinfo_not_allowed") == 1
+    assert reasons.get("host_not_allowed") == 1
+    assert reasons.get("path_not_allowed") == 2
+
+
+def test_portal_sitemap_direct_urlset_and_cycle_dedup() -> None:
+    transport = OfflineTransport(
+        [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/direct-1"]
+                ),
+            }
+        ]
+    )
+    portal = Portal(SourceConfig(), transport=transport)
+    assert portal.sitemap_ids() == ["direct-1"]
+    assert portal.last_sitemap_report["files_fetched"] == 1
+
+    root = """<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://phapluat.gov.vn/sitemap.xml</loc></sitemap>
+  <sitemap><loc>https://phapluat.gov.vn/legal-1.xml</loc></sitemap>
+</sitemapindex>"""
+    legal_1 = """<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://phapluat.gov.vn/sitemap.xml</loc></sitemap>
+  <sitemap><loc>https://phapluat.gov.vn/legal-2.xml</loc></sitemap>
+</sitemapindex>"""
+    transport = OfflineTransport(
+        [
+            {"kind": "sitemap", "url": "https://phapluat.gov.vn/sitemap.xml", "body": root},
+            {"kind": "sitemap", "url": "https://phapluat.gov.vn/legal-1.xml", "body": legal_1},
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/legal-2.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/cycle-doc"]
+                ),
+            },
+        ]
+    )
+    config = SourceConfig(
+        sitemap_child_paths=frozenset({"/legal-1.xml", "/legal-2.xml"})
+    )
+    portal = Portal(config, transport=transport)
+    assert portal.sitemap_ids() == ["cycle-doc"]
+    report = portal.last_sitemap_report
+    assert report["files_fetched"] == 3
+    assert report["skipped_counts"].get("duplicate_url", 0) >= 1
+    assert report["partial"] is False
+
+
+def test_portal_sitemap_malformed_xml_and_quota_stop_as_blocked() -> None:
+    transport = OfflineTransport(
+        [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "body": "<sitemapindex",
+            }
+        ]
+    )
+    portal = Portal(SourceConfig(), transport=transport)
+    with pytest.raises(SchemaMismatchError):
+        portal.sitemap_ids()
+    assert portal.last_sitemap_report["status"] == "blocked"
+
+    transport = OfflineTransport(
+        [
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/sitemap.xml",
+                "body": SITEMAP_ROOT_XML,
+            },
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/legal-1.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/quota-doc"]
+                ),
+            },
+            {
+                "kind": "sitemap",
+                "url": "https://phapluat.gov.vn/legal-2.xml",
+                "body": _urlset_xml(
+                    ["https://phapluat.gov.vn/legal-documents/over-quota"]
+                ),
+            },
+        ]
+    )
+    portal = Portal(
+        _offline_sitemap_config(),
+        live=True,
+        authorization=_authorization(
+            allowed_paths=frozenset(
+                {"/sitemap.xml", "/legal-1.xml", "/legal-2.xml"}
+            ),
+            max_requests=2,
+        ),
+        transport=transport,
+    )
+    with pytest.raises(SourceBlockedError) as excinfo:
+        portal.sitemap_ids()
+    assert excinfo.value.reason == "request_budget_exhausted"
+    assert portal.last_sitemap_report["status"] == "blocked"
+    assert portal.last_sitemap_report["files_fetched"] == 2
+    assert portal.requests_made == 2

@@ -14,12 +14,13 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Protocol
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import requests
 
@@ -810,6 +811,11 @@ class SourceConfig:
     sitemap_path: str = "/sitemap.xml"
     allowed_hosts: frozenset[str] = frozenset({"phapluat.gov.vn"})
     allowed_paths: frozenset[str] = DEFAULT_ALLOWED_PATHS
+    sitemap_child_paths: frozenset[str] = frozenset()
+    sitemap_max_depth: int = 2
+    sitemap_max_files: int = 8
+    sitemap_max_total_bytes: int = 10 * 1024 * 1024
+    sitemap_max_ids: int = 50_000
     page_size: int = 10
     truncation_threshold: int = 10_000
     max_page_rechecks: int = 2
@@ -834,10 +840,32 @@ class SourceConfig:
             raise ValueError("rate limit must be >= 0 and timeout must be > 0")
         if self.max_response_bytes < 1 or self.max_requests_per_run < 1:
             raise ValueError("response and request limits must be >= 1")
-        paths = {self.search_path, self.detail_path, self.sitemap_path, *self.allowed_paths}
+        paths = {
+            self.search_path,
+            self.detail_path,
+            self.sitemap_path,
+            *self.allowed_paths,
+            *self.sitemap_child_paths,
+        }
         for path in paths:
             if any(marker in path for marker in FORBIDDEN_PATH_MARKERS):
                 raise ValueError(f"forbidden source path: {path}")
+        for path in self.sitemap_child_paths:
+            if not str(path).startswith("/") or "?" in str(path):
+                raise ValueError(f"invalid sitemap child path: {path}")
+        if (
+            self.sitemap_max_depth < 0
+            or self.sitemap_max_files < 1
+            or self.sitemap_max_total_bytes < 1
+            or self.sitemap_max_ids < 1
+        ):
+            raise ValueError("sitemap limits must be positive (depth may be zero)")
+
+    @property
+    def effective_allowed_paths(self) -> frozenset[str]:
+        return frozenset(
+            {*self.allowed_paths, *self.sitemap_child_paths}
+        )
 
     @property
     def search_url(self) -> str:
@@ -1166,6 +1194,44 @@ class OfflineTransport:
             raise OfflineResponseMissingError(
                 f"no offline detail response for {wanted_id} tab {wanted_tab}"
             )
+        if method.upper() == "GET":
+            requested_path = urlsplit(url).path
+            for entry in self._responses:
+                if entry.get("kind") not in {"sitemap", "sitemap_url", "xml"}:
+                    continue
+                entry_url = str(entry.get("url") or entry.get("source_url") or "")
+                entry_path = (
+                    urlsplit(entry_url).path
+                    if entry_url.startswith(("https://", "http://"))
+                    else entry_url
+                )
+                if entry_url != url and entry_path != requested_path:
+                    continue
+                status = int(entry.get("status", 200))
+                headers_out = {"content-type": "application/xml; charset=utf-8"}
+                headers_out.update(
+                    {
+                        str(key): str(value)
+                        for key, value in (entry.get("headers") or {}).items()
+                    }
+                )
+                raw_body = self._entry_body(entry)
+                return RawResponse(
+                    status_code=status,
+                    headers=headers_out,
+                    body=raw_body,
+                    url=url,
+                    source_url=entry_url or url,
+                    fetched_at=self._entry_datetime(entry.get("fetched_at")),
+                    response_hash=(
+                        str(entry["response_hash"])
+                        if entry.get("response_hash")
+                        else hashlib.sha256(raw_body).hexdigest()
+                    ),
+                )
+            raise OfflineResponseMissingError(
+                f"no offline sitemap response for {url}"
+            )
         if method.upper() != "POST" or path != "/api/legal-documents":
             raise OfflineResponseMissingError(f"unsupported offline request: {method} {path}")
         wanted_start = self._as_iso(body.get("issueDateFrom"))
@@ -1297,6 +1363,7 @@ class Portal:
         self._wall_clock = wall_clock or time.time
         self._requests_made = 0
         self._next_allowed = 0.0
+        self.last_sitemap_report: dict[str, Any] | None = None
 
     @property
     def requests_made(self) -> int:
@@ -1306,11 +1373,29 @@ class Portal:
         parsed = urlsplit(url)
         if parsed.scheme != "https":
             raise SourceBlockedError("insecure_transport")
+        if parsed.username or parsed.password:
+            raise SourceBlockedError("userinfo_not_allowed")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise SourceBlockedError("invalid_port") from exc
+        if port not in (None, 443):
+            raise SourceBlockedError("port_not_allowed", detail=str(port))
         if not parsed.hostname or parsed.hostname not in self.config.allowed_hosts:
             raise SourceBlockedError("host_not_allowed", detail=parsed.hostname)
-        if any(marker in parsed.path for marker in FORBIDDEN_PATH_MARKERS):
+        lowered_path = parsed.path.casefold()
+        if any(marker in lowered_path for marker in FORBIDDEN_PATH_MARKERS):
             raise SourceBlockedError("path_not_allowed", detail=parsed.path)
-        if parsed.path not in self.config.allowed_paths:
+        if any(token in lowered_path for token in ("%2f", "%5c", "%2e")):
+            raise SourceBlockedError("path_not_allowed", detail=parsed.path)
+        decoded_path = unquote(parsed.path)
+        if (
+            any(marker in decoded_path.casefold() for marker in FORBIDDEN_PATH_MARKERS)
+            or ".." in decoded_path
+            or "\\" in decoded_path
+        ):
+            raise SourceBlockedError("path_not_allowed", detail=parsed.path)
+        if parsed.path not in self.config.effective_allowed_paths:
             raise SourceBlockedError("path_not_allowed", detail=parsed.path)
         if self.live:
             auth = self.authorization
@@ -1660,13 +1745,245 @@ class Portal:
             raw_payload=dict(payload),
         )
 
+    def _sitemap_path_authorization_reason(
+        self,
+        parsed: Any,
+        *,
+        root: bool,
+    ) -> str | None:
+        path = parsed.path
+        if root:
+            if path != self.config.sitemap_path:
+                return "path_not_allowed"
+        else:
+            if (
+                path not in self.config.sitemap_child_paths
+                and path != self.config.sitemap_path
+            ):
+                return "child_path_not_configured"
+        if path not in self.config.effective_allowed_paths:
+            return "path_not_allowed"
+        if self.live:
+            auth = self.authorization
+            if auth is None:
+                raise SourceBlockedError("live_not_authorized")
+            if auth.source != self.config.name:
+                raise SourceBlockedError("authorization_source_mismatch")
+            if auth.expires_at is not None:
+                today = datetime.fromtimestamp(self._wall_clock()).date()
+                if today > auth.expires_at:
+                    raise SourceBlockedError("authorization_expired")
+            hostname = (parsed.hostname or "").casefold()
+            if hostname not in {item.casefold() for item in auth.allowed_hosts}:
+                return "host_not_allowed"
+            if path not in auth.allowed_paths:
+                return "not_authorized"
+        return None
+
     def sitemap_ids(self) -> list[str]:
-        raw = self._request_raw("GET", self.config.sitemap_url)
+        root_url = self.config.sitemap_url
+        root_parsed, root_reason = _parse_safe_source_url(
+            root_url,
+            allowed_hosts=self.config.allowed_hosts,
+        )
+        if root_parsed is None or root_reason:
+            raise SourceBlockedError(
+                root_reason or "path_not_allowed",
+                detail=root_url,
+            )
+        authorization_reason = self._sitemap_path_authorization_reason(
+            root_parsed,
+            root=True,
+        )
+        if authorization_reason:
+            raise SourceBlockedError(
+                authorization_reason,
+                detail=root_parsed.path,
+            )
+        max_depth = self.config.sitemap_max_depth
+        max_files = self.config.sitemap_max_files
+        max_total_bytes = self.config.sitemap_max_total_bytes
+        max_ids = self.config.sitemap_max_ids
+        skipped: list[dict[str, str]] = []
+        skipped_counts: dict[str, int] = {}
+        report: dict[str, Any] = {
+            "root_url": root_url,
+            "status": "running",
+            "files_fetched": 0,
+            "max_files": max_files,
+            "max_depth": max_depth,
+            "total_bytes": 0,
+            "max_total_bytes": max_total_bytes,
+            "unique_ids": 0,
+            "max_ids": max_ids,
+            "duplicate_id_count": 0,
+            "skipped": skipped,
+            "skipped_counts": skipped_counts,
+            "truncated": False,
+            "partial": False,
+            "stop_reason": None,
+        }
+        self.last_sitemap_report = report
+
+        def note_skip(url: str, reason: str) -> None:
+            skipped_counts[reason] = skipped_counts.get(reason, 0) + 1
+            if len(skipped) < 50:
+                skipped.append({"url": url, "reason": reason})
+
+        ids: list[str] = []
+        seen_ids: set[str] = set()
+        visited: set[str] = set()
+        queue: deque[tuple[str, int, bool]] = deque(
+            [(_sitemap_url_key(root_parsed), 0, True)]
+        )
+        queued_keys = {_sitemap_url_key(root_parsed)}
+        duplicates = 0
+        truncation = False
+        partial = False
+        stop_reason: str | None = None
         try:
-            text = raw.body.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise SchemaMismatchError("sitemap is not UTF-8") from exc
-        return parse_sitemap_ids(text, allowed_host=self.config.allowed_hosts)
+            while queue:
+                url, depth, is_root = queue.popleft()
+                parsed, reason = _parse_safe_source_url(
+                    url,
+                    allowed_hosts=self.config.allowed_hosts,
+                )
+                if parsed is None or reason:
+                    if is_root:
+                        raise SourceBlockedError(
+                            reason or "path_not_allowed",
+                            detail=url,
+                        )
+                    note_skip(url, reason or "invalid_url")
+                    partial = True
+                    continue
+                key = _sitemap_url_key(parsed)
+                if key in visited:
+                    note_skip(url, "duplicate_url")
+                    continue
+                if report["files_fetched"] >= max_files:
+                    truncation = True
+                    stop_reason = stop_reason or "file_limit"
+                    break
+                if depth > max_depth:
+                    truncation = True
+                    partial = True
+                    stop_reason = stop_reason or "depth_limit"
+                    note_skip(url, "depth_limit")
+                    continue
+                if not is_root:
+                    try:
+                        auth_reason = self._sitemap_path_authorization_reason(
+                            parsed,
+                            root=False,
+                        )
+                    except SourceBlockedError:
+                        raise
+                    if auth_reason:
+                        note_skip(url, auth_reason)
+                        partial = True
+                        continue
+                visited.add(key)
+                try:
+                    raw = self._request_raw("GET", key)
+                except SourceBlockedError as exc:
+                    if not is_root and exc.reason == "path_not_allowed":
+                        note_skip(url, "path_not_allowed")
+                        partial = True
+                        continue
+                    raise
+                if (
+                    int(report["total_bytes"]) + len(raw.body)
+                    > max_total_bytes
+                ):
+                    truncation = True
+                    partial = True
+                    stop_reason = stop_reason or "total_bytes_limit"
+                    note_skip(url, "total_bytes_limit")
+                    break
+                report["total_bytes"] = int(report["total_bytes"]) + len(raw.body)
+                report["files_fetched"] = int(report["files_fetched"]) + 1
+                try:
+                    text = raw.body.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise SchemaMismatchError("sitemap is not UTF-8") from exc
+                kind, locations = parse_sitemap_document(text)
+                if kind == "urlset":
+                    for location in locations:
+                        document_id, id_reason = _sitemap_document_id(
+                            location,
+                            allowed_hosts=self.config.allowed_hosts,
+                        )
+                        if not document_id:
+                            note_skip(location, id_reason or "invalid_document_url")
+                            continue
+                        if document_id in seen_ids:
+                            duplicates += 1
+                            continue
+                        if len(ids) >= max_ids:
+                            truncation = True
+                            partial = True
+                            stop_reason = stop_reason or "id_limit"
+                            note_skip(location, "id_limit")
+                            break
+                        seen_ids.add(document_id)
+                        ids.append(document_id)
+                    if stop_reason == "id_limit":
+                        break
+                else:
+                    for location in locations:
+                        child_parsed, child_reason = _parse_safe_source_url(
+                            location,
+                            allowed_hosts=self.config.allowed_hosts,
+                        )
+                        if child_parsed is None or child_reason:
+                            note_skip(location, child_reason or "invalid_url")
+                            partial = True
+                            continue
+                        child_key = _sitemap_url_key(child_parsed)
+                        if child_key in visited or child_key in queued_keys:
+                            note_skip(location, "duplicate_url")
+                            continue
+                        if depth + 1 > max_depth:
+                            truncation = True
+                            partial = True
+                            stop_reason = stop_reason or "depth_limit"
+                            note_skip(location, "depth_limit")
+                            continue
+                        try:
+                            child_auth_reason = (
+                                self._sitemap_path_authorization_reason(
+                                    child_parsed,
+                                    root=False,
+                                )
+                            )
+                        except SourceBlockedError:
+                            raise
+                        if child_auth_reason:
+                            note_skip(location, child_auth_reason)
+                            partial = True
+                            continue
+                        queue.append((child_key, depth + 1, False))
+                        queued_keys.add(child_key)
+        except Exception as exc:
+            report["status"] = "blocked"
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            self.last_sitemap_report = report
+            raise
+        report.update(
+            {
+                "status": "completed",
+                "files_fetched": int(report["files_fetched"]),
+                "total_bytes": int(report["total_bytes"]),
+                "unique_ids": len(ids),
+                "duplicate_id_count": duplicates,
+                "truncated": truncation,
+                "partial": partial or truncation,
+                "stop_reason": stop_reason,
+            }
+        )
+        self.last_sitemap_report = report
+        return ids
 
 
 def _parse_allowed_hosts(allowed_host: Iterable[str] | str) -> set[str]:
@@ -1675,37 +1992,131 @@ def _parse_allowed_hosts(allowed_host: Iterable[str] | str) -> set[str]:
     return {str(item) for item in allowed_host}
 
 
+_XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def _local_tag_name(tag: Any) -> str:
+    return str(tag).rsplit("}", 1)[-1]
+
+
+def parse_sitemap_document(xml_text: str) -> tuple[str, tuple[str, ...]]:
+    if _XML_DTD_RE.search(xml_text):
+        raise SchemaMismatchError("sitemap DTD/entity is not allowed")
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise SchemaMismatchError("invalid sitemap XML") from exc
+    kind = _local_tag_name(root.tag)
+    if kind not in {"sitemapindex", "urlset"}:
+        raise SchemaMismatchError(f"unknown sitemap root: {kind}")
+    child_name = "sitemap" if kind == "sitemapindex" else "url"
+    locations: list[str] = []
+    for child in list(root):
+        if _local_tag_name(child.tag) != child_name:
+            continue
+        for sub in list(child):
+            if _local_tag_name(sub.tag) == "loc" and sub.text and sub.text.strip():
+                locations.append(sub.text.strip())
+    return kind, tuple(locations)
+
+
+def _parse_safe_source_url(
+    url: str,
+    *,
+    allowed_hosts: Iterable[str],
+) -> tuple[Any, str | None]:
+    hosts = {str(host).casefold() for host in allowed_hosts}
+    try:
+        parsed = urlsplit(str(url).strip())
+    except ValueError:
+        return None, "invalid_url"
+    if parsed.scheme != "https":
+        return None, "insecure_scheme"
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        return None, "userinfo_not_allowed"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "invalid_port"
+    if port not in (None, 443):
+        return None, "port_not_allowed"
+    hostname = (parsed.hostname or "").casefold()
+    if not hostname or hostname not in hosts:
+        return None, "host_not_allowed"
+    lowered_path = parsed.path.casefold()
+    if any(marker in lowered_path for marker in FORBIDDEN_PATH_MARKERS):
+        return None, "path_not_allowed"
+    if any(token in lowered_path for token in ("%2f", "%5c", "%2e")):
+        return None, "path_not_allowed"
+    decoded_path = unquote(parsed.path)
+    if (
+        any(marker in decoded_path.casefold() for marker in FORBIDDEN_PATH_MARKERS)
+        or ".." in decoded_path
+        or "\\" in decoded_path
+    ):
+        return None, "path_not_allowed"
+    return parsed, None
+
+
+def _sitemap_url_key(parsed: Any) -> str:
+    return urlunsplit(
+        (
+            parsed.scheme,
+            parsed.netloc.casefold(),
+            parsed.path,
+            parsed.query,
+            "",
+        )
+    )
+
+
+def _sitemap_document_id(
+    url: str,
+    *,
+    allowed_hosts: Iterable[str],
+) -> tuple[str | None, str | None]:
+    parsed, reason = _parse_safe_source_url(url, allowed_hosts=allowed_hosts)
+    if parsed is None or reason:
+        return None, reason or "invalid_url"
+    candidate: str | None = None
+    match = re.fullmatch(r"/legal-documents/([^/]+)/?", parsed.path)
+    if match:
+        candidate = unquote(match.group(1)).strip()
+    elif parsed.path == "/api/legal-documents/detail":
+        values = parse_qs(parsed.query).get("docGUId") or []
+        if values:
+            candidate = values[0].strip()
+    if not candidate:
+        return None, "unsupported_path"
+    if any(marker in candidate.casefold() for marker in FORBIDDEN_PATH_MARKERS):
+        return None, "path_not_allowed"
+    if "download" in candidate.casefold() or ".." in candidate or any(
+        separator in candidate for separator in ("/", "\\")
+    ):
+        return None, "path_not_allowed"
+    return candidate, None
+
+
 def parse_sitemap_ids(
     xml_text: str,
     *,
     allowed_host: Iterable[str] | str = "phapluat.gov.vn",
 ) -> list[str]:
-    """Extract document IDs from sitemap URLs for authorized hosts only."""
+    """Extract document IDs from urlset sitemaps for authorized hosts only."""
     hosts = _parse_allowed_hosts(allowed_host)
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        raise SchemaMismatchError("invalid sitemap XML") from exc
+    kind, locations = parse_sitemap_document(xml_text)
+    if kind != "urlset":
+        raise SchemaMismatchError(f"sitemap ids requires urlset root, got {kind}")
     ids: list[str] = []
     seen: set[str] = set()
-    for element in root.iter():
-        tag = element.tag.rsplit("}", 1)[-1]
-        if tag != "loc" or not element.text:
+    for location in locations:
+        candidate, reason = _sitemap_document_id(
+            location,
+            allowed_hosts=hosts,
+        )
+        if not candidate:
             continue
-        parsed = urlsplit(element.text.strip())
-        if parsed.scheme != "https" or parsed.hostname not in hosts:
-            continue
-        if any(marker in parsed.path for marker in FORBIDDEN_PATH_MARKERS):
-            continue
-        candidate: str | None = None
-        match = re.fullmatch(r"/legal-documents/([^/]+)/?", parsed.path)
-        if match:
-            candidate = unquote(match.group(1)).strip()
-        elif parsed.path == "/api/legal-documents/detail":
-            values = parse_qs(parsed.query).get("docGUId") or []
-            if values:
-                candidate = values[0].strip()
-        if candidate and candidate not in seen and "download" not in candidate.casefold():
+        if candidate not in seen:
             seen.add(candidate)
             ids.append(candidate)
     return ids
