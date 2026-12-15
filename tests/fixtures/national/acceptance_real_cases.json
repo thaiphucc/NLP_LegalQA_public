@@ -1,0 +1,198 @@
+{
+  "fixture_version": 1,
+  "synthetic_fixture": false,
+  "origin": "Independent real-case expectations recorded from read-only inspection of C:/Users/thaih/AppData/Local/legalqa-national/catalog.sqlite3 (schema 6 snapshots), the stored legal/parsed objects, and the current phapluat.gov.vn source identifiers; expectations are not copied from any QA output or synthetic acceptance corpus.",
+  "snapshot_notice": "Verified on 2026-12-16 against the 46-revision national catalog snapshots and underlying legal objects; 285/2024/NQ-HĐND is the fixed blank v2 revision, 03/2017/TT-BVHTTDL is absent, and 134/2026/QĐ-UBND has only one Lâm Đồng candidate. Cases whose required data, candidate count, legal content hash, spans, or citations drift are reported blocked as stale/unverifiable and are never passed.",
+  "verified_at": "2026-12-16",
+  "cases": [
+    {
+      "case_id": "real-37-2024-qh15-effective-date",
+      "query": "Điều 2 Luật 37/2024/QH15 quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_facts": [
+        "01 tháng 01 năm 2025",
+        "trừ trường hợp quy định tại Điều 3 của Luật này."
+      ],
+      "expected_citations": [
+        {
+          "source_id": "169991",
+          "document_number": "37/2024/QH15",
+          "structural_path": "main/article:2",
+          "quote": "Điều 2. Hiệu lực thi hành\nLuật này có hiệu lực thi hành từ ngày 01 tháng 01 năm 2025, trừ trường hợp quy định tại Điều 3 của Luật này.",
+          "legal_content_hash": "b1e050598babab8d42de3a025122301527a24bd9b55694605da424c98642ccf3",
+          "revision_id": "revp_8a2b91d7a7d071ea4c0d1603",
+          "span_id": "span_67b85ab1c8bff5da11b2b8e3"
+        }
+      ],
+      "availability": {
+        "required_document_numbers": [
+          "37/2024/QH15"
+        ],
+        "source_id": "169991",
+        "legal_content_hash": "b1e050598babab8d42de3a025122301527a24bd9b55694605da424c98642ccf3"
+      },
+      "note": "The effective-date answer must keep the Điều 3 exception sentence in the quoted article 2 span."
+    },
+    {
+      "case_id": "real-285-2024-nq-hdnd-empty-refusal",
+      "query": "Nghị quyết 285/2024/NQ-HĐND quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "out_of_coverage",
+      "expected_reason": "no_evidence_in_snapshot",
+      "expected_facts": [],
+      "expected_citations": [],
+      "availability": {
+        "required_document_numbers": [
+          "285/2024/NQ-HĐND"
+        ],
+        "source_id": "168393",
+        "legal_content_hash": "96ec19d317c6f632d36c6d63bc2b5e512a84273f4a9675d551774015649529e4",
+        "expected_span_count": 0
+      },
+      "note": "Must refuse citation on the fixed empty revision. If text is later added or the legal content hash/spans change, the expectation is stale and must be reported blocked, not passed."
+    },
+    {
+      "case_id": "real-03-2017-tt-bvhttdl-definition",
+      "query": "Thông tư 03/2017/TT-BVHTTDL định nghĩa người lao động trong lĩnh vực thể dục thể thao thế nào?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_facts": [],
+      "expected_citations": [],
+      "availability": {
+        "required_document_numbers": [
+          "03/2017/TT-BVHTTDL"
+        ]
+      },
+      "verification_status": "unverifiable",
+      "note": "Question taken from tests/unit/national/test_answers.py:43, but the real document is currently absent from the verified catalog. Do not reuse the synthetic fixture answer or quote; the case must stay blocked until an official revision exists and expectations are independently verified."
+    },
+    {
+      "case_id": "real-134-2026-qd-ubnd-duplicate-clarification",
+      "query": "Điều 2 Quyết định 134/2026/QĐ-UBND quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "needs_clarification",
+      "expected_reason": "duplicate_document_number",
+      "expected_facts": [
+        "Lâm Đồng"
+      ],
+      "expected_citations": [],
+      "expected_missing_fields": [
+        "jurisdiction"
+      ],
+      "availability": {
+        "required_document_numbers": [
+          "134/2026/QĐ-UBND"
+        ],
+        "min_candidates": 2,
+        "candidate_document_number": "134/2026/QĐ-UBND"
+      },
+      "note": "Currently only one 134/2026/QĐ-UBND candidate (Lâm Đồng) exists. The duplicate-number clarification behavior cannot be verified until a second real candidate exists; do not invent one."
+    },
+    {
+      "case_id": "real-134-2026-qd-ubnd-lam-dong-choice",
+      "query": "Điều 2 Quyết định 134/2026/QĐ-UBND tỉnh Lâm Đồng quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": "Lâm Đồng",
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_facts": [
+        "có hiệu lực kể từ ngày ký ban hành"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "4ed7cb00-f83b-11f1-b109-2b0e0b56980e",
+          "document_number": "134/2026/QĐ-UBND",
+          "structural_path": "main/article:2",
+          "quote": "Điều 2. Quyết định này có hiệu lực kể từ ngày ký ban hành.",
+          "legal_content_hash": "caa859fed83f08100c197ea719e02cdd66f0b2f411e91b6cb0ef9b317bf18bb8",
+          "revision_id": "revp_911125538215bba8b472b3ff",
+          "span_id": "span_88710f122f5d1fe3e9abe386"
+        }
+      ],
+      "availability": {
+        "required_document_numbers": [
+          "134/2026/QĐ-UBND"
+        ],
+        "min_candidates": 2,
+        "candidate_document_number": "134/2026/QĐ-UBND",
+        "source_id": "4ed7cb00-f83b-11f1-b109-2b0e0b56980e",
+        "legal_content_hash": "caa859fed83f08100c197ea719e02cdd66f0b2f411e91b6cb0ef9b317bf18bb8"
+      },
+      "note": "Requires at least two real duplicate-number candidates before verifying the Lâm Đồng choice; until then it is blocked."
+    },
+    {
+      "case_id": "real-14-2024-qd-ubnd-duplicate-clarification",
+      "query": "Điều 2 Quyết định 14/2024/QĐ-UBND quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": null,
+      "expected_status": "needs_clarification",
+      "expected_reason": "duplicate_document_number",
+      "expected_facts": [
+        "Bình Phước",
+        "Bình Dương"
+      ],
+      "expected_citations": [],
+      "expected_missing_fields": [
+        "jurisdiction"
+      ],
+      "expected_candidate_source_ids": [
+        "168148",
+        "168247"
+      ],
+      "availability": {
+        "required_document_numbers": [
+          "14/2024/QĐ-UBND"
+        ],
+        "min_candidates": 2,
+        "candidate_document_number": "14/2024/QĐ-UBND"
+      },
+      "note": "Duplicate pair: Bình Phước source 168148 and Bình Dương source 168247."
+    },
+    {
+      "case_id": "real-14-2024-qd-ubnd-binh-duong-choice",
+      "query": "Điều 2 Quyết định 14/2024/QĐ-UBND tỉnh Bình Dương quy định gì?",
+      "mode": "lookup",
+      "as_of": null,
+      "jurisdiction": "Bình Dương",
+      "expected_status": "quoted",
+      "expected_reason": null,
+      "expected_facts": [
+        "Bình Dương"
+      ],
+      "expected_citations": [
+        {
+          "source_id": "168247",
+          "document_number": "14/2024/QĐ-UBND",
+          "structural_path": "main/article:2",
+          "quote": "Điều 2. Quyết định này có hiệu lực thi hành kể từ ngày 15 tháng 7 năm 2024 và bãi bỏ Quyết định số 3205/QĐ-UBND ngày 21 tháng 11 năm 2016 của Ủy ban nhân dân tỉnh ban hành Quy chế phối hợp trong công tác theo dõi tình hình thi hành pháp luật và quản lý công tác thi hành pháp luật về xử lý vi phạm hành chính trên địa bàn tỉnh Bình Dương.",
+          "legal_content_hash": "0b0c3b7bebb838d14f2388ed51e9636d6f809b77ae8a49e938335f562766da62",
+          "revision_id": "revp_7c1fdca7cfa6423bb808990b",
+          "span_id": "span_5656551f55d2b7f6cebc5e68"
+        }
+      ],
+      "availability": {
+        "required_document_numbers": [
+          "14/2024/QĐ-UBND"
+        ],
+        "min_candidates": 2,
+        "candidate_document_number": "14/2024/QĐ-UBND",
+        "source_id": "168247",
+        "legal_content_hash": "0b0c3b7bebb838d14f2388ed51e9636d6f809b77ae8a49e938335f562766da62"
+      },
+      "note": "With jurisdiction Bình Dương the answer must quote only the Bình Dương document 168247; expected hash/path/quote verified from read-only production catalog objects."
+    }
+  ]
+}

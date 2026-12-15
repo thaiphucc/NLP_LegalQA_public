@@ -19,6 +19,10 @@ from legal_scraper.national.graph import (
     read_with_guard,
 )
 from legal_scraper.national.identity import normalize_document_number
+from legal_scraper.national.retrieval_calibration import (
+    discriminative_tokens,
+    threshold_for,
+)
 from legal_scraper.national.source import NationalError
 from legal_scraper.national.vectors import (
     EmbeddingProvider,
@@ -281,6 +285,30 @@ def _passage_matches_coordinate(record: PassageRecord, coordinate: Coordinate) -
     if coordinate.article:
         return record.kind == "article" and record.label == coordinate.article
     return False
+
+
+def _record_supports_query(
+    record: PassageRecord,
+    *,
+    query_tokens: set[str],
+    normalized_numbers: set[str],
+    coordinate: Coordinate | None,
+) -> bool:
+    """Keep weak hits only when they have query-specific lexical or ID support."""
+    if (
+        normalized_numbers
+        and record.document_number
+        and normalize_document_number(record.document_number) in normalized_numbers
+    ):
+        return True
+    if coordinate is not None and _passage_matches_coordinate(record, coordinate):
+        return True
+    if not query_tokens:
+        return False
+    record_tokens = _tokens(record.title) | _tokens(record.text)
+    if record.document_number:
+        record_tokens.update(_tokens(record.document_number))
+    return bool(record_tokens & query_tokens)
 
 
 def _json_list(value: Any) -> tuple[str, ...]:
@@ -805,6 +833,36 @@ def _validate_hybrid_records(
     return validated
 
 
+def _calibrate_hybrid_records(
+    snapshot_id: str,
+    records: Sequence[PassageRecord],
+    backend: SearchBackend,
+    *,
+    min_score: float,
+    query_tokens: set[str],
+    normalized_numbers: set[str],
+    coordinate: Coordinate | None,
+) -> list[PassageRecord]:
+    eligible = [
+        record
+        for record in records
+        if math.isfinite(float(record.score)) and float(record.score) >= min_score
+    ]
+    validated = _validate_hybrid_records(snapshot_id, eligible, backend)
+    return [
+        record
+        for record in validated
+        if math.isfinite(float(record.score))
+        and float(record.score) >= min_score
+        and _record_supports_query(
+            record,
+            query_tokens=query_tokens,
+            normalized_numbers=normalized_numbers,
+            coordinate=coordinate,
+        )
+    ]
+
+
 def _hybrid_candidates(
     query_text: str,
     *,
@@ -837,8 +895,41 @@ def _hybrid_candidates(
         preprocessing=spec.preprocessing,
         dimensions=int(spec.dimensions),
     )
-    fulltext_valid = _validate_hybrid_records(snapshot_id, fulltext_hits, backend)
-    vector_valid = _validate_hybrid_records(snapshot_id, vector_hits, backend)
+    query_discriminative_tokens = discriminative_tokens(query_text)
+    normalized_numbers = {
+        normalized
+        for number in extract_document_numbers(query_text)
+        if (normalized := normalize_document_number(number))
+    }
+    coordinate = parse_coordinate(query_text)
+    fulltext_valid = _calibrate_hybrid_records(
+        snapshot_id,
+        fulltext_hits,
+        backend,
+        min_score=threshold_for(
+            "fulltext",
+            model_name=spec.model_name,
+            model_version=spec.model_version,
+            preprocessing=spec.preprocessing,
+        ),
+        query_tokens=query_discriminative_tokens,
+        normalized_numbers=normalized_numbers,
+        coordinate=coordinate,
+    )
+    vector_valid = _calibrate_hybrid_records(
+        snapshot_id,
+        vector_hits,
+        backend,
+        min_score=threshold_for(
+            "vector",
+            model_name=spec.model_name,
+            model_version=spec.model_version,
+            preprocessing=spec.preprocessing,
+        ),
+        query_tokens=query_discriminative_tokens,
+        normalized_numbers=normalized_numbers,
+        coordinate=coordinate,
+    )
     records_by_id: dict[str, PassageRecord] = {}
     for record in [*fulltext_valid, *vector_valid]:
         records_by_id.setdefault(record.passage_id, record)
@@ -852,10 +943,18 @@ def _hybrid_candidates(
         record = records_by_id.get(str(item.uid))
         if record is None:
             continue
+        record_tokens = _tokens(record.title) | _tokens(record.text)
+        content_query_tokens = query_discriminative_tokens - _tokens(
+            record.document_number or ""
+        )
+        keyword_coverage = len(record_tokens & content_query_tokens)
         results.append(
             (
                 record,
-                20.0 + float(item.score) * 1000.0 + _specificity_bonus(record),
+                20.0
+                + float(item.score) * 1000.0
+                + keyword_coverage * 12.0
+                + _specificity_bonus(record),
                 "hybrid",
             )
         )
@@ -944,6 +1043,7 @@ def _search_impl(
             spec=embedding_spec,
         )
     query_tokens = _tokens(query_text)
+    query_discriminative_tokens = discriminative_tokens(query_text)
     numbers = extract_document_numbers(query_text)
     normalized_numbers = {
         normalized
@@ -979,6 +1079,8 @@ def _search_impl(
 
     def add(record: PassageRecord, base: float, reason: str) -> None:
         if record.snapshot_id != snapshot_id or not record.text.strip():
+            return
+        if coordinate is not None and not _passage_matches_coordinate(record, coordinate):
             return
         score = _score_passage(
             record,
@@ -1044,7 +1146,13 @@ def _search_impl(
                 document_ids=document_ids,
             )
             for record in fulltext_hits:
-                add(record, 5.0 + record.score + _specificity_bonus(record), "fulltext")
+                if _record_supports_query(
+                    record,
+                    query_tokens=query_discriminative_tokens,
+                    normalized_numbers=normalized_numbers,
+                    coordinate=coordinate,
+                ):
+                    add(record, 5.0 + record.score + _specificity_bonus(record), "fulltext")
             if not fulltext_hits:
                 for target_doc_id in document_ids:
                     per_doc = backend.passages_for_documents(
@@ -1075,7 +1183,13 @@ def _search_impl(
                 document_ids=None,
             )
             for record in fulltext_hits:
-                add(record, 5.0 + record.score + _specificity_bonus(record), "fulltext")
+                if _record_supports_query(
+                    record,
+                    query_tokens=query_discriminative_tokens,
+                    normalized_numbers=normalized_numbers,
+                    coordinate=coordinate,
+                ):
+                    add(record, 5.0 + record.score + _specificity_bonus(record), "fulltext")
 
     ranked = sorted(
         candidates.values(),
@@ -1099,11 +1213,14 @@ def _search_impl(
     for record, score, reason in top_records:
         add_evidence(record, score, reason)
 
+    # A missing requested coordinate must not borrow evidence from nearby text.
+    # Auxiliary context is allowed only after an exact coordinate survived.
+    allow_auxiliary = coordinate is None or bool(top_records)
     parent_ids: list[str] = []
     for record, _, _ in top_records[: min(3, len(top_records))]:
         if record.parent_span_id and record.parent_span_id not in evidence:
             parent_ids.append(record.parent_span_id)
-    if parent_ids:
+    if parent_ids and allow_auxiliary:
         parents = backend.fetch_passages(snapshot_id, parent_ids)
         parent_scores = {
             record.parent_span_id: score * 0.5
@@ -1114,7 +1231,7 @@ def _search_impl(
             add_evidence(parent, max(0.5, base_score), "parent")
 
     top_revision_ids = [record.revision_id for record, _, _ in top_records[:3]]
-    if top_revision_ids:
+    if top_revision_ids and allow_auxiliary:
         related = backend.related_passages(
             snapshot_id,
             top_revision_ids,

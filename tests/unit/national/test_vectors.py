@@ -22,6 +22,11 @@ from legal_scraper.national.answers import (
 from legal_scraper.national.documents import SourceDocument, store_document
 from legal_scraper.national.parse import parse_document, store_parsed_document
 from legal_scraper.national.release import build_manifest, verify_manifest
+from legal_scraper.national.retrieval_calibration import (
+    DEFAULT_THRESHOLDS,
+    discriminative_tokens,
+    threshold_for,
+)
 from legal_scraper.national.search import PassageRecord, search
 from legal_scraper.national.store import NationalStore
 from legal_scraper.national.vectors import (
@@ -523,6 +528,69 @@ class HybridLocalBackend(LocalSearchBackend):
         return [by_id[item] for item in passage_ids if item in by_id]
 
 
+class PlannedHybridBackend(HybridLocalBackend):
+    """Hybrid backend with explicit pre-RRF scores for calibration tests."""
+
+    def __init__(
+        self,
+        store: NationalStore,
+        *,
+        fulltext_results: Sequence[PassageRecord] = (),
+        vector_results: Sequence[PassageRecord] = (),
+    ) -> None:
+        super().__init__(store)
+        self.fulltext_results = list(fulltext_results)
+        self.vector_results = list(vector_results)
+
+    def fulltext_search(
+        self,
+        snapshot_id: str,
+        escaped_query: str,
+        *,
+        limit: int = 20,
+        document_ids: Sequence[str] | None = None,
+    ) -> list[PassageRecord]:
+        self.ensure_ready(snapshot_id)
+        self.fulltext_queries.append(escaped_query)
+        allowed = set(document_ids) if document_ids is not None else None
+        return [
+            record
+            for record in self.fulltext_results
+            if record.snapshot_id == snapshot_id
+            and (allowed is None or record.document_id in allowed)
+        ][:limit]
+
+    def vector_search(
+        self,
+        snapshot_id: str,
+        query_vector: Sequence[float],
+        *,
+        limit: int = 20,
+        document_ids: Sequence[str] | None = None,
+        index_name: str = "national_passage_embedding",
+        model_version: str | None = None,
+        preprocessing: str | None = None,
+        dimensions: int | None = None,
+    ) -> list[PassageRecord]:
+        super().vector_search(
+            snapshot_id,
+            query_vector,
+            limit=limit,
+            document_ids=document_ids,
+            index_name=index_name,
+            model_version=model_version,
+            preprocessing=preprocessing,
+            dimensions=dimensions,
+        )
+        allowed = set(document_ids) if document_ids is not None else None
+        return [
+            record
+            for record in self.vector_results
+            if record.snapshot_id == snapshot_id
+            and (allowed is None or record.document_id in allowed)
+        ][:limit]
+
+
 def _two_passage_store(tmp_path: Path) -> tuple[NationalStore, str, str]:
     store = NationalStore(tmp_path)
     document = _document(
@@ -646,7 +714,7 @@ def test_hybrid_search_drops_foreign_stale_and_unknown_candidates(
     )
 
     results = search(
-        "zzz",
+        "Alpha alpha",
         snapshot_id=snapshot_id,
         backend=backend,
         store=store,
@@ -756,6 +824,224 @@ def test_hybrid_search_is_not_ready_when_index_or_model_is_missing(
             store=store,
             search_mode="hybrid",
         )
+
+
+def _clause_pair(store: NationalStore, snapshot_id: str) -> tuple[PassageRecord, PassageRecord]:
+    clauses = sorted(
+        (
+            record
+            for record in LocalSearchBackend(store)._records[snapshot_id]
+            if record.kind == "clause"
+        ),
+        key=lambda record: (record.label or "", record.passage_id),
+    )
+    assert len(clauses) >= 2
+    return clauses[0], clauses[1]
+
+
+def _build_test_hybrid_index(store: NationalStore, snapshot_id: str):
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+    build_vector_index(store, snapshot_id, mode="hybrid", spec=spec, provider=provider)
+    return spec, provider
+
+
+def _search_test_hybrid(
+    store: NationalStore,
+    snapshot_id: str,
+    backend: HybridLocalBackend,
+    provider: FakeEmbeddingProvider,
+    query: str,
+):
+    return search(
+        query,
+        snapshot_id=snapshot_id,
+        backend=backend,
+        store=store,
+        search_mode="hybrid",
+        embedding_provider=provider,
+    )
+
+
+def test_calibration_thresholds_and_queries_are_separate_from_acceptance() -> None:
+    fixture_dir = Path(__file__).resolve().parents[2] / "fixtures" / "national"
+    calibration = json.loads(
+        (fixture_dir / "hybrid_calibration_set.json").read_text(encoding="utf-8")
+    )
+    acceptance = json.loads(
+        (fixture_dir / "acceptance_cases.json").read_text(encoding="utf-8")
+    )
+
+    calibration_queries = {
+        " ".join(item["query"].casefold().split())
+        for item in calibration["queries"]
+    }
+    acceptance_queries = {
+        " ".join(item["query"].casefold().split())
+        for item in acceptance["cases"]
+    }
+    assert calibration_queries
+    assert {item["kind"] for item in calibration["queries"]} >= {
+        "near_synonym",
+        "fabricated_name",
+    }
+    assert calibration_queries.isdisjoint(acceptance_queries)
+
+    acceptance_identity = {
+        "model_name": "acceptance/lexical-hash",
+        "model_version": "acceptance-lexical-v1",
+        "preprocessing": "acceptance-lowerword-hash-v1",
+    }
+    assert threshold_for("vector", **acceptance_identity) == 0.45
+    assert threshold_for("fulltext", **acceptance_identity) == 1.0
+    bkai_identity = {
+        "model_name": "bkai-foundation-models/vietnamese-bi-encoder",
+        "model_version": "main",
+        "preprocessing": "vi-pyvi-tokenize-v1",
+    }
+    assert threshold_for("vector", **bkai_identity) == 0.3
+    assert threshold_for("vector", model_name="unknown", model_version="v1", preprocessing="raw") == DEFAULT_THRESHOLDS["vector"] == 0.2
+    assert threshold_for("fulltext", model_name="unknown", model_version="v1", preprocessing="raw") == DEFAULT_THRESHOLDS["fulltext"] == 0.0
+    assert discriminative_tokens("Nghị quyết quy định") == set()
+
+
+@pytest.mark.parametrize("bad_score", [float("nan"), float("inf")])
+def test_hybrid_drops_non_finite_fulltext_scores(
+    tmp_path: Path,
+    bad_score: float,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    _, provider = _build_test_hybrid_index(store, snapshot_id)
+    first, second = _clause_pair(store, snapshot_id)
+    backend = PlannedHybridBackend(
+        store,
+        fulltext_results=[
+            replace(first, score=1.0),
+            replace(second, score=bad_score),
+        ],
+    )
+
+    results = _search_test_hybrid(store, snapshot_id, backend, provider, "người lao động")
+
+    assert first.passage_id in {item.passage_id for item in results}
+    assert second.passage_id not in {item.passage_id for item in results}
+
+
+@pytest.mark.parametrize("bad_score", [float("nan"), float("inf")])
+def test_hybrid_drops_non_finite_vector_scores(
+    tmp_path: Path,
+    bad_score: float,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    _, provider = _build_test_hybrid_index(store, snapshot_id)
+    first, second = _clause_pair(store, snapshot_id)
+    backend = PlannedHybridBackend(
+        store,
+        vector_results=[
+            replace(first, score=bad_score),
+            replace(second, score=0.8),
+        ],
+    )
+
+    results = _search_test_hybrid(store, snapshot_id, backend, provider, "người lao động")
+
+    assert second.passage_id in {item.passage_id for item in results}
+    assert first.passage_id not in {item.passage_id for item in results}
+
+
+def test_hybrid_drops_vector_score_below_generic_threshold(tmp_path: Path) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    _, provider = _build_test_hybrid_index(store, snapshot_id)
+    first, second = _clause_pair(store, snapshot_id)
+    backend = PlannedHybridBackend(
+        store,
+        vector_results=[replace(first, score=0.1), replace(second, score=0.8)],
+    )
+
+    results = _search_test_hybrid(store, snapshot_id, backend, provider, "người lao động")
+
+    assert second.passage_id in {item.passage_id for item in results}
+    assert first.passage_id not in {item.passage_id for item in results}
+
+
+def _weak_common_word_backend(tmp_path: Path) -> tuple[NationalStore, str, FakeEmbeddingProvider, PlannedHybridBackend]:
+    store = NationalStore(tmp_path)
+    document = _document(
+        "<p>Điều 1. Phạm vi</p><p>1. Nghị quyết quy định chung.</p>",
+        source_id="weak-common-word",
+        title="Nghị quyết thử nghiệm",
+    )
+    stored, _ = _persist_document(store, document)
+    snapshot_id = _snapshot(store, "snap-1", [stored.revision_id])
+    _, provider = _build_test_hybrid_index(store, snapshot_id)
+    record = next(
+        item
+        for item in LocalSearchBackend(store)._records[snapshot_id]
+        if item.kind == "clause"
+    )
+    backend = PlannedHybridBackend(
+        store,
+        fulltext_results=[replace(record, score=1.0)],
+        vector_results=[replace(record, score=0.9)],
+    )
+    return store, snapshot_id, provider, backend
+
+
+def test_hybrid_common_words_do_not_qualify_weak_evidence(tmp_path: Path) -> None:
+    store, snapshot_id, provider, backend = _weak_common_word_backend(tmp_path)
+
+    results = _search_test_hybrid(
+        store,
+        snapshot_id,
+        backend,
+        provider,
+        "Nghị quyết Sao Hỏa Lam",
+    )
+
+    assert results == []
+
+
+def test_hybrid_rejects_fabricated_name_from_calibration_set(tmp_path: Path) -> None:
+    store, snapshot_id, provider, backend = _weak_common_word_backend(tmp_path)
+
+    results = _search_test_hybrid(
+        store,
+        snapshot_id,
+        backend,
+        provider,
+        "Nghị quyết Sao Mộc Xanh",
+    )
+
+    assert results == []
+
+
+def test_hybrid_exact_number_and_coordinate_bypass_discriminative_tokens(
+    tmp_path: Path,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    _, provider = _build_test_hybrid_index(store, snapshot_id)
+    first, _ = _clause_pair(store, snapshot_id)
+    backend = PlannedHybridBackend(store, vector_results=[replace(first, score=0.5)])
+
+    by_number = _search_test_hybrid(
+        store,
+        snapshot_id,
+        backend,
+        provider,
+        "01/2024/QH15",
+    )
+    by_coordinate = _search_test_hybrid(
+        store,
+        snapshot_id,
+        backend,
+        provider,
+        "khoản 1 Điều 1",
+    )
+
+    assert by_number[0].passage_id == first.passage_id
+    assert by_number[0].match_reason == "hybrid"
+    assert by_coordinate[0].passage_id == first.passage_id
+    assert by_coordinate[0].match_reason == "hybrid"
 
 
 class FakeSynthesisModel:

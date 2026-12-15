@@ -1,0 +1,47 @@
+{
+  "fixture_version": 1,
+  "synthetic_fixture": true,
+  "origin": "Hand-authored pre-RRF calibration queries; disjoint from acceptance_cases.json and excluded from acceptance scoring.",
+  "queries": [
+    {
+      "query_id": "C01",
+      "kind": "near_synonym",
+      "query": "xe tự hành không người lái trên đường cao tốc"
+    },
+    {
+      "query_id": "C02",
+      "kind": "near_synonym",
+      "query": "giấy chứng nhận an toàn ắc quy cho phương tiện điện"
+    },
+    {
+      "query_id": "C03",
+      "kind": "near_synonym",
+      "query": "bảo vệ dữ liệu sinh trắc học của học sinh"
+    },
+    {
+      "query_id": "C04",
+      "kind": "near_synonym",
+      "query": "hồ sơ lưu nhật ký hoạt động sàn thương mại số"
+    },
+    {
+      "query_id": "C05",
+      "kind": "fabricated_name",
+      "query": "Nghị quyết Sao Mộc Xanh"
+    },
+    {
+      "query_id": "C06",
+      "kind": "fabricated_name",
+      "query": "Luật 998/2098/QH88 về du hành thời gian"
+    },
+    {
+      "query_id": "C07",
+      "kind": "fabricated_name",
+      "query": "Quyết định 779/2099/QĐ-UBND tỉnh Vân Hải"
+    },
+    {
+      "query_id": "C08",
+      "kind": "fabricated_name",
+      "query": "Thông tư 889/2098/TT-VHK về bảo tàng Sao Kim Tím"
+    }
+  ]
+}

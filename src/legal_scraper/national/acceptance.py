@@ -719,25 +719,21 @@ def _evaluate_case(case: Mapping[str, Any], result: Answer) -> dict[str, Any]:
     )
     fact_pass = all(str(fact) in combined_text for fact in case["expected_facts"])
     expected_citations = list(case["expected_citations"])
-    used_actual: set[int] = set()
+    matched_actual: set[int] = set()
     matched_expected = 0
     for expected in expected_citations:
         for index, citation in enumerate(citations):
-            if index in used_actual:
+            if index in matched_actual:
                 continue
             if _matches_citation(citation, expected):
-                used_actual.add(index)
+                matched_actual.add(index)
                 matched_expected += 1
                 break
-    correct_actual = sum(
-        1
-        for citation in citations
-        if any(_matches_citation(citation, expected) for expected in expected_citations)
-    )
+    correct_actual = len(matched_actual)
     unexpected_actual = len(citations) - correct_actual
     citation_pass = (
         matched_expected == len(expected_citations)
-        and (len(expected_citations) > 0 or len(citations) == 0)
+        and correct_actual == len(citations)
     )
     passed = answer_pass and fact_pass and citation_pass
     miss_category: str | None = None

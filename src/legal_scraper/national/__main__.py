@@ -13,6 +13,11 @@ from legal_scraper.national.acceptance import (
     run_acceptance,
     write_acceptance_report,
 )
+from legal_scraper.national.acceptance_real import (
+    run_acceptance_real,
+    summarize_acceptance_real,
+    write_acceptance_real_report,
+)
 from legal_scraper.national.catalog import ingest_supplemental_ids, inventory
 from legal_scraper.national.central_seeds import load_central_seeds
 from legal_scraper.national.coverage import build_coverage, write_coverage
@@ -47,7 +52,7 @@ from legal_scraper.national.source import (
     SourceRequestError,
     TaxonomyCatalog,
 )
-from legal_scraper.national.store import NationalStore
+from legal_scraper.national.store import NationalStore, default_data_dir
 from legal_scraper.national.sync import (
     create_snapshot_from_store,
     fetch_documents,
@@ -204,6 +209,16 @@ def _build_parser() -> argparse.ArgumentParser:
     acceptance_parser.add_argument("--cases", required=True, type=Path)
     acceptance_parser.add_argument("--output", required=True, type=Path)
     acceptance_parser.add_argument("--repeat", type=int, default=2)
+
+    acceptance_real_parser = subparsers.add_parser(
+        "acceptance-real",
+        help="Run real-case QA acceptance against a ready snapshot",
+    )
+    acceptance_real_parser.add_argument("--data-dir", type=Path)
+    acceptance_real_parser.add_argument("--snapshot-id", required=True)
+    acceptance_real_parser.add_argument("--cases", required=True, type=Path)
+    acceptance_real_parser.add_argument("--repeat", type=int, default=2)
+    acceptance_real_parser.add_argument("--output", required=True, type=Path)
 
     backup_parser = subparsers.add_parser(
         "backup",
@@ -506,11 +521,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:
             print(str(exc), file=sys.stderr)
             return 1
+        runs = report["runs"]
+        success = (
+            report["deterministic_repeat_equal"] is True
+            and len(runs) == args.repeat
+            and all(
+                run[mode]["overall_passed"] == run[mode]["cases"]
+                and run[mode]["citation_precision"] == 1.0
+                and run[mode]["citation_recall"] == 1.0
+                for run in runs
+                for mode in ("fulltext", "hybrid")
+            )
+        )
         _print_json(
             {
                 "output": str(output_path),
                 "case_count": report["case_count"],
                 "deterministic_repeat_equal": report["deterministic_repeat_equal"],
+                "passed": success,
                 "runs": [
                     {
                         "run": run["run"],
@@ -519,6 +547,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "answer_accuracy": run["fulltext"]["answer_accuracy"],
                             "fact_accuracy": run["fulltext"]["fact_accuracy"],
                             "citation_accuracy": run["fulltext"]["citation_accuracy"],
+                            "citation_precision": run["fulltext"]["citation_precision"],
+                            "citation_recall": run["fulltext"]["citation_recall"],
                             "miss_summary": run["fulltext"]["miss_summary"],
                         },
                         "hybrid": {
@@ -526,15 +556,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "answer_accuracy": run["hybrid"]["answer_accuracy"],
                             "fact_accuracy": run["hybrid"]["fact_accuracy"],
                             "citation_accuracy": run["hybrid"]["citation_accuracy"],
+                            "citation_precision": run["hybrid"]["citation_precision"],
+                            "citation_recall": run["hybrid"]["citation_recall"],
                             "miss_summary": run["hybrid"]["miss_summary"],
                         },
                         "discrepancy_count": len(run["discrepancies"]),
                     }
-                    for run in report["runs"]
+                    for run in runs
                 ],
             }
         )
-        return 0 if report["deterministic_repeat_equal"] else 1
+        return 0 if success else 1
+
+    if args.command == "acceptance-real":
+        try:
+            report = run_acceptance_real(
+                data_dir=args.data_dir or default_data_dir(),
+                snapshot_id=args.snapshot_id,
+                cases_path=args.cases,
+                repeat=args.repeat,
+            )
+            output_path = write_acceptance_real_report(report, args.output)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        summary = report.get("summary") or summarize_acceptance_real(report)
+        _print_json({"output": str(output_path), **summary})
+        return 0 if report.get("passed") is True else 1
 
     if args.command == "index":
         try:

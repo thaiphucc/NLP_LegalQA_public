@@ -261,6 +261,17 @@ def _candidate_matches_jurisdiction(candidate: dict[str, Any], wanted: str) -> b
     return False
 
 
+_AUXILIARY_MATCH_REASONS = frozenset({"parent", "related"})
+
+
+def _answerable_evidence(evidence: list[Evidence]) -> list[Evidence]:
+    return [
+        item
+        for item in evidence
+        if item.match_reason not in _AUXILIARY_MATCH_REASONS
+    ]
+
+
 def _usable_evidence(evidence: list[Evidence]) -> list[Evidence]:
     return [
         item
@@ -594,21 +605,22 @@ def _answer_lookup(
     if clarification is not None:
         return clarification
     assert filtered is not None
-    usable = _usable_evidence(filtered)
-    if not usable:
-        if filtered:
-            return _reply(
-                snapshot_id=snapshot_id,
-                mode="lookup",
-                status="insufficient_evidence",
-                reason="evidence_requires_review",
-                coverage=coverage,
-            )
+    answerable = _answerable_evidence(filtered)
+    usable = _usable_evidence(answerable)
+    if not answerable:
         return _reply(
             snapshot_id=snapshot_id,
             mode="lookup",
             status="out_of_coverage",
             reason="no_evidence_in_snapshot",
+            coverage=coverage,
+        )
+    if not usable:
+        return _reply(
+            snapshot_id=snapshot_id,
+            mode="lookup",
+            status="insufficient_evidence",
+            reason="evidence_requires_review",
             coverage=coverage,
         )
     if synthesis_model is not None:
@@ -621,20 +633,13 @@ def _answer_lookup(
             synthesis_model=synthesis_model,
         )
 
-    citations: list[Citation] = []
-    primary_evidence: Evidence | None = None
-    primary_citation: Citation | None = None
-    for item in usable:
-        citation = citation_for(item.span_id, snapshot_id, store=store)
-        if citation.status != "valid":
-            continue
-        citations.append(citation)
-        if primary_citation is None:
-            primary_citation = citation
-            primary_evidence = item
-        if len(citations) >= 3:
-            break
-    if primary_citation is None or primary_evidence is None:
+    primary_evidence = usable[0]
+    primary_citation = citation_for(
+        primary_evidence.span_id,
+        snapshot_id,
+        store=store,
+    )
+    if primary_citation.status != "valid":
         return _reply(
             snapshot_id=snapshot_id,
             mode="lookup",
@@ -650,7 +655,7 @@ def _answer_lookup(
         reason=None,
         coverage=coverage,
         answer=answer_text,
-        citations=tuple(citations),
+        citations=(primary_citation,),
     )
 
 
@@ -704,16 +709,9 @@ def _answer_applicability(
     if clarification is not None:
         return clarification
     assert filtered is not None
-    usable = _usable_evidence(filtered)
-    if not usable:
-        if filtered:
-            return _reply(
-                snapshot_id=snapshot_id,
-                mode="applicability",
-                status="insufficient_evidence",
-                reason="evidence_requires_review",
-                coverage=coverage,
-            )
+    answerable = _answerable_evidence(filtered)
+    usable = _usable_evidence(answerable)
+    if not answerable:
         return _reply(
             snapshot_id=snapshot_id,
             mode="applicability",
@@ -721,11 +719,19 @@ def _answer_applicability(
             reason="no_evidence_in_snapshot",
             coverage=coverage,
         )
+    if not usable:
+        return _reply(
+            snapshot_id=snapshot_id,
+            mode="applicability",
+            status="insufficient_evidence",
+            reason="evidence_requires_review",
+            coverage=coverage,
+        )
     from legal_scraper.national.applicability import resolve_applicability
 
     decision = resolve_applicability(
         question,
-        filtered,
+        usable,
         store=store,
         snapshot_id=snapshot_id,
     )

@@ -260,3 +260,54 @@ def test_natural_query_escapes_fulltext_and_adds_related_exception(
     assert "?" not in last_query
     assert "(" not in last_query
     assert any(item.match_reason == "related" and "Ngoại lệ đặc biệt" in item.text for item in results)
+
+
+def test_search_common_words_cannot_support_fabricated_name(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    document = make_source_document(
+        "<p>Điều 1. Phạm vi</p><p>1. Nghị quyết quy định chung.</p>",
+        source_id="common-word-doc",
+        document_number="98/2024/QH15",
+        title="Nghị quyết thử nghiệm",
+    )
+    _, revision_id, _ = persist_document(store, document)
+    store.create_snapshot("snap-1", [revision_id])
+
+    results = search(
+        "Nghị quyết Sao Hỏa Lam",
+        snapshot_id="snap-1",
+        jurisdiction=None,
+        as_of=None,
+        backend=LocalSearchBackend(store),
+        store=store,
+    )
+
+    assert results == []
+
+
+def test_search_missing_requested_article_returns_no_other_passage(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    document = make_source_document(
+        """
+        <p>Điều 1. Quy định đặc thù</p>
+        <p>1. Nội dung đặc thù về an toàn.</p>
+        <p>Điều 2. Quy định khác</p>
+        <p>1. Nội dung khác về trách nhiệm.</p>
+        """,
+        source_id="missing-coordinate-doc",
+        document_number="50/2024/QH15",
+        title="Luật quy định đặc thù",
+    )
+    _, revision_id, _ = persist_document(store, document)
+    store.create_snapshot("snap-1", [revision_id])
+
+    results = search(
+        "Luật 50/2024/QH15 Điều 9 quy định đặc thù gì?",
+        snapshot_id="snap-1",
+        jurisdiction=None,
+        as_of=None,
+        backend=LocalSearchBackend(store),
+        store=store,
+    )
+
+    assert results == []
