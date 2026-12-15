@@ -371,11 +371,26 @@ class AcceptanceSearchBackend:
             raise VectorIndexNotReadyError(
                 "hybrid spec does not match the stored index"
             )
+        if (
+            model_version is not None
+            and str(model_version) != str(record["model_version"])
+        ) or (
+            preprocessing is not None
+            and str(preprocessing) != str(record["preprocessing"])
+        ) or (
+            dimensions is not None
+            and int(dimensions) != int(record["dimensions"])
+        ):
+            raise VectorIndexNotReadyError(
+                "hybrid spec does not match the stored index"
+            )
+        pinned_model_name = str(record["model_name"])
         chunks = self.store.list_vector_chunks_for_snapshot(
             snapshot_id,
-            model_version=model_version,
-            preprocessing=preprocessing,
-            dimensions=dimensions,
+            model_name=pinned_model_name,
+            model_version=str(record["model_version"]),
+            preprocessing=str(record["preprocessing"]),
+            dimensions=int(record["dimensions"]),
             chunking_version=str(record["chunking_version"]),
         )
         allowed_docs = {str(item) for item in document_ids} if document_ids is not None else None

@@ -646,6 +646,7 @@ class Neo4jSearchBackend:
             WHERE p.revision_id = c.revision_id
               AND s.profile = 'hybrid'
               AND s.vector_index_name = $index_name
+              AND c.model_name = s.vector_model_name
               AND c.model_version = s.vector_model_version
               AND c.preprocessing = s.vector_preprocessing
               AND c.dimensions = s.vector_dimensions
@@ -1148,12 +1149,15 @@ def search(
     embedding_spec: EmbeddingSpec | None = None,
 ) -> list[Evidence]:
     if search_mode is None:
-        hybrid_record = (
-            store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
-            if store is not None
-            and hasattr(store, "get_snapshot_vector_index")
-            else None
-        )
+        hybrid_record = None
+        if store is not None:
+            pinned_getter = getattr(store, "get_pinned_snapshot_vector_index", None)
+            if callable(pinned_getter):
+                hybrid_record = pinned_getter(snapshot_id)
+            elif hasattr(store, "get_snapshot_vector_index"):
+                hybrid_record = store.get_snapshot_vector_index(
+                    snapshot_id, mode="hybrid"
+                )
         search_mode = "hybrid" if hybrid_record is not None else "fulltext"
     owns_driver = False
     if backend is None:

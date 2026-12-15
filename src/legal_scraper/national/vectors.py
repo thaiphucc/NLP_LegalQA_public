@@ -426,6 +426,7 @@ def input_hash_for(text: str) -> str:
 def vector_key_for(input_hash: str, spec: EmbeddingSpec) -> str:
     payload = {
         "input_hash": input_hash,
+        "model_name": spec.model_name,
         "preprocessing": spec.preprocessing,
         "model_version": spec.model_version,
         "dimensions": int(spec.dimensions),
@@ -711,6 +712,7 @@ def build_vector_index(
                 input_hash=input_by_key[key],
                 preprocessing=effective_spec.preprocessing,
                 model_version=effective_spec.model_version,
+                model_name=effective_spec.model_name,
                 dimensions=effective_spec.dimensions,
                 vector=validated,
                 now=now,
@@ -811,6 +813,7 @@ def snapshot_hybrid_manifest_data(
     spec = embedding_spec_from_index_record(record)
     chunks = store.list_vector_chunks_for_snapshot(
         snapshot_id,
+        model_name=spec.model_name,
         model_version=spec.model_version,
         preprocessing=spec.preprocessing,
         dimensions=spec.dimensions,

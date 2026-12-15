@@ -176,6 +176,16 @@ def test_active_snapshot_pointer_controls_latest_ready_and_api(
         assert client.get("/national/ready").status_code == 503
 
         store.create_snapshot("snap-a", [revision_id], status="ready", now=now)
+        assert store.get_active_snapshot() is None
+        assert store.get_active_snapshot_id() is None
+        assert latest_ready_snapshot(store) is None
+        assert client.get("/national/ready").status_code == 503
+
+        store.set_active_snapshot(
+            "snap-a",
+            manifest_hash="manifest-a",
+            now=now,
+        )
         active_a = store.get_active_snapshot()
         assert active_a is not None
         assert active_a["snapshot_id"] == "snap-a"
@@ -191,6 +201,15 @@ def test_active_snapshot_pointer_controls_latest_ready_and_api(
         response = client.get("/national/ready")
         assert response.status_code == 200
         assert response.json()["snapshot_id"] == "snap-a"
+
+        # Publishing a candidate snapshot must not disturb the serving pointer.
+        store.update_snapshot_status("snap-b", "publishing", now=now)
+        assert store.get_active_snapshot_id() == "snap-a"
+        assert latest_ready_snapshot(store) == "snap-a"
+        response = client.get("/national/ready")
+        assert response.status_code == 200
+        assert response.json()["snapshot_id"] == "snap-a"
+        store.update_snapshot_status("snap-b", "ready", now=now)
 
         switched = store.set_active_snapshot(
             "snap-b",
@@ -214,16 +233,6 @@ def test_active_snapshot_pointer_controls_latest_ready_and_api(
         assert back["snapshot_id"] == "snap-a"
         assert back["previous_snapshot_id"] == "snap-b"
         assert store.get_active_snapshot_id() == "snap-a"
-        assert latest_ready_snapshot(store) == "snap-a"
-        response = client.get("/national/ready")
-        assert response.status_code == 200
-        assert response.json()["snapshot_id"] == "snap-a"
-
-        # The pointer is authoritative even while the active snapshot is not ready.
-        store.update_snapshot_status("snap-a", "publishing")
-        assert latest_ready_snapshot(store) is None
-        assert client.get("/national/ready").status_code == 503
-        store.update_snapshot_status("snap-a", "ready")
         assert latest_ready_snapshot(store) == "snap-a"
         response = client.get("/national/ready")
         assert response.status_code == 200
@@ -373,6 +382,19 @@ def test_building_hybrid_index_pins_vector_config_against_later_rows(
     assert unpinned is not None
     assert unpinned["model_version"] == "test-model-v2"
 
+    store.save_snapshot_vector_index(
+        "snap-vector",
+        mode="hybrid",
+        model_name="local/another-embedding",
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=spec.dimensions,
+        chunking_version=spec.chunking_signature,
+        index_name="national_passage_embedding_alt",
+        chunk_count=77,
+        passage_count=77,
+        now=later,
+    )
     pinned_after = store.get_pinned_snapshot_vector_index("snap-vector")
     assert pinned_after is not None
     assert pinned_after["model_version"] == spec.model_version

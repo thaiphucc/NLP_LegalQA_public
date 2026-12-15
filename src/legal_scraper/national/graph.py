@@ -699,6 +699,7 @@ class GraphPublisher:
                       -[:HAS_PROVISION]->(:Provision)-[:HAS_PASSAGE]->(:Passage)
                       -[:HAS_CHUNK]->(c:PassageChunk)
                 WHERE s.profile = 'hybrid'
+                  AND c.model_name = s.vector_model_name
                   AND c.model_version = s.vector_model_version
                   AND c.preprocessing = s.vector_preprocessing
                   AND c.dimensions = s.vector_dimensions
@@ -787,6 +788,7 @@ class GraphPublisher:
                       -[:HAS_PROVISION]->(:Provision)-[:HAS_PASSAGE]->(:Passage)
                       -[r:HAS_CHUNK]->(c:PassageChunk)
                 WHERE s.profile = 'hybrid'
+                  AND c.model_name = s.vector_model_name
                   AND c.model_version = s.vector_model_version
                   AND c.preprocessing = s.vector_preprocessing
                   AND c.dimensions = s.vector_dimensions

@@ -782,7 +782,13 @@ def _answer_impl(
     }:
         raise AnswerError("retrieval_mode must be fulltext or hybrid")
     if question.retrieval_mode is None:
-        hybrid_record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+        pinned_getter = getattr(store, "get_pinned_snapshot_vector_index", None)
+        if callable(pinned_getter):
+            hybrid_record = pinned_getter(snapshot_id)
+        elif hasattr(store, "get_snapshot_vector_index"):
+            hybrid_record = store.get_snapshot_vector_index(snapshot_id, mode="hybrid")
+        else:
+            hybrid_record = None
         question = replace(
             question,
             retrieval_mode="hybrid" if hybrid_record is not None else "fulltext",

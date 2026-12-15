@@ -139,7 +139,7 @@ def test_publish_is_idempotent_replaces_passage_handles_missing_target_and_recov
         content="<p>Điều 1. Phạm vi</p><p>Nội dung phiên bản một.</p>",
     )
     snapshot_one = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(snapshot_one, [revision_one])
+    store.create_snapshot(snapshot_one, [revision_one], status="pending")
     report_one = publish(
         snapshot_one,
         store=store,
@@ -182,7 +182,7 @@ def test_publish_is_idempotent_replaces_passage_handles_missing_target_and_recov
     )
     store_parsed_document(store, parsed_two)
     snapshot_two = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(snapshot_two, [revision_two])
+    store.create_snapshot(snapshot_two, [revision_two], status="pending")
     report_two = publish(
         snapshot_two,
         store=store,
@@ -224,7 +224,7 @@ def test_publish_is_idempotent_replaces_passage_handles_missing_target_and_recov
     )
     store_parsed_document(store, parsed_missing)
     snapshot_missing = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(snapshot_missing, [stored_missing.revision_id])
+    store.create_snapshot(snapshot_missing, [stored_missing.revision_id], status="pending")
     report_missing = publish(
         snapshot_missing,
         store=store,
@@ -241,7 +241,7 @@ def test_publish_is_idempotent_replaces_passage_handles_missing_target_and_recov
         content="<p>Điều 1. Phạm vi</p><p>Nội dung cần phục hồi.</p>",
     )
     snapshot_recovery = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(snapshot_recovery, [recovery_revision])
+    store.create_snapshot(snapshot_recovery, [recovery_revision], status="pending")
     with pytest.raises(PublishInterrupted) as excinfo:
         publish(
             snapshot_recovery,
@@ -319,7 +319,7 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
         ),
     )
     fulltext_snapshot = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(fulltext_snapshot, [revision_id])
+    store.create_snapshot(fulltext_snapshot, [revision_id], status="pending")
     fulltext_report = publish(
         fulltext_snapshot,
         store=store,
@@ -331,7 +331,7 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
     assert fulltext_report.updated_revisions == 1
 
     snapshot_id = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(snapshot_id, [revision_id])
+    store.create_snapshot(snapshot_id, [revision_id], status="pending")
     spec = EmbeddingSpec(
         model_name="integration/test-embedding",
         model_version="integration-v1",
@@ -402,7 +402,7 @@ def test_hybrid_publish_creates_online_vector_index_and_scopes_search(
         ),
     )
     recovery_snapshot = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(recovery_snapshot, [recovery_revision])
+    store.create_snapshot(recovery_snapshot, [recovery_revision], status="pending")
     build_vector_index(
         store,
         recovery_snapshot,
@@ -529,7 +529,7 @@ def test_republish_reconciles_changed_document_regions_without_stale_edges(
         now=now,
     )
     first_snapshot = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(first_snapshot, [revision_id])
+    store.create_snapshot(first_snapshot, [revision_id], status="pending")
     first = publish(
         first_snapshot,
         store=store,
@@ -546,7 +546,7 @@ def test_republish_reconciles_changed_document_regions_without_stale_edges(
         now=now,
     )
     second_snapshot = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(second_snapshot, [revision_id])
+    store.create_snapshot(second_snapshot, [revision_id], status="pending")
     second = publish(
         second_snapshot,
         store=store,
@@ -563,7 +563,7 @@ def test_republish_reconciles_changed_document_regions_without_stale_edges(
         now=now,
     )
     third_snapshot = f"snap-{uuid.uuid4().hex}"
-    store.create_snapshot(third_snapshot, [revision_id])
+    store.create_snapshot(third_snapshot, [revision_id], status="pending")
     third = publish(
         third_snapshot,
         store=store,

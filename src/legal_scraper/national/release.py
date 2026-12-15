@@ -771,6 +771,7 @@ def build_manifest(
                 "end_offset": int(chunk["end_offset"]),
                 "text": str(chunk["text"]),
                 "vector_key": str(chunk["vector_key"]),
+                "model_name": str(chunk["model_name"]),
                 "model_version": str(chunk["model_version"]),
                 "preprocessing": str(chunk["preprocessing"]),
                 "dimensions": int(chunk["dimensions"]),
@@ -1733,13 +1734,20 @@ def publish(
     try:
         publisher = GraphPublisher(driver, effective_store_id)
         publisher.verify_store_identity()
+        status = str(snapshot.get("status") or "")
+        if status not in {"pending", "publishing", "ready"}:
+            raise ReleaseManifestError(
+                f"snapshot is not publishable in status {status}: {snapshot_id}"
+            )
         manifest_path_on_disk = store.releases_dir / snapshot_id / "manifest.json"
         sha_path_on_disk = store.releases_dir / snapshot_id / "manifest.sha256"
-        published_artifact_exists = (
-            manifest_path_on_disk.is_file() and sha_path_on_disk.is_file()
+        artifact_present = (
+            manifest_path_on_disk.exists() or sha_path_on_disk.exists()
         )
-        if str(snapshot.get("status") or "") == "ready" and published_artifact_exists:
+        artifact: ManifestArtifact | None = None
+        if status == "ready" or artifact_present:
             artifact = load_manifest(store, snapshot_id)
+        if artifact is not None:
             payload = artifact.payload
             if str(payload.get("snapshot_id") or "") != snapshot_id:
                 raise ReleaseManifestError(
@@ -1758,17 +1766,20 @@ def publish(
                     "published manifest revisions do not match snapshot revisions"
                 )
             verify_manifest(store, payload)
-            report = publisher.publish_manifest(
-                payload,
-                artifact.manifest_hash,
-                profile=profile,
-                interrupt_after=interrupt_after,
-                now=now,
-            )
-            return dataclasses.replace(report, manifest_path=str(artifact.path))
-        manifest = build_manifest(store, snapshot_id, profile=profile)
-        verify_manifest(store, manifest)
-        artifact = write_manifest(store, manifest)
+            if status == "ready":
+                report = publisher.publish_manifest(
+                    payload,
+                    artifact.manifest_hash,
+                    profile=profile,
+                    interrupt_after=interrupt_after,
+                    now=now,
+                )
+                return dataclasses.replace(report, manifest_path=str(artifact.path))
+            manifest = payload
+        else:
+            manifest = build_manifest(store, snapshot_id, profile=profile)
+            verify_manifest(store, manifest)
+            artifact = write_manifest(store, manifest)
         relative_manifest = str(artifact.path.relative_to(store.data_dir))
         store.update_snapshot_status(
             snapshot_id,

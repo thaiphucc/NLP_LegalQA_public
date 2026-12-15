@@ -32,6 +32,7 @@ def _tt03_store(tmp_path: Path) -> tuple[NationalStore, LocalSearchBackend]:
     )
     _, revision_id, _ = persist_document(store, document)
     store.create_snapshot("snap-1", [revision_id])
+    store.set_active_snapshot("snap-1", manifest_hash="fixture-manifest")
     return store, LocalSearchBackend(store)
 
 

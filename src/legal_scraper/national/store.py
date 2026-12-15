@@ -1062,6 +1062,44 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             "ALTER TABLE snapshots ADD COLUMN vector_preprocessing TEXT",
             "ALTER TABLE snapshots ADD COLUMN vector_dimensions INTEGER",
             "ALTER TABLE snapshots ADD COLUMN vector_chunking_version TEXT",
+            "ALTER TABLE embedding_vectors ADD COLUMN model_name TEXT NOT NULL DEFAULT 'bkai-foundation-models/vietnamese-bi-encoder'",
+            """
+            CREATE TABLE snapshot_vector_indexes_v2 (
+                snapshot_id TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'hybrid',
+                model_name TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                preprocessing TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                chunking_version TEXT NOT NULL,
+                index_name TEXT NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                passage_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (
+                    snapshot_id,
+                    model_name,
+                    model_version,
+                    preprocessing,
+                    dimensions,
+                    chunking_version
+                )
+            )
+            """,
+            """
+            INSERT INTO snapshot_vector_indexes_v2(
+                snapshot_id, mode, model_name, model_version, preprocessing,
+                dimensions, chunking_version, index_name, chunk_count,
+                passage_count, created_at, updated_at
+            )
+            SELECT snapshot_id, mode, model_name, model_version, preprocessing,
+                   dimensions, chunking_version, index_name, chunk_count,
+                   passage_count, created_at, updated_at
+            FROM snapshot_vector_indexes
+            """,
+            "DROP TABLE snapshot_vector_indexes",
+            "ALTER TABLE snapshot_vector_indexes_v2 RENAME TO snapshot_vector_indexes",
             """
             CREATE TABLE active_snapshot (
                 slot TEXT PRIMARY KEY CHECK (slot = 'serving'),
@@ -3601,19 +3639,6 @@ class NationalStore:
                         timestamp,
                     ),
                 )
-            if status == "ready":
-                active = connection.execute(
-                    "SELECT snapshot_id FROM active_snapshot WHERE slot = 'serving'"
-                ).fetchone()
-                if active is None:
-                    connection.execute(
-                        """
-                        INSERT INTO active_snapshot(
-                            slot, snapshot_id, activated_at, manifest_hash
-                        ) VALUES ('serving', ?, ?, ?)
-                        """,
-                        (snapshot_id, timestamp, manifest_path),
-                    )
         return snapshot_id
 
     def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
@@ -4599,6 +4624,7 @@ class NationalStore:
         input_hash: str,
         preprocessing: str,
         model_version: str,
+        model_name: str = "",
         dimensions: int,
         vector: Sequence[float],
         now: datetime | None = None,
@@ -4610,14 +4636,15 @@ class NationalStore:
                 """
                 INSERT OR IGNORE INTO embedding_vectors(
                     vector_key, input_hash, preprocessing, model_version,
-                    dimensions, vector_blob, byte_size, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    model_name, dimensions, vector_blob, byte_size, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     vector_key,
                     input_hash,
                     preprocessing,
                     model_version,
+                    model_name,
                     int(dimensions),
                     packed,
                     len(packed),
@@ -4628,7 +4655,8 @@ class NationalStore:
                 return True
             existing = connection.execute(
                 """
-                SELECT input_hash, preprocessing, model_version, dimensions, vector_blob
+                SELECT input_hash, preprocessing, model_version, model_name,
+                       dimensions, vector_blob
                 FROM embedding_vectors WHERE vector_key = ?
                 """,
                 (vector_key,),
@@ -4639,6 +4667,7 @@ class NationalStore:
             existing["input_hash"] != input_hash
             or existing["preprocessing"] != preprocessing
             or existing["model_version"] != model_version
+            or existing["model_name"] != model_name
             or int(existing["dimensions"]) != int(dimensions)
             or bytes(existing["vector_blob"]) != packed
         ):
@@ -4662,12 +4691,16 @@ class NationalStore:
     def count_embedding_vectors(
         self,
         *,
+        model_name: str | None = None,
         model_version: str | None = None,
         preprocessing: str | None = None,
         dimensions: int | None = None,
     ) -> int:
         clauses: list[str] = []
         params: list[Any] = []
+        if model_name is not None:
+            clauses.append("model_name = ?")
+            params.append(model_name)
         if model_version is not None:
             clauses.append("model_version = ?")
             params.append(model_version)
@@ -4740,6 +4773,7 @@ class NationalStore:
     @staticmethod
     def _vector_filters(
         *,
+        model_name: str | None = None,
         model_version: str | None = None,
         preprocessing: str | None = None,
         dimensions: int | None = None,
@@ -4747,6 +4781,9 @@ class NationalStore:
     ) -> tuple[list[str], list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
+        if model_name is not None:
+            clauses.append("ev.model_name = ?")
+            params.append(model_name)
         if model_version is not None:
             clauses.append("ev.model_version = ?")
             params.append(model_version)
@@ -4766,6 +4803,7 @@ class NationalStore:
         extra_clauses: Sequence[str],
         extra_params: Sequence[Any],
         *,
+        model_name: str | None = None,
         model_version: str | None = None,
         preprocessing: str | None = None,
         dimensions: int | None = None,
@@ -4774,6 +4812,7 @@ class NationalStore:
         clauses = ["ev.input_hash = vc.input_hash", *extra_clauses]
         params = list(extra_params)
         filter_clauses, filter_params = self._vector_filters(
+            model_name=model_name,
             model_version=model_version,
             preprocessing=preprocessing,
             dimensions=dimensions,
@@ -4782,8 +4821,9 @@ class NationalStore:
         clauses.extend(filter_clauses)
         params.extend(filter_params)
         query = f"""
-            SELECT vc.*, ev.model_version, ev.preprocessing, ev.dimensions,
-                   ev.vector_blob, ev.byte_size, ev.created_at AS vector_created_at
+            SELECT vc.*, ev.model_name, ev.model_version, ev.preprocessing,
+                   ev.dimensions, ev.vector_blob, ev.byte_size,
+                   ev.created_at AS vector_created_at
             FROM vector_chunks vc
             JOIN embedding_vectors ev ON ev.vector_key = vc.vector_key
             WHERE {' AND '.join(clauses)}
@@ -4803,6 +4843,7 @@ class NationalStore:
         self,
         revision_id: str,
         *,
+        model_name: str | None = None,
         model_version: str | None = None,
         preprocessing: str | None = None,
         dimensions: int | None = None,
@@ -4811,6 +4852,7 @@ class NationalStore:
         return self._vector_chunk_rows(
             ["vc.revision_id = ?"],
             [revision_id],
+            model_name=model_name,
             model_version=model_version,
             preprocessing=preprocessing,
             dimensions=dimensions,
@@ -4821,6 +4863,7 @@ class NationalStore:
         self,
         snapshot_id: str,
         *,
+        model_name: str | None = None,
         model_version: str | None = None,
         preprocessing: str | None = None,
         dimensions: int | None = None,
@@ -4833,6 +4876,7 @@ class NationalStore:
                 ")"
             ],
             [snapshot_id],
+            model_name=model_name,
             model_version=model_version,
             preprocessing=preprocessing,
             dimensions=dimensions,
@@ -4877,10 +4921,10 @@ class NationalStore:
                     passage_count, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(
-                    snapshot_id, model_version, preprocessing, dimensions, chunking_version
+                    snapshot_id, model_name, model_version, preprocessing,
+                    dimensions, chunking_version
                 ) DO UPDATE SET
                     mode = excluded.mode,
-                    model_name = excluded.model_name,
                     index_name = excluded.index_name,
                     chunk_count = excluded.chunk_count,
                     passage_count = excluded.passage_count,
@@ -4958,6 +5002,7 @@ class NationalStore:
                 JOIN snapshot_vector_indexes vi
                   ON vi.snapshot_id = s.snapshot_id
                  AND vi.mode = 'hybrid'
+                 AND vi.model_name = s.vector_model_name
                  AND vi.model_version = s.vector_model_version
                  AND vi.preprocessing = s.vector_preprocessing
                  AND vi.dimensions = s.vector_dimensions
