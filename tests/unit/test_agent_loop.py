@@ -554,6 +554,7 @@ def test_model_call_budget_stops_before_extra_model_call() -> None:
     assert result.usage.tool_calls == 1
     assert result.claims == []
     assert result.evidence == []
+    assert result.missing == []
 
 
 def test_verification_budget_must_cover_every_claim() -> None:
@@ -1025,6 +1026,8 @@ def test_terminal_actions_are_structured() -> None:
     assert "loại xe" in abstain_result.answer
     assert abstain_result.claims == []
     assert abstain_result.evidence == []
+    assert abstain_result.missing == abstain.missing
+    assert abstain_result.missing == ["ngày xảy ra hành vi", "loại xe"]
     assert abstain_tools.executed == []
     assert abstain_result.trace[-1].stop_reason == "abstained"
 

@@ -912,6 +912,7 @@ def run_agent(
                 status="abstained",
                 answer=answer,
                 stop_reason="abstained",
+                missing=list(action.missing),
             )
         if isinstance(action, SubmitAnswerAction):
             result = _process_submit(state, action, turn)
