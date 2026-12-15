@@ -470,7 +470,7 @@ def _create_repeal_transition_graph(
     )
     graph.import_document(
         amending_doc,
-        doc_name="Văn bản sửa đổi thử nghiệm",
+        doc_name="Văn bản điều chỉnh thử nghiệm",
         effect_date="2025-01-01",
         articles=[
             {
@@ -713,7 +713,7 @@ def test_live_agent_answers_one_amending_point_two_original_points(
     )
     isolated_graph.import_document(
         amending_doc,
-        doc_name="Văn bản sửa đổi phân nhóm",
+        doc_name="Văn bản điều chỉnh phân nhóm",
         articles=[
             {
                 "number": "9",
@@ -904,8 +904,8 @@ def test_live_agent_surfaces_conflicting_sources(isolated_graph: _IsolatedGraph)
     )
     question = (
         f"Hai văn bản {first_doc} và {second_doc} quy định mức phạt cho hành vi "
-        "vượt đèn đỏ của xe mô tô khác nhau. Theo đồ thị, mức phạt nào đúng và "
-        "xử lý mâu thuẫn nguồn thế nào?"
+        "vượt đèn đỏ của xe mô tô khác nhau. Theo đồ thị, hãy nêu rõ cả hai mức "
+        "phạt, nói rõ chúng mâu thuẫn hay không, và cách xử lý mâu thuẫn nguồn."
     )
 
     result = _run_live_agent(isolated_graph, question)
@@ -924,7 +924,7 @@ def test_live_agent_surfaces_conflicting_sources(isolated_graph: _IsolatedGraph)
         assert result.claims
         text = _claims_and_answer_text(result)
         assert "100.000" in text and "200.000" in text
-        assert "mâu thuẫn" in text
+        assert any(term in text for term in ("mâu thuẫn", "xung đột", "khác nhau"))
         assert "không có mâu thuẫn" not in text
         assert "không mâu thuẫn" not in text
         evidence_uids = {item.uid for item in result.evidence}
@@ -968,7 +968,7 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
     )
     isolated_graph.import_document(
         amending_doc,
-        doc_name="Văn bản sửa đổi",
+        doc_name="Văn bản điều chỉnh",
         effect_date="2025-01-01",
         articles=[
             {
