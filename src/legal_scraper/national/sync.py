@@ -1252,9 +1252,9 @@ def _snapshot_reusable(
     if not _snapshot_coverage_matches(store, candidate, coverage_path):
         return False
     if profile == "hybrid":
-        from legal_scraper.national.vectors import embedding_spec_from_env
+        from legal_scraper.national.vectors import resolve_local_embedding_spec
 
-        expected = embedding_spec_from_env()
+        expected = resolve_local_embedding_spec()
         pinned = {
             "vector_index_name": str(candidate.get("vector_index_name") or ""),
             "vector_model_name": str(candidate.get("vector_model_name") or ""),

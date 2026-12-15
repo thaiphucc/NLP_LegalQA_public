@@ -966,3 +966,94 @@ def test_coverage_without_documents_marks_ratios_unavailable(tmp_path: Path) -> 
     assert ratio["status"] == "unavailable"
     assert ratio["denominator"] == 0
     assert "value" not in ratio
+
+
+def test_hybrid_snapshot_reuse_resolves_cached_hf_main_without_loading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import legal_scraper.national.vectors as vectors_module
+
+    store = NationalStore(tmp_path / "store")
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    document = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung cho phép tái sử dụng hybrid.</p>",
+        source_id="hfcache-reuse",
+    )
+    report = sync_documents(store, [document], now=now)
+    assert report.errors == ()
+    revision_ids = sync_module.current_parsed_revision_ids(store)
+    assert revision_ids
+
+    snapshot_id, _ = sync_module.create_snapshot_from_store(store, now=now)
+    commit = "a" * 40
+    spec = EmbeddingSpec(
+        model_name="local/hfcache-embedding",
+        model_version=commit,
+        preprocessing="hfcache-preprocess-v1",
+        dimensions=4,
+        index_name="national_passage_embedding",
+        max_chunk_chars=120,
+        chunking_version="structural-line-sentence-v1",
+    )
+    store.pin_snapshot_vector_config(
+        snapshot_id,
+        profile="hybrid",
+        index_name=spec.index_name,
+        model_name=spec.model_name,
+        model_version=spec.model_version,
+        preprocessing=spec.preprocessing,
+        dimensions=spec.dimensions,
+        chunking_version=spec.chunking_signature,
+    )
+    snapshot = store.get_snapshot(snapshot_id)
+    assert snapshot is not None
+
+    hub = tmp_path / "hf-cache"
+    model_dir = hub / "models--local--hfcache-embedding"
+    snapshot_dir = model_dir / "snapshots" / commit
+    snapshot_dir.mkdir(parents=True)
+    (snapshot_dir / "config.json").write_text("{}", encoding="utf-8")
+    refs = model_dir / "refs"
+    refs.mkdir()
+    (refs / "main").write_text(commit, encoding="utf-8")
+
+    monkeypatch.delenv("NATIONAL_VECTOR_MODEL_PATH", raising=False)
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(hub))
+    monkeypatch.setenv("NATIONAL_VECTOR_MODEL", spec.model_name)
+    monkeypatch.setenv("NATIONAL_VECTOR_MODEL_VERSION", "main")
+    monkeypatch.setenv("NATIONAL_VECTOR_PREPROCESSING", spec.preprocessing)
+    monkeypatch.setenv("NATIONAL_VECTOR_DIMENSIONS", str(spec.dimensions))
+    monkeypatch.setenv("NATIONAL_VECTOR_INDEX_NAME", spec.index_name)
+    monkeypatch.setenv("NATIONAL_VECTOR_MAX_CHUNK_CHARS", str(spec.max_chunk_chars))
+    monkeypatch.setattr(
+        vectors_module.LocalVietnameseEmbeddingProvider,
+        "_load",
+        lambda self: (_ for _ in ()).throw(AssertionError("model must not load")),
+    )
+
+    resolved = vectors_module.resolve_local_embedding_spec()
+    assert resolved.model_version == commit
+    assert resolved.model_name == spec.model_name
+    assert resolved.chunking_signature == spec.chunking_signature
+    assert sync_module._snapshot_reusable(
+        store,
+        snapshot,
+        current_revision_ids=revision_ids,
+        current_metadata_hash=store.current_snapshot_metadata_hash(revision_ids),
+        coverage_path=None,
+        profile="hybrid",
+        require_ready_profile=True,
+    ) is True
+
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "missing-hf-cache"))
+    with pytest.raises(vectors_module.VectorIndexNotReadyError):
+        sync_module._snapshot_reusable(
+            store,
+            snapshot,
+            current_revision_ids=revision_ids,
+            current_metadata_hash=store.current_snapshot_metadata_hash(revision_ids),
+            coverage_path=None,
+            profile="hybrid",
+            require_ready_profile=True,
+        )

@@ -305,6 +305,17 @@ class LocalVietnameseEmbeddingProvider:
         return _validate_vector(raw, self.spec.dimensions)
 
 
+def resolve_local_embedding_spec(
+    spec: EmbeddingSpec | None = None,
+    *,
+    model_path: str | Path | None = None,
+) -> EmbeddingSpec:
+    """Resolve the configured local model path/revision without loading weights."""
+    effective_spec = spec or embedding_spec_from_env()
+    _, resolved_version = _resolve_local_model(effective_spec, model_path)
+    return replace(effective_spec, model_version=resolved_version)
+
+
 def create_local_embedding_provider(
     spec: EmbeddingSpec | None = None,
     *,
