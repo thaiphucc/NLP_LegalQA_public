@@ -252,6 +252,38 @@ def test_agent_renders_sources_by_evidence_id_without_fake_score(agent_chat):
     assert "SECRET_PROMPT_CONTENT" not in trace_text
 
 
+def test_agent_partial_answer_does_not_duplicate_missing_disclosure(agent_chat):
+    start, state = agent_chat
+    missing_item = "Phần 2 chưa đủ căn cứ kiểm chứng: temporal_basis_missing."
+    state["chat_response"] = {
+        "answer": (
+            "Nhận định A.\n\n"
+            "Chưa đủ căn cứ để kết luận đầy đủ các phần sau:\n"
+            f"- {missing_item}"
+        ),
+        "intent": "retrieve",
+        "mode": "real",
+        "strategy": "agent",
+        "status": "answered",
+        "stop_reason": "partial_verification",
+        "claims": [{"text": "Nhận định A.", "evidence_ids": [EV1]}],
+        "sources": [SOURCE_A],
+        "trace": [],
+        "missing": [missing_item],
+        "timings": {"total": 0.3},
+    }
+    app = start()
+
+    app.chat_input[0].set_value("Câu hỏi nhiều vế").run()
+
+    assert not app.exception
+    visible = _all_visible_text(app)
+    assert visible.count("Nhận định A.") == 1
+    assert visible.count(missing_item) == 1
+    assert not any("Phần chưa đủ căn cứ" in item.value for item in app.warning)
+    assert any(panel.label.startswith("Xem căn cứ") for panel in app.expander)
+
+
 def test_agent_clarification_status_is_visible_and_history_preserved(agent_chat):
     start, state = agent_chat
     state["chat_response"] = {

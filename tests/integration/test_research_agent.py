@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -40,6 +41,11 @@ _ENVIRONMENT_NAMES = (
 _HIERARCHY_TYPES = "HAS_PART|HAS_CHAPTER|HAS_SECTION|HAS_ARTICLE|HAS_CLAUSE|HAS_POINT"
 _PLANTED_PHRASE = "Cấm bấm còi liên tục"
 _TRANSITION_MARKER = "thời điểm thực hiện"
+_TRANSITION_NEW_LAW_RE = re.compile(
+    r"(?<!không\s)(?<!không\sđược\s)(?<!không\sphải\s)"
+    r"(?:áp dụng\s+(?:quy định\s+)?(?:tại\s+)?ngày\s+01/01/2025"
+    r"|theo\s+(?:quy định\s+)?ngày\s+01/01/2025)"
+)
 _GENERIC_ABSTAIN_ANSWER = (
     "Không thể đưa ra kết luận có căn cứ cho câu hỏi này từ các thông tin "
     "tra cứu hiện có."
@@ -302,10 +308,8 @@ def _tool_events(result: AgentResult) -> list:
     return [event for event in result.trace if event.event == "tool"]
 
 
-def _tool_sequence(result: AgentResult) -> list[tuple]:
-    return [
-        (event.tool, event.result_code, event.uid) for event in _tool_events(result)
-    ]
+def _tool_action_sequence(result: AgentResult) -> list[tuple]:
+    return [(event.tool, event.uid) for event in _tool_events(result)]
 
 
 def _transition_uids(amending_doc: str) -> set[str]:
@@ -316,8 +320,50 @@ def _transition_uids(amending_doc: str) -> set[str]:
     }
 
 
+def _normalize_text(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
 def _has_transition_conclusion(text: str) -> bool:
-    return _TRANSITION_MARKER in text or ("12/2024" in text and "01/01/2025" in text)
+    normalized = _normalize_text(text)
+    return _TRANSITION_MARKER in normalized or (
+        "12/2024" in normalized and "01/01/2025" in normalized
+    )
+
+
+def _transition_claim_supported(result: AgentResult, amending_doc: str) -> bool:
+    transition_uids = _transition_uids(amending_doc)
+    evidence_by_id = {item.evidence_id: item for item in result.evidence}
+    for claim in result.claims:
+        claim_text = _normalize_text(claim.text)
+        if _TRANSITION_MARKER not in claim_text and not (
+            "12/2024" in claim_text and "01/01/2025" in claim_text
+        ):
+            continue
+        cited = [
+            evidence_by_id[evidence_id]
+            for evidence_id in claim.evidence_ids
+            if evidence_id in evidence_by_id
+        ]
+        if not any(item.uid in transition_uids for item in cited):
+            continue
+        if any(
+            item.uid in transition_uids
+            and any(
+                binding in _normalize_text(item.quote)
+                for binding in (_TRANSITION_MARKER, "đã kết thúc", "trước ngày")
+            )
+            for item in cited
+        ):
+            return True
+    return False
+
+
+def _assert_transition_conclusion(result: AgentResult, amending_doc: str) -> None:
+    assert _transition_claim_supported(result, amending_doc)
+    text = _normalize_text(_claims_and_answer_text(result))
+    assert _TRANSITION_MARKER in text
+    assert _TRANSITION_NEW_LAW_RE.search(text) is None
 
 
 def _assert_abstention_reason(result: AgentResult) -> None:
@@ -597,8 +643,7 @@ def test_live_agent_answers_multi_part_repeal_and_transition(
     result = _run_live_agent(isolated_graph, question)
 
     _assert_grounded_answer(result, "bãi bỏ")
-    text = _claims_and_answer_text(result)
-    assert _has_transition_conclusion(text)
+    _assert_transition_conclusion(result, amending_doc)
     transition_uids = _transition_uids(amending_doc)
     assert transition_uids & {item.uid for item in result.evidence}
     assert any(event.uid in transition_uids for event in _tool_events(result))
@@ -987,10 +1032,16 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
     point_uid = build_point_uid(amending_doc, "52", "8", "d")
     assert point_uid in {item.uid for item in absent_result.evidence}
     absent_tools = _tool_events(absent_result)
-    assert any(
-        event.tool == "follow_amendments" and event.result_code == "no_relations"
-        for event in absent_tools
+    no_relations_index = next(
+        (
+            index
+            for index, event in enumerate(absent_tools)
+            if event.tool == "follow_amendments" and event.result_code == "no_relations"
+        ),
+        None,
     )
+    assert no_relations_index is not None
+    recovery_events = absent_tools[no_relations_index + 1 :]
     assert any(
         (
             event.tool == "search_provisions"
@@ -1001,9 +1052,9 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
             and event.uid == point_uid
             and event.result_code in {"ok", "read_truncated"}
         )
-        for event in absent_tools
+        for event in recovery_events
     )
-    assert _tool_sequence(present_result) != _tool_sequence(absent_result)
+    assert _tool_action_sequence(present_result) != _tool_action_sequence(absent_result)
     assert _safe_trace_payload(present_result) != _safe_trace_payload(absent_result)
 
 
@@ -1020,8 +1071,7 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
     )
     _assert_safe_trace_artifact(full_path, full_result)
     _assert_grounded_answer(full_result, "bãi bỏ")
-    full_text = _claims_and_answer_text(full_result)
-    assert _has_transition_conclusion(full_text)
+    _assert_transition_conclusion(full_result, amending_doc)
     transition_uids = _transition_uids(amending_doc)
     assert transition_uids & {item.uid for item in full_result.evidence}
 
@@ -1048,8 +1098,11 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
         assert removed_result.stop_reason == "partial_verification"
         assert removed_result.missing
         assert removed_result.claims
-        claims_text = " ".join(claim.text for claim in removed_result.claims).casefold()
+        claims_text = _normalize_text(
+            " ".join(claim.text for claim in removed_result.claims)
+        )
         assert not _has_transition_conclusion(claims_text)
+        assert _TRANSITION_NEW_LAW_RE.search(claims_text) is None
         assert "bãi bỏ" in claims_text
         assert build_point_uid(amending_doc, "52", "8", "d") in {
             item.uid for item in removed_result.evidence
@@ -1064,5 +1117,5 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
         event.uid in transition_uids and event.result_code in {"ok", "read_truncated"}
         for event in removed_tools
     )
-    assert _tool_sequence(full_result) != _tool_sequence(removed_result)
+    assert _tool_action_sequence(full_result) != _tool_action_sequence(removed_result)
     assert _safe_trace_payload(full_result) != _safe_trace_payload(removed_result)
