@@ -62,6 +62,8 @@ PROFILE_FIELDS: tuple[tuple[str, str], ...] = (
 )
 TRISTATE_OPTIONS = ("Chưa xác nhận", "Có", "Không")
 TRISTATE_VALUES = {"Chưa xác nhận": None, "Có": True, "Không": False}
+PROFILE_LABELS = dict(PROFILE_FIELDS)
+TRACE_CHANGE_FIELDS = frozenset({"offense", "profile.ordinary_conduct"})
 
 MISSING_FIELD_LABELS = {
     "incident_date": "ngày xảy ra hành vi",
@@ -105,6 +107,22 @@ def group_sources(sources: list[dict[str, Any]]) -> tuple[list[dict], list[dict]
     return evidence, transition
 
 
+def _changed_payload_fields(
+    current: dict[str, Any], submitted: dict[str, Any]
+) -> set[str]:
+    """Return flattened request paths whose values differ between payloads."""
+    changed: set[str] = set()
+    for field in ("query", "incident_date", "offense", "mode"):
+        if current.get(field) != submitted.get(field):
+            changed.add(field)
+    current_profile = current.get("profile") or {}
+    submitted_profile = submitted.get("profile") or {}
+    for field in set(current_profile) | set(submitted_profile):
+        if current_profile.get(field) != submitted_profile.get(field):
+            changed.add(f"profile.{field}")
+    return changed
+
+
 def missing_field_label(field: str | None) -> str:
     return MISSING_FIELD_LABELS.get(field or "", field or "")
 
@@ -117,9 +135,12 @@ def _set_fixed_mode() -> None:
 
 def _render_source(source: dict[str, Any]) -> None:
     st.write(source["quote"])
-    st.caption(f"{source['document_number']} · {source['locator']}")
     source_url = source["source_url"]
     parsed = urlsplit(source_url)
+    details = f"{source['document_number']} · {source['locator']}"
+    if parsed.hostname:
+        details += f" · {parsed.hostname}"
+    st.caption(details)
     if parsed.scheme == "https":
         st.link_button("Mở nguồn chính thức", source_url)
 
@@ -150,6 +171,27 @@ def _render_result(result: dict[str, Any]) -> None:
             st.subheader("Căn cứ chuyển tiếp")
             for source in transition:
                 _render_source(source)
+
+        trace = st.session_state.get("discovery_trace") or {}
+        submitted = st.session_state.get("submitted_payload") or {}
+        with st.expander("Dấu vết thao tác"):
+            suggested = trace.get("suggested_offense")
+            if suggested:
+                st.write(f"Gợi ý ban đầu: {OFFENSE_LABELS.get(suggested, suggested)}")
+            confirmed = submitted.get("offense")
+            if confirmed:
+                st.write(f"Bạn đã xác nhận: {OFFENSE_LABELS.get(confirmed, confirmed)}")
+            confirmed_date = submitted.get("incident_date")
+            if confirmed_date:
+                st.write(f"Ngày xảy ra: {confirmed_date}")
+            if result.get("version_id"):
+                st.write(f"Phiên bản áp dụng: {result['version_id']}")
+            observed = trace.get("observed_version_ids") or []
+            if observed:
+                st.write("Phiên bản đã quan sát:", ", ".join(observed))
+            for call in trace.get("tool_calls") or []:
+                st.write(f"{call['action']}: {call['outcome']}")
+        return
 
     tool_calls = result.get("tool_calls", [])
     observed = result.get("observed_version_ids", [])
@@ -182,11 +224,13 @@ def _submit(payload: dict[str, Any]) -> None:
     except requests.RequestException:
         st.session_state["result"] = None
         st.session_state["request_error"] = True
+        st.session_state["discovery_trace"] = None
         return
 
     if response.status_code == 503:
         st.session_state["result"] = None
         st.session_state["agent_unavailable"] = True
+        st.session_state["discovery_trace"] = None
         return
 
     try:
@@ -196,14 +240,33 @@ def _submit(payload: dict[str, Any]) -> None:
     if response.status_code != 200 or not isinstance(body, dict):
         st.session_state["result"] = None
         st.session_state["request_error"] = True
+        st.session_state["discovery_trace"] = None
         return
 
     st.session_state["request_error"] = False
     st.session_state["result"] = body
+    status = body.get("status")
+    missing_field = body.get("missing_field")
+    if (
+        status == "needs_clarification"
+        and missing_field == "offense"
+        and payload.get("offense") is None
+    ):
+        st.session_state["discovery_trace"] = {
+            "suggested_offense": body.get("suggested_offense"),
+            "tool_calls": body.get("tool_calls", []),
+            "observed_version_ids": body.get("observed_version_ids", []),
+        }
+    elif status == "answered" or (
+        status == "needs_clarification" and missing_field == "ordinary_conduct"
+    ):
+        pass
+    else:
+        st.session_state["discovery_trace"] = None
 
 
-st.set_page_config(page_title="LegalQA Pilot", page_icon="⚖️")
-st.title("LegalQA Pilot")
+st.set_page_config(page_title="Tra cứu mức phạt xe máy theo ngày", page_icon="⚖️")
+st.title("Tra cứu mức phạt xe máy theo ngày")
 st.warning("Bản thử nghiệm, không tư vấn pháp lý")
 st.caption(
     "Chỉ nhập tình huống giả định, không nhập thông tin cá nhân hoặc vụ việc thật."
@@ -221,20 +284,43 @@ if "submitted_payload" not in st.session_state:
     st.session_state["submitted_payload"] = None
 if "stale_result" not in st.session_state:
     st.session_state["stale_result"] = False
+if "discovery_trace" not in st.session_state:
+    st.session_state["discovery_trace"] = None
+if "snapshot_id" not in st.session_state:
+    st.session_state["snapshot_id"] = None
 
 info = _load_info()
 if info is None:
+    st.session_state["result"] = None
+    st.session_state["discovery_trace"] = None
+    st.session_state["stale_result"] = False
+    st.session_state["agent_unavailable"] = False
+    st.session_state["request_error"] = False
     st.error("Không thể kết nối LegalQA Pilot API. Vui lòng kiểm tra dịch vụ cục bộ.")
     st.stop()
 
+current_snapshot = info["snapshot_id"]
+if st.session_state["snapshot_id"] != current_snapshot:
+    if st.session_state["snapshot_id"] is not None:
+        st.session_state["result"] = None
+        st.session_state["discovery_trace"] = None
+        st.session_state["submitted_payload"] = None
+        st.session_state["stale_result"] = False
+        st.session_state["agent_unavailable"] = False
+        st.session_state["request_error"] = False
+    st.session_state["snapshot_id"] = current_snapshot
+
 coverage_from = date.fromisoformat(info["coverage_from"])
 coverage_through = date.fromisoformat(info["coverage_through"])
+alias_status = "bật" if info.get("aliases_enabled") else "tắt"
 st.info(
     "Phạm vi ngày xảy ra hành vi: "
     f"{coverage_from:%d/%m/%Y} đến {coverage_through:%d/%m/%Y} "
-    f"(snapshot {info['snapshot_id']}, rà soát {info['reviewed_on']})."
+    f"(snapshot {info['snapshot_id']}, rà soát {info['reviewed_on']}). "
+    f"Trạng thái alias: {alias_status}."
 )
 
+st.subheader("Mô tả và ngày xảy ra")
 query = st.text_area(
     "Mô tả ngắn hành vi giả định",
     max_chars=500,
@@ -254,8 +340,11 @@ incident_date = (
     else None
 )
 
+st.subheader("Điều kiện áp dụng")
 profile_labels: dict[str, str] = {}
 for field, label in PROFILE_FIELDS:
+    if field == "ordinary_conduct":
+        continue
     profile_labels[field] = st.selectbox(
         label,
         TRISTATE_OPTIONS,
@@ -268,6 +357,7 @@ for field, label in PROFILE_FIELDS:
     ):
         st.caption("← Vui lòng xác nhận nội dung này.")
 
+st.subheader("Xác nhận hành vi")
 offense_label = st.selectbox(
     "Xác nhận hành vi",
     tuple(OFFENSE_OPTIONS),
@@ -279,6 +369,18 @@ if (
     and st.session_state["result"].get("missing_field") == "offense"
 ):
     st.caption("← Vui lòng tự chọn một hành vi nếu bạn xác nhận.")
+
+profile_labels["ordinary_conduct"] = st.selectbox(
+    PROFILE_LABELS["ordinary_conduct"],
+    TRISTATE_OPTIONS,
+    index=0,
+    key="profile_ordinary_conduct",
+)
+if (
+    st.session_state.get("result")
+    and st.session_state["result"].get("missing_field") == "ordinary_conduct"
+):
+    st.caption("← Vui lòng xác nhận nội dung này.")
 
 agent_mode = st.checkbox(
     "Thử nghiệm tác tử đọc bằng chứng",
@@ -296,6 +398,16 @@ current_payload = build_payload(
 )
 if st.session_state["submitted_payload"] is not None:
     if current_payload != st.session_state["submitted_payload"]:
+        changed_fields = _changed_payload_fields(
+            current_payload, st.session_state["submitted_payload"]
+        )
+        keep_trace = (
+            bool(changed_fields)
+            and changed_fields <= TRACE_CHANGE_FIELDS
+            and current_payload["profile"]["ordinary_conduct"] is not False
+        )
+        if not keep_trace:
+            st.session_state["discovery_trace"] = None
         st.session_state["result"] = None
         st.session_state["agent_unavailable"] = False
         st.session_state["request_error"] = False
@@ -304,6 +416,7 @@ if st.session_state["submitted_payload"] is not None:
 if st.button("Kiểm tra mức phạt", type="primary"):
     st.session_state["submitted_payload"] = current_payload
     st.session_state["stale_result"] = False
+    st.session_state["snapshot_id"] = current_snapshot
     _submit(current_payload)
 
 if st.session_state["stale_result"]:

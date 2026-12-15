@@ -6,6 +6,7 @@ All HTTP calls are mocked; browser-level verification remains a separate step.
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,24 @@ SUGGESTION = {
     "observed_version_ids": ["red_light@2025-01-01"],
     "tool_calls": [{"action": "search", "outcome": "candidates:1"}],
 }
+HELMET_SUGGESTION = {
+    **SUGGESTION,
+    "suggested_offense": "rider_helmet",
+    "observed_version_ids": ["rider_helmet@2025-01-01"],
+}
+OUT_OF_WINDOW = {
+    "status": "insufficient_evidence",
+    "reason": "out_of_window",
+    "answer": "Bản thử nghiệm chỉ áp dụng cho ngày từ 01/12/2024 đến 31/01/2025.",
+    "missing_field": None,
+    "suggested_offense": None,
+    "version_id": None,
+    "fine_min_vnd": None,
+    "fine_max_vnd": None,
+    "sources": [],
+    "observed_version_ids": [],
+    "tool_calls": [],
+}
 
 
 def _response(payload, status_code=200):
@@ -104,14 +123,30 @@ def app_test(monkeypatch):
     testing = pytest.importorskip("streamlit.testing.v1")
     calls = []
 
-    def start(*, answer=MISSING_DATE, status_code=200, info=INFO):
+    def start(
+        *,
+        answer=MISSING_DATE,
+        status_code=200,
+        info=INFO,
+        responses=None,
+        info_provider=None,
+    ):
         def get(url, **kwargs):
             assert url == "http://127.0.0.1:8001/pilot/info"
             assert kwargs["timeout"] == 5
-            return _response(info)
+            current_info = info_provider() if info_provider else info
+            if current_info is None:
+                raise requests.ConnectionError("info unavailable")
+            return _response(current_info)
 
         def post(url, *, json, timeout):
             calls.append({"url": url, "json": json, "timeout": timeout})
+            if responses is not None:
+                item = responses[min(len(calls) - 1, len(responses) - 1)]
+                if isinstance(item, Exception):
+                    raise item
+                payload, code = item
+                return _response(payload, status_code=code)
             return _response(answer, status_code=status_code)
 
         monkeypatch.setattr(requests, "get", get)
@@ -119,6 +154,51 @@ def app_test(monkeypatch):
         return testing.AppTest.from_file(str(APP)).run(), calls
 
     return start
+
+
+def _button(app, label):
+    return next(button for button in app.button if button.label == label)
+
+
+def _submit(app):
+    _button(app, "Kiểm tra mức phạt").click().run()
+
+
+def _set_date(app, value):
+    if not app.checkbox[0].value:
+        app.checkbox[0].check().run()
+    app.date_input[0].set_value(value).run()
+
+
+def _set_confirmed_inputs(
+    app, *, incident_date=date(2025, 1, 1), offense="Vượt đèn tín hiệu"
+):
+    _set_date(app, incident_date)
+    app.selectbox(key="offense_confirmation").select(offense).run()
+
+
+def _all_text(app) -> str:
+    parts = []
+    for collection in (
+        app.markdown,
+        app.text,
+        app.caption,
+        app.info,
+        app.warning,
+        app.error,
+        app.subheader,
+        app.title,
+    ):
+        parts.extend(item.value for item in collection)
+    for panel in app.expander:
+        parts.append(panel.label)
+        for name in ("markdown", "text", "caption"):
+            try:
+                elements = getattr(panel, name)
+            except AttributeError:
+                continue
+            parts.extend(getattr(item, "value", "") for item in elements)
+    return "\n".join(parts)
 
 
 def test_ordinary_conduct_copy_defines_narrow_scope(app_test) -> None:
@@ -162,14 +242,13 @@ def test_date_is_not_prefilled_or_submitted_until_explicitly_selected(app_test) 
 def test_changed_inputs_remove_stale_answer(app_test) -> None:
     app, _calls = app_test(answer=ANSWERED)
 
-    next(
-        button for button in app.button if button.label == "Kiểm tra mức phạt"
-    ).click().run()
-    assert any("4.000.000 đồng" in item.value for item in app.markdown)
+    _set_confirmed_inputs(app)
+    _submit(app)
+    assert "4.000.000 đồng" in _all_text(app)
 
     app.checkbox(key="agent_mode").check().run()
 
-    assert not any("4.000.000 đồng" in item.value for item in app.markdown)
+    assert "4.000.000 đồng" not in _all_text(app)
     assert any("Thông tin đã thay đổi" in item.value for item in app.info)
 
 
@@ -184,6 +263,21 @@ def test_pilot_api_base_default_and_actual_coverage_are_visible(app_test) -> Non
     assert "01/12/2024" in info_text
     assert "31/01/2025" in info_text
     assert "vn-motorcycle-pilot-test" in info_text
+    assert "Trạng thái alias: tắt" in info_text
+
+
+def test_title_section_order_and_ordinary_conduct_after_offense(app_test) -> None:
+    app, _calls = app_test()
+
+    assert app.title[0].value == "Tra cứu mức phạt xe máy theo ngày"
+    subheaders = [item.value for item in app.subheader]
+    assert subheaders[:3] == [
+        "Mô tả và ngày xảy ra",
+        "Điều kiện áp dụng",
+        "Xác nhận hành vi",
+    ]
+    keys = [selectbox.key for selectbox in app.selectbox]
+    assert keys.index("offense_confirmation") < keys.index("profile_ordinary_conduct")
 
 
 def test_missing_date_response_names_exact_field(app_test) -> None:
@@ -239,17 +333,10 @@ def test_agent_503_is_explicit_and_switch_clears_agent_mode(app_test) -> None:
 def test_answered_renders_quotes_and_groups_transition(app_test) -> None:
     app, _calls = app_test(answer=ANSWERED)
 
-    next(
-        button for button in app.button if button.label == "Kiểm tra mức phạt"
-    ).click().run()
+    _set_confirmed_inputs(app)
+    _submit(app)
 
-    rendered = "\n".join(
-        [item.value for item in app.markdown]
-        + [item.value for item in app.caption]
-        + [item.value for item in app.text]
-        + [item.value for item in app.subheader]
-        + [item.label for item in app.button]
-    )
+    rendered = _all_text(app) + "\n" + "\n".join(item.label for item in app.button)
     assert not app.exception
     assert "4.000.000 đồng đến 6.000.000 đồng" in rendered
     assert "Điều 7 khoản 7 điểm c; signed PDF, trang in 20" in rendered
@@ -257,9 +344,143 @@ def test_answered_renders_quotes_and_groups_transition(app_test) -> None:
     assert "Căn cứ hành vi và mức phạt" in rendered
     assert "Căn cứ chuyển tiếp" in rendered
     assert "Điều 52 khoản 8 điểm d; signed PDF, trang in 109" in rendered
+    assert "datafiles.chinhphu.vn" in rendered
     links = app.get("link_button")
     assert any(
         "Mở nguồn chính thức" in link.proto.label
         and link.proto.url.startswith("https://datafiles.chinhphu.vn/")
         for link in links
     )
+
+
+def test_suggestion_to_confirmed_choice_keeps_discovery_trace(app_test) -> None:
+    app, calls = app_test(responses=[(HELMET_SUGGESTION, 200), (ANSWERED, 200)])
+
+    _set_date(app, date(2025, 1, 1))
+    _submit(app)
+
+    assert calls[0]["json"]["offense"] is None
+    assert app.selectbox(key="offense_confirmation").value == "Chưa xác nhận"
+    assert "Người lái không đội mũ bảo hiểm" in _all_text(app)
+    assert app.session_state["discovery_trace"] is not None
+
+    app.selectbox(key="offense_confirmation").select("Vượt đèn tín hiệu").run()
+    _submit(app)
+
+    assert calls[1]["json"]["offense"] == "red_light"
+    rendered = _all_text(app)
+    assert "Gợi ý ban đầu: Người lái không đội mũ bảo hiểm" in rendered
+    assert "Bạn đã xác nhận: Vượt đèn tín hiệu" in rendered
+    assert "Ngày xảy ra: 2025-01-01" in rendered
+    assert "Phiên bản áp dụng: red_light@2025-01-01" in rendered
+    assert "4.000.000 đồng đến 6.000.000 đồng" in rendered
+    assert "Điều 7 khoản 7 điểm c; signed PDF, trang in 20" in rendered
+
+
+def test_ordinary_conduct_change_keeps_trace_until_false(app_test) -> None:
+    app, _calls = app_test(responses=[(SUGGESTION, 200)])
+
+    _set_date(app, date(2025, 1, 1))
+    _submit(app)
+    assert app.session_state["discovery_trace"] is not None
+
+    app.selectbox(key="profile_ordinary_conduct").select("Có").run()
+    assert app.session_state["discovery_trace"] is not None
+
+    app.selectbox(key="profile_ordinary_conduct").select("Không").run()
+    assert app.session_state["discovery_trace"] is None
+    assert app.session_state["result"] is None
+
+
+def test_direct_answer_has_no_fake_suggestion_step(app_test) -> None:
+    app, _calls = app_test(responses=[(ANSWERED, 200)])
+
+    _set_confirmed_inputs(app)
+    _submit(app)
+
+    rendered = _all_text(app)
+    assert app.session_state["discovery_trace"] is None
+    assert "Bạn đã xác nhận: Vượt đèn tín hiệu" in rendered
+    assert "Phiên bản áp dụng: red_light@2025-01-01" in rendered
+    assert "Gợi ý ban đầu" not in rendered
+    assert "4.000.000 đồng đến 6.000.000 đồng" in rendered
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda app: app.text_area[0].set_value("mô tả đã sửa").run(),
+        lambda app: app.date_input[0].set_value(date(2024, 12, 31)).run(),
+    ],
+    ids=["description", "date"],
+)
+def test_editing_description_or_date_drops_discovery_trace(app_test, mutate) -> None:
+    app, _calls = app_test(responses=[(SUGGESTION, 200)])
+
+    _set_date(app, date(2025, 1, 1))
+    _submit(app)
+    assert app.session_state["discovery_trace"] is not None
+
+    mutate(app)
+
+    assert app.session_state["discovery_trace"] is None
+    assert app.session_state["result"] is None
+    assert "Thông tin đã thay đổi" in _all_text(app)
+
+
+def test_snapshot_change_and_missing_info_drop_result_and_trace(app_test) -> None:
+    current = {"info": dict(INFO)}
+    app, _calls = app_test(
+        responses=[(SUGGESTION, 200), (SUGGESTION, 200)],
+        info_provider=lambda: current["info"],
+    )
+
+    _set_date(app, date(2025, 1, 1))
+    _submit(app)
+    assert app.session_state["discovery_trace"] is not None
+    assert app.session_state["result"] is not None
+
+    current["info"] = {**INFO, "snapshot_id": "vn-motorcycle-pilot-test-v2"}
+    app.run()
+
+    assert app.session_state["discovery_trace"] is None
+    assert app.session_state["result"] is None
+    assert "vn-motorcycle-pilot-test-v2" in _all_text(app)
+
+    _submit(app)
+    assert app.session_state["discovery_trace"] is not None
+    current["info"] = None
+    app.run()
+
+    assert app.session_state["discovery_trace"] is None
+    assert app.session_state["result"] is None
+    assert "Không thể kết nối LegalQA Pilot API" in _all_text(app)
+
+
+@pytest.mark.parametrize(
+    ("second_response", "status_code", "expected_text", "result_is_none"),
+    [
+        ({"detail": "Pilot agent unavailable"}, 503, "HTTP 503", True),
+        (OUT_OF_WINDOW, 200, "out_of_window", False),
+        (MISSING_DATE, 200, "ngày xảy ra hành vi", False),
+    ],
+    ids=["503", "rejection", "other-missing-field"],
+)
+def test_failed_or_rejected_resubmission_clears_discovery_trace(
+    app_test, second_response, status_code, expected_text, result_is_none
+) -> None:
+    app, _calls = app_test(
+        responses=[(SUGGESTION, 200), (second_response, status_code)]
+    )
+
+    _set_date(app, date(2025, 1, 1))
+    _submit(app)
+    assert app.session_state["discovery_trace"] is not None
+
+    app.selectbox(key="offense_confirmation").select("Vượt đèn tín hiệu").run()
+    _submit(app)
+
+    assert app.session_state["discovery_trace"] is None
+    assert (app.session_state["result"] is None) is result_is_none
+    assert expected_text in _all_text(app)
+    assert "Gợi ý ban đầu" not in _all_text(app)
