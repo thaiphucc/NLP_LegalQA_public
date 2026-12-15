@@ -49,11 +49,15 @@ def _search_payload(
     ids: list[str],
     *,
     issue_date: str = "2024-06-27T00:00:00",
+    doc_numbers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     docs = [
         {
             "docGUId": source_id,
-            "docIdentity": f"{index}/2024/QH15",
+            "docIdentity": (doc_numbers or {}).get(
+                source_id,
+                f"{index}/2024/QH15",
+            ),
             "issueDate": issue_date,
             "docName": f"Luật thử nghiệm {index}",
             "docGroup": {"docGroupName": "Văn bản pháp quy"},
@@ -196,6 +200,15 @@ def test_central_first_priority_prefers_national_documents() -> None:
     assert ingestion_priority(document_number="16/2024/NQ-HĐND") == 2
     assert ingestion_priority(organs=("Quốc hội",)) == 0
     assert ingestion_priority(organs=("UBND Quận 6",)) == 2
+    assert ingestion_priority(
+        document_number="12/2024/QĐ",
+        doc_type="Quyết định",
+    ) == 1
+    assert ingestion_priority(
+        document_number="12/2024/QĐ",
+        doc_type="Quyết định",
+        organs=("UBND Quận 6",),
+    ) == 2
 
 
 def test_fetch_documents_fetches_central_before_local_with_limit(tmp_path: Path) -> None:
@@ -436,9 +449,15 @@ def test_sitemap_supplemental_ids_do_not_trigger_auto_fetch_queue(tmp_path: Path
 
 
 class RangeSearchTransport(SearchAndDetailTransport):
-    def __init__(self, ranges: dict[tuple[str, str], list[str]]) -> None:
+    def __init__(
+        self,
+        ranges: dict[tuple[str, str], list[str]],
+        *,
+        doc_numbers: dict[str, str] | None = None,
+    ) -> None:
         SearchAndDetailTransport.__init__(self, [])
         self.ranges = ranges
+        self.doc_numbers = doc_numbers or {}
 
     def request(
         self,
@@ -463,7 +482,14 @@ class RangeSearchTransport(SearchAndDetailTransport):
             ids = self.ranges.get(key, [])
             day, month, year = key[0].split("/")
             issue_date = f"{year}-{month}-{day}T00:00:00"
-            return _raw(_search_payload(ids, issue_date=issue_date), url=url)
+            return _raw(
+                _search_payload(
+                    ids,
+                    issue_date=issue_date,
+                    doc_numbers=self.doc_numbers,
+                ),
+                url=url,
+            )
         if url.endswith("/api/legal-documents/detail"):
             source_id = str((params or {}).get("docGUId") or "")
             return _raw(_detail_payload(source_id), url=url)
@@ -525,6 +551,58 @@ def test_max_fetch_prioritizes_recent_document_over_queued_history_backlog(
     assert recent_record is not None and recent_record["parse_status"] == "parsed"
     assert old_record is not None and old_record["fetch_status"] == "pending"
     assert store.get_sync_state("pending_fetch") == ["old-1"]
+    assert report.parsed == 1
+
+
+def test_history_central_document_beats_recent_local_document_with_limit(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    transport = RangeSearchTransport(
+        {
+            ("27/06/2024", "27/06/2024"): ["central-old"],
+            ("14/12/2026", "15/12/2026"): ["local-recent"],
+        },
+        doc_numbers={
+            "central-old": "37/2024/QH15",
+            "local-recent": "134/2026/QĐ-UBND",
+        },
+    )
+    portal = Portal(SourceConfig(page_size=10), transport=transport)
+    history_task = SyncTask(
+        task_id="history:2024-06-27:2024-06-27",
+        kind="history",
+        start=date(2024, 6, 27),
+        end=date(2024, 6, 27),
+        reason="historical_backfill",
+    )
+    recent_task = SyncTask(
+        task_id="recent:2026-12-14:2026-12-15",
+        kind="recent",
+        start=date(2026, 12, 14),
+        end=date(2026, 12, 15),
+        reason="recent_overlap_rescan",
+    )
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    plan = SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(history_task, recent_task),
+        recent_window=(recent_task.start, recent_task.end),
+        history_cursor=date(2024, 6, 28),
+        rotation_index=0,
+    )
+    report = run_sync_pipeline(
+        store,
+        plan,
+        portal=portal,
+        publish_enabled=False,
+        max_fetch=1,
+        now=now,
+    )
+    assert report.status == "completed"
+    assert store.get_source_document("phapluat.gov.vn", "central-old") is not None
+    assert store.get_source_document("phapluat.gov.vn", "local-recent") is None
+    assert store.get_sync_state("pending_fetch") == ["local-recent"]
     assert report.parsed == 1
 
 

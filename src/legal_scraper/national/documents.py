@@ -106,7 +106,7 @@ def infer_document_scope(
     organs: Iterable[str],
     regions: Iterable[str] = (),
 ) -> tuple[str | None, str | None, tuple[str, ...]]:
-    """Derive jurisdiction/level/region from issuer names without inventing codes."""
+    """Derive issuer-based scope hints; region values are inferred_from_issuer, not source legal scope."""
     region_values = tuple(
         re.sub(r"\s+", " ", str(item)).strip()
         for item in regions

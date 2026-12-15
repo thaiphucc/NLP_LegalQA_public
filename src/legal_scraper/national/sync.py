@@ -627,9 +627,19 @@ def _record_needs_fetch(record: Mapping[str, Any] | None) -> bool:
     )
 
 
-def _source_priority(store: NationalStore, source: str, source_id: str) -> tuple[int, str]:
+def _source_priority(
+    store: NationalStore,
+    source: str,
+    source_id: str,
+) -> tuple[int, int, str]:
     record = store.get_source_record(source, source_id)
     priority = source_record_priority(record)
+    issue_date_value: date | None = None
+    if record is not None and record.get("issue_date"):
+        try:
+            issue_date_value = date.fromisoformat(str(record["issue_date"])[:10])
+        except ValueError:
+            issue_date_value = None
     link = store.get_source_document(source, source_id)
     if link is not None:
         document = store.get_document(str(link["document_id"]))
@@ -643,7 +653,15 @@ def _source_priority(store: NationalStore, source: str, source_id: str) -> tuple
                     organs=store.get_document_organs(str(document["document_id"])),
                 ),
             )
-    return priority, source_id
+            if issue_date_value is None and document.get("issue_date"):
+                try:
+                    issue_date_value = date.fromisoformat(
+                        str(document["issue_date"])[:10]
+                    )
+                except ValueError:
+                    issue_date_value = None
+    recency_key = -issue_date_value.toordinal() if issue_date_value is not None else 0
+    return priority, recency_key, source_id
 
 
 def _ordered_source_ids(
@@ -1289,6 +1307,7 @@ def run_sync_plan(
             enumerate(plan.tasks),
             key=lambda pair: (0 if pair[1].kind == "recent" else 1, pair[0]),
         )
+        deferred_rechecks: list[SyncTask] = []
         for _, task in ordered_tasks:
             if lease_errors:
                 raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
@@ -1340,28 +1359,10 @@ def run_sync_plan(
                 ):
                     discovered_ids = store.run_source_ids(str(summary["run_id"]))
                     if discovered_ids:
-                        # Newest documents always get the fetch budget first;
-                        # historical backfill/backlog waits for remaining budget.
-                        if task.kind == "recent":
-                            remaining = (
-                                None
-                                if max_fetch is None
-                                else max(0, max_fetch - fetched_total)
-                            )
-                            if remaining != 0:
-                                batch = fetch_runner(
-                                    store,
-                                    portal,
-                                    discovered_ids,
-                                    now=now,
-                                    only_pending=True,
-                                    limit=remaining,
-                                )
-                                fetched_total += batch.checked
-                                changed_total += batch.changed
-                                parsed_total += batch.parsed
-                                errors.extend(batch.errors)
-                                task_report["fetch"] = _fetch_summary(batch)
+                        # Queue all discoveries by central-first priority; the
+                        # shared pending queue is fetched after every inventory
+                        # task so central documents in history cannot be starved
+                        # by local documents in the recent window.
                         _merge_pending_fetch_queue(
                             store,
                             portal.config.name,
@@ -1402,24 +1403,7 @@ def run_sync_plan(
                         }
                     )
             elif task.kind == "recheck":
-                runner = recheck_runner or recheck_documents
-                batch = runner(store, portal, task.source_ids, now=now)
-                task_reports.append(
-                    {
-                        "task_id": task.task_id,
-                        "kind": task.kind,
-                        "status": "completed",
-                        "checked": batch.checked,
-                        "changed": batch.changed,
-                        "parsed": batch.parsed,
-                        "errors": len(batch.errors),
-                    }
-                )
-                changed_total += batch.changed
-                parsed_total += batch.parsed
-                errors.extend(batch.errors)
-                rotation = int(store.get_sync_state("rotation_index") or 0)
-                store.set_sync_state("rotation_index", rotation + 1, now=now)
+                deferred_rechecks.append(task)
             else:
                 raise ValueError(f"unsupported sync task kind: {task.kind}")
         if lease_errors:
@@ -1457,6 +1441,33 @@ def run_sync_plan(
                             "fetch": _fetch_summary(batch),
                         }
                     )
+        if not blocked:
+            for task in deferred_rechecks:
+                if lease_errors:
+                    raise SyncWriterBusyError("sync writer lease was lost") from lease_errors[0]
+                store.renew_sync_writer(
+                    writer_id,
+                    now=_now_utc(now),
+                    lease_seconds=lease_seconds,
+                )
+                runner = recheck_runner or recheck_documents
+                batch = runner(store, portal, task.source_ids, now=now)
+                task_reports.append(
+                    {
+                        "task_id": task.task_id,
+                        "kind": task.kind,
+                        "status": "completed",
+                        "checked": batch.checked,
+                        "changed": batch.changed,
+                        "parsed": batch.parsed,
+                        "errors": len(batch.errors),
+                    }
+                )
+                changed_total += batch.changed
+                parsed_total += batch.parsed
+                errors.extend(batch.errors)
+                rotation = int(store.get_sync_state("rotation_index") or 0)
+                store.set_sync_state("rotation_index", rotation + 1, now=now)
         latest_coverage_path: str | None = None
         for run_id_value in inventory_run_ids:
             coverage_path = write_coverage(run_id_value, store=store)
