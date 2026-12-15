@@ -213,8 +213,13 @@ def build_manifest(
 
     for revision_id in sorted(revision_ids):
         parsed_rev = store.get_parsed_revision(revision_id)
-        legal_rev = store.get_legal_revision(revision_id)
-        if parsed_rev is None or legal_rev is None:
+        if parsed_rev is None:
+            raise ReleaseManifestError(f"missing persisted revision: {revision_id}")
+        legal_revision_id = str(
+            parsed_rev.get("legal_revision_id") or revision_id
+        )
+        legal_rev = store.get_legal_revision(legal_revision_id)
+        if legal_rev is None:
             raise ReleaseManifestError(f"missing persisted revision: {revision_id}")
         document_id = parsed_rev.get("document_id") or legal_rev.get("document_id")
         if not document_id:
@@ -222,6 +227,12 @@ def build_manifest(
         document = store.get_document(str(document_id))
         if document is None:
             raise ReleaseManifestError(f"missing document for revision: {revision_id}")
+        active_parsed = store.get_active_parsed_revision(legal_revision_id)
+        current_parsed_id = (
+            str(active_parsed["revision_id"])
+            if active_parsed is not None
+            else str(document.get("current_revision_id") or "")
+        )
 
         fields_json = str(legal_rev.get("fields_json") or "[]")
         organs_json = str(legal_rev.get("organs_json") or "[]")
@@ -253,7 +264,8 @@ def build_manifest(
             "level": legal_rev.get("level"),
             "object_path": legal_rev["object_path"],
             "parsed_object_path": parsed_rev["object_path"],
-            "is_current": document.get("current_revision_id") == revision_id,
+            "legal_revision_id": legal_revision_id,
+            "is_current": current_parsed_id == revision_id,
         }
         revisions[revision_id] = revision_row
         _edge(
@@ -281,7 +293,7 @@ def build_manifest(
             "effect_status": document.get("effect_status"),
             "jurisdiction": document.get("jurisdiction"),
             "level": document.get("level"),
-            "current_revision_id": document.get("current_revision_id"),
+            "current_revision_id": current_parsed_id,
             "missing_fields_json": document.get("missing_fields_json") or "[]",
             "updated_at": document.get("updated_at"),
         }
@@ -629,9 +641,14 @@ def verify_manifest(store: NationalStore, manifest: Mapping[str, Any]) -> None:
         )
     for revision_row in manifest.get("revisions", []):
         revision_id = str(revision_row["revision_id"])
-        legal_rev = store.get_legal_revision(revision_id)
         parsed_rev = store.get_parsed_revision(revision_id)
-        if legal_rev is None or parsed_rev is None:
+        if parsed_rev is None:
+            raise ReleaseManifestError(f"manifest revision missing from catalog: {revision_id}")
+        legal_revision_id = str(
+            parsed_rev.get("legal_revision_id") or revision_id
+        )
+        legal_rev = store.get_legal_revision(legal_revision_id)
+        if legal_rev is None:
             raise ReleaseManifestError(f"manifest revision missing from catalog: {revision_id}")
         legal_path = store.data_dir / str(legal_rev["object_path"])
         parsed_path = store.data_dir / str(parsed_rev["object_path"])

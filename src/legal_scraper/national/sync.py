@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
 import time
@@ -16,13 +17,20 @@ from legal_scraper.national.catalog import (
     inventory,
     year_partitions,
 )
+from legal_scraper.national.changes import extract_changes, persist_changes
 from legal_scraper.national.coverage import write_coverage
 from legal_scraper.national.documents import (
     SourceDocument,
+    infer_document_scope,
     load_legal_payload,
     store_document,
 )
-from legal_scraper.national.parse import parse_document, store_parsed_document
+from legal_scraper.national.parse import (
+    PARSER_VERSION,
+    parse_document,
+    parse_revision_id_for,
+    store_parsed_document,
+)
 from legal_scraper.national.source import (
     NationalError,
     Portal,
@@ -146,6 +154,7 @@ class SyncRunReport:
     snapshot_id: str | None = None
     publish: dict[str, Any] | None = None
     parse: dict[str, Any] | None = None
+    reparse: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -160,6 +169,7 @@ class SyncRunReport:
             "snapshot_id": self.snapshot_id,
             "publish": self.publish,
             "parse": self.parse,
+            "reparse": self.reparse,
         }
 
 
@@ -436,12 +446,37 @@ def sync_document(
     parsed = False
     if change.reason in {"created", "content_changed", "parse_pending"}:
         try:
+            parse_id = _select_parse_revision_id(store, revision_id)
             parsed_document = parse_document(
                 document,
                 document_id=document_id,
-                revision_id=revision_id,
+                revision_id=parse_id,
             )
-            store_parsed_document(store, parsed_document, now=now)
+            active_before = store.get_active_parsed_revision(revision_id)
+            store_parsed_document(
+                store,
+                parsed_document,
+                legal_revision_id=revision_id,
+                now=now,
+            )
+            if (
+                active_before is not None
+                and str(active_before["revision_id"]) != parse_id
+            ):
+                store.retire_change_candidates(
+                    str(active_before["revision_id"]),
+                    now=now,
+                )
+                store.invalidate_review_dependencies(
+                    revision_id=str(active_before["revision_id"]),
+                    reason="parser_version_changed",
+                    now=now,
+                )
+            persist_changes(
+                store,
+                extract_changes(parsed_document),
+                now=now,
+            )
         except Exception:
             store.update_stage_status(
                 document.source,
@@ -744,6 +779,162 @@ def _source_document_from_payload(
     )
 
 
+def _select_parse_revision_id(
+    store: NationalStore,
+    legal_revision_id: str,
+    *,
+    force_new: bool = False,
+    parser_version: str = PARSER_VERSION,
+) -> str:
+    active = store.get_active_parsed_revision(legal_revision_id)
+    any_parsed = active is not None or store.get_parsed_revision(legal_revision_id) is not None
+    if not any_parsed and not force_new:
+        return legal_revision_id
+    candidate = parse_revision_id_for(legal_revision_id, parser_version)
+    if force_new or store.get_parsed_revision(candidate) is not None:
+        return f"revp_{uuid.uuid4().hex[:24]}"
+    return candidate
+
+
+def _apply_scope_metadata(
+    store: NationalStore,
+    document_id: str,
+    legal_rev: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+) -> None:
+    organs = json.loads(str(legal_rev.get("organs_json") or "[]"))
+    existing_regions = json.loads(str(legal_rev.get("regions_json") or "[]"))
+    jurisdiction, level, derived_regions = infer_document_scope(organs, existing_regions)
+    if jurisdiction is None and level is None and not derived_regions:
+        return
+    document = store.get_document(document_id) or {}
+    document_region_codes = {
+        str(row["region_code"]) for row in store.get_document_regions(document_id)
+    }
+    needs_update = (
+        (jurisdiction is not None and document.get("jurisdiction") != jurisdiction)
+        or (level is not None and document.get("level") != level)
+        or (jurisdiction is not None and legal_rev.get("jurisdiction") != jurisdiction)
+        or (level is not None and legal_rev.get("level") != level)
+        or any(code not in document_region_codes for code in derived_regions)
+    )
+    if needs_update:
+        store.update_document_scope(
+            document_id,
+            jurisdiction=jurisdiction,
+            level=level,
+            region_codes=derived_regions,
+            now=now,
+        )
+
+
+def _loaded_source_document(
+    store: NationalStore,
+    legal_rev: Mapping[str, Any],
+) -> SourceDocument:
+    legal_revision_id = str(legal_rev["revision_id"])
+    payload = load_legal_payload(store, legal_revision_id)
+    return _source_document_from_payload(
+        source=str(legal_rev["source"]),
+        source_id=str(legal_rev["source_id"]),
+        payload=payload,
+    )
+
+
+def reparse_stored_documents(
+    store: NationalStore,
+    *,
+    source: str | None = None,
+    force: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Reparse active legal revisions when the parser version changes or on demand."""
+    checked = 0
+    reparsed = 0
+    skipped = 0
+    errors: list[dict[str, Any]] = []
+    for document in store.list_documents():
+        legal_revision_id = str(document.get("current_revision_id") or "")
+        document_id = str(document.get("document_id") or "")
+        if not legal_revision_id or not document_id:
+            skipped += 1
+            continue
+        legal_rev = store.get_legal_revision(legal_revision_id)
+        if legal_rev is None:
+            skipped += 1
+            continue
+        if source is not None and str(legal_rev.get("source")) != source:
+            skipped += 1
+            continue
+        _apply_scope_metadata(store, document_id, legal_rev, now=now)
+        active = store.get_active_parsed_revision(legal_revision_id)
+        if (
+            active is not None
+            and str(active.get("parser_version") or "") == PARSER_VERSION
+            and not force
+        ):
+            skipped += 1
+            continue
+        checked += 1
+        old_active_id = str(active["revision_id"]) if active is not None else None
+        try:
+            parsed_document = parse_document(
+                _loaded_source_document(store, legal_rev),
+                document_id=document_id,
+                revision_id=_select_parse_revision_id(
+                    store,
+                    legal_revision_id,
+                    force_new=force,
+                ),
+            )
+            store_parsed_document(
+                store,
+                parsed_document,
+                legal_revision_id=legal_revision_id,
+                now=now,
+            )
+            if old_active_id and old_active_id != parsed_document.revision_id:
+                store.retire_change_candidates(old_active_id, now=now)
+                store.invalidate_review_dependencies(
+                    revision_id=old_active_id,
+                    reason="parser_version_changed",
+                    now=now,
+                )
+            persist_changes(
+                store,
+                extract_changes(parsed_document),
+                now=now,
+            )
+            store.update_stage_status(
+                str(legal_rev["source"]),
+                str(legal_rev["source_id"]),
+                stage="parse",
+                status="parsed" if parsed_document.spans else "empty",
+                now=now,
+            )
+            reparsed += 1
+        except Exception as exc:
+            logger.warning(
+                "national_reparse_failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            errors.append(
+                {
+                    "document_id": document_id,
+                    "legal_revision_id": legal_revision_id,
+                    "error": type(exc).__name__,
+                    "detail": str(exc),
+                }
+            )
+    return {
+        "checked": checked,
+        "reparsed": reparsed,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 def parse_pending_documents(
     store: NationalStore,
     *,
@@ -770,10 +961,6 @@ def parse_pending_documents(
         }:
             skipped += 1
             continue
-        if str(record.get("parse_status") or "") in {"parsed", "empty"}:
-            skipped += 1
-            continue
-        checked += 1
         link = store.get_source_document(source_name, source_id)
         if link is None:
             skipped += 1
@@ -783,29 +970,67 @@ def parse_pending_documents(
         if not revision_id:
             skipped += 1
             continue
-        if store.get_parsed_revision(revision_id) is not None:
+        legal_rev = store.get_legal_revision(revision_id) or {}
+        _apply_scope_metadata(
+            store,
+            str(link["document_id"]),
+            legal_rev,
+            now=now,
+        )
+        active = store.get_active_parsed_revision(revision_id)
+        if (
+            active is not None
+            and str(active.get("parser_version") or "") == PARSER_VERSION
+            and str(record.get("parse_status") or "") in {"parsed", "empty"}
+        ):
+            skipped += 1
+            continue
+        checked += 1
+        try:
+            if (
+                active is not None
+                and str(active.get("parser_version") or "") == PARSER_VERSION
+            ):
+                parsed_id = str(active["revision_id"])
+                status = "parsed" if store.list_spans(parsed_id) else "empty"
+            else:
+                parsed_document = parse_document(
+                    _loaded_source_document(
+                        store,
+                        legal_rev,
+                    ),
+                    document_id=str(link["document_id"]),
+                    revision_id=_select_parse_revision_id(store, revision_id),
+                )
+                parsed_id = parsed_document.revision_id
+                old_active_id = str(active["revision_id"]) if active is not None else None
+                store_parsed_document(
+                    store,
+                    parsed_document,
+                    legal_revision_id=revision_id,
+                    now=now,
+                )
+                if old_active_id and old_active_id != parsed_id:
+                    store.retire_change_candidates(old_active_id, now=now)
+                    store.invalidate_review_dependencies(
+                        revision_id=old_active_id,
+                        reason="parser_version_changed",
+                        now=now,
+                    )
+                persist_changes(
+                    store,
+                    extract_changes(parsed_document),
+                    now=now,
+                )
+                status = "parsed" if parsed_document.spans else "empty"
+                parsed_count += 1
             store.update_stage_status(
                 source_name,
                 source_id,
                 stage="parse",
-                status="parsed" if store.list_spans(revision_id) else "empty",
+                status=status,
                 now=now,
             )
-            skipped += 1
-            continue
-        try:
-            payload = load_legal_payload(store, revision_id)
-            parsed_document = parse_document(
-                _source_document_from_payload(
-                    source=source_name,
-                    source_id=source_id,
-                    payload=payload,
-                ),
-                document_id=str(link["document_id"]),
-                revision_id=revision_id,
-            )
-            store_parsed_document(store, parsed_document, now=now)
-            parsed_count += 1
         except Exception as exc:
             logger.warning(
                 "national_parse_pending_failed",
@@ -835,12 +1060,13 @@ def parse_pending_documents(
 
 
 def current_parsed_revision_ids(store: NationalStore) -> list[str]:
-    revision_ids: list[str] = []
-    for document in store.list_documents():
-        revision_id = str(document.get("current_revision_id") or "")
-        if revision_id and store.get_parsed_revision(revision_id) is not None:
-            revision_ids.append(revision_id)
-    return sorted(set(revision_ids))
+    return sorted(
+        {
+            str(row["revision_id"])
+            for row in store.list_current_parsed_revisions()
+            if row.get("revision_id")
+        }
+    )
 
 
 def create_snapshot_from_store(
@@ -948,6 +1174,7 @@ def run_sync_plan(
     recheck_runner: Callable[..., SyncBatchReport] | None = None,
     sitemap_scanner: Callable[..., int] | None = None,
     fetch_runner: Callable[..., SyncBatchReport] | None = None,
+    reparse_runner: Callable[..., Mapping[str, Any]] | None = None,
     parse_runner: Callable[..., Mapping[str, Any]] | None = None,
     publish_enabled: bool = False,
     profile: str = "fulltext",
@@ -977,6 +1204,7 @@ def run_sync_plan(
     parsed_total = 0
     fetched_total = 0
     parse_summary: dict[str, Any] | None = None
+    reparse_summary: dict[str, Any] | None = None
     publish_summary: dict[str, Any] | None = None
     resolved_snapshot_id: str | None = None
     inventory_run_ids: list[str] = []
@@ -1184,6 +1412,33 @@ def run_sync_plan(
         for run_id_value in inventory_run_ids:
             coverage_path = write_coverage(run_id_value, store=store)
             latest_coverage_path = str(coverage_path.relative_to(store.data_dir))
+        if reparse_runner is not None and not blocked:
+            reparse_result = dict(
+                reparse_runner(store, source=portal.config.name, now=now)
+            )
+            reparse_summary = {
+                "checked": int(reparse_result.get("checked", 0) or 0),
+                "reparsed": int(reparse_result.get("reparsed", 0) or 0),
+                "skipped": int(reparse_result.get("skipped", 0) or 0),
+                "errors": list(reparse_result.get("errors", [])),
+            }
+            reparsed_count = int(reparse_summary["reparsed"])
+            parsed_total += reparsed_count
+            changed_total += reparsed_count
+            errors.extend(reparse_summary["errors"])
+            if reparse_summary["checked"] or reparse_summary["errors"]:
+                task_reports.append(
+                    {
+                        "task_id": "reparse",
+                        "kind": "reparse",
+                        "status": "completed"
+                        if not reparse_summary["errors"]
+                        else "failed",
+                        "checked": reparse_summary["checked"],
+                        "reparsed": reparse_summary["reparsed"],
+                        "errors": len(reparse_summary["errors"]),
+                    }
+                )
         if parse_runner is not None and not blocked:
             parse_result = dict(
                 parse_runner(store, source=portal.config.name, now=now)
@@ -1342,6 +1597,7 @@ def run_sync_plan(
             "snapshot_id": resolved_snapshot_id,
             "publish": publish_summary,
             "parse": parse_summary,
+            "reparse": reparse_summary,
         }
         finished_at = _now_utc(now)
         store.finish_sync_run(
@@ -1364,6 +1620,7 @@ def run_sync_plan(
             snapshot_id=resolved_snapshot_id,
             publish=publish_summary,
             parse=parse_summary,
+            reparse=reparse_summary,
         )
     except Exception as exc:
         logger.warning(
@@ -1410,6 +1667,7 @@ def run_sync_pipeline(
     max_fetch: int | None = None,
     publish_runner: Callable[..., Any] | None = None,
     index_runner: Callable[..., Any] | None = None,
+    reparse_runner: Callable[..., Mapping[str, Any]] | None = reparse_stored_documents,
     parse_runner: Callable[..., Mapping[str, Any]] | None = parse_pending_documents,
     inventory_runner: Callable[..., Any] = inventory,
     recheck_runner: Callable[..., SyncBatchReport] | None = None,
@@ -1430,6 +1688,7 @@ def run_sync_pipeline(
         recheck_runner=recheck_runner,
         sitemap_scanner=sitemap_scanner,
         fetch_runner=fetch_documents,
+        reparse_runner=reparse_runner,
         parse_runner=parse_runner,
         publish_enabled=publish_enabled,
         profile=profile,

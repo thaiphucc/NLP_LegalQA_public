@@ -78,6 +78,59 @@ class ObjectIntegrityError(NationalError):
     """A content-addressed object or revision failed hash verification."""
 
 
+_LOCAL_ISSUER_RE = re.compile(
+    r"^(?:ubnd|hđnd|ủy ban nhân dân|hội đồng nhân dân|tòa án nhân dân|toà án nhân dân|"
+    r"viện kiểm sát nhân dân)\s+"
+    r"(?:tỉnh|thành phố|tp\.?|huyện|quận|thị xã)\s+(.+)$",
+    re.IGNORECASE,
+)
+_CENTRAL_ISSUER_PREFIXES = (
+    "quốc hội",
+    "chính phủ",
+    "thủ tướng",
+    "chủ tịch nước",
+    "ủy ban thường vụ quốc hội",
+    "bộ ",
+    "bộ trưởng",
+    "tòa án nhân dân tối cao",
+    "viện kiểm sát nhân dân tối cao",
+    "văn phòng chính phủ",
+    "tổng cục",
+    "cục ",
+    "bảo hiểm xã hội việt nam",
+)
+
+
+def infer_document_scope(
+    organs: Iterable[str],
+    regions: Iterable[str] = (),
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Derive jurisdiction/level/region from issuer names without inventing codes."""
+    region_values = tuple(
+        re.sub(r"\s+", " ", str(item)).strip()
+        for item in regions
+        if str(item).strip()
+    )
+    if region_values:
+        return region_values[0], "local", region_values
+    cleaned_organs = [
+        re.sub(r"\s+", " ", str(item)).strip()
+        for item in organs
+        if str(item).strip()
+    ]
+    for organ in cleaned_organs:
+        match = _LOCAL_ISSUER_RE.match(organ)
+        if match:
+            locality = match.group(1).strip(" .,;")
+            if locality:
+                return locality, "local", (locality,)
+    for organ in cleaned_organs:
+        lowered = organ.casefold()
+        if any(lowered.startswith(prefix) for prefix in _CENTRAL_ISSUER_PREFIXES):
+            return None, "central", ()
+    return None, None, ()
+
+
 def _clean_lines(text: str) -> str:
     normalized = unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n")
     normalized = normalized.replace("\xa0", " ")
@@ -411,6 +464,13 @@ def parse_detail_response(
     expire_date = _first_date(data, ("expireDate", "expiryDate"))
     signers = _named_values(data.get("signers"))
     metadata = sanitize_metadata(data)
+    organs = _extract_organs(data)
+    extracted_regions = _extract_document_regions(data)
+    jurisdiction, level, derived_regions = infer_document_scope(
+        organs,
+        extracted_regions,
+    )
+    regions = extracted_regions or derived_regions
 
     return SourceDocument(
         source=source,
@@ -423,9 +483,11 @@ def parse_detail_response(
         doc_group=_extract_doc_group(data),
         doc_type=_extract_doc_type(data),
         effect_status=_extract_effect_status(data),
-        organs=_extract_organs(data),
+        organs=organs,
         fields=_extract_fields(data),
-        regions=_extract_document_regions(data),
+        regions=regions,
+        jurisdiction=jurisdiction,
+        level=level,
         signers=signers,
         attachments=_parse_attachments(source, source_id, data),
         content_html=content_html,

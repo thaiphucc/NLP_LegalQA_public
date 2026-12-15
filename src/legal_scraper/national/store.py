@@ -31,7 +31,7 @@ from legal_scraper.national.source import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 class SyncWriterBusyError(NationalError):
@@ -642,6 +642,20 @@ MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
             )
             """,
             "CREATE INDEX idx_sync_runs_status ON sync_runs(status, finished_at)",
+        ),
+    ),
+    (
+        6,
+        (
+            "ALTER TABLE parsed_revisions ADD COLUMN legal_revision_id TEXT",
+            "ALTER TABLE parsed_revisions ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1",
+            """
+            UPDATE parsed_revisions
+            SET legal_revision_id = revision_id
+            WHERE legal_revision_id IS NULL
+            """,
+            "CREATE INDEX idx_parsed_legal_current ON parsed_revisions(legal_revision_id, is_current)",
+            "CREATE INDEX idx_parsed_document_current ON parsed_revisions(document_id, is_current)",
         ),
     ),
 ]
@@ -1851,6 +1865,85 @@ class NationalStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def update_document_scope(
+        self,
+        document_id: str,
+        *,
+        jurisdiction: str | None,
+        level: str | None,
+        region_codes: Iterable[str] = (),
+        now: datetime | None = None,
+    ) -> bool:
+        timestamp = _utc_now(now)
+        codes = sorted({str(code).strip() for code in region_codes if str(code).strip()})
+        with self.transaction() as connection:
+            document = connection.execute(
+                "SELECT issue_date, effect_date FROM documents WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+            if document is None:
+                return False
+            connection.execute(
+                """
+                UPDATE documents
+                SET jurisdiction = COALESCE(?, jurisdiction),
+                    level = COALESCE(?, level),
+                    updated_at = ?
+                WHERE document_id = ?
+                """,
+                (jurisdiction, level, timestamp, document_id),
+            )
+            connection.execute(
+                """
+                UPDATE legal_revisions
+                SET jurisdiction = COALESCE(?, jurisdiction),
+                    level = COALESCE(?, level),
+                    regions_json = CASE WHEN ? THEN ? ELSE regions_json END
+                WHERE document_id = ?
+                """,
+                (
+                    jurisdiction,
+                    level,
+                    int(bool(codes)),
+                    _json_text(codes),
+                    document_id,
+                ),
+            )
+            if codes:
+                valid_from = str(document["effect_date"] or document["issue_date"] or "")
+                for code in codes:
+                    connection.execute(
+                        """
+                        INSERT OR IGNORE INTO document_regions(
+                            document_id, region_code, valid_from, valid_to, updated_at
+                        ) VALUES (?, ?, ?, NULL, ?)
+                        """,
+                        (document_id, code, valid_from, timestamp),
+                    )
+        return True
+
+    def retire_change_candidates(
+        self,
+        revision_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        timestamp = _utc_now(now)
+        with self.transaction() as connection:
+            candidates = connection.execute(
+                "UPDATE change_candidates SET status = 'superseded' WHERE source_revision_id = ?",
+                (revision_id,),
+            ).rowcount
+            connection.execute(
+                """
+                UPDATE review_items
+                SET status = 'superseded', updated_at = ?
+                WHERE source_revision_id = ? AND status = 'pending_review'
+                """,
+                (timestamp, revision_id),
+            )
+        return int(candidates)
+
     def record_link_loss(
         self,
         *,
@@ -2523,22 +2616,35 @@ class NationalStore:
         *,
         object_path: str,
         parsed_hash: str,
+        legal_revision_id: str | None = None,
+        is_current: bool = True,
         now: datetime | None = None,
     ) -> None:
         timestamp = _utc_now(now)
+        effective_legal_revision_id = legal_revision_id or parsed.revision_id
         seen_span_ids: set[str] = set()
         for span in parsed.spans:
             if span.span_id in seen_span_ids:
                 raise ValueError(f"duplicate span_id in parsed document: {span.span_id}")
             seen_span_ids.add(span.span_id)
         with self.transaction() as connection:
+            if is_current:
+                connection.execute(
+                    """
+                    UPDATE parsed_revisions
+                    SET is_current = 0
+                    WHERE COALESCE(legal_revision_id, revision_id) = ?
+                      AND revision_id <> ?
+                    """,
+                    (effective_legal_revision_id, parsed.revision_id),
+                )
             connection.execute(
                 """
                 INSERT INTO parsed_revisions(
                     revision_id, document_id, source, source_id,
                     legal_content_hash, parsed_hash, parser_version,
-                    object_path, parsed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    object_path, parsed_at, legal_revision_id, is_current
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(revision_id) DO UPDATE SET
                     document_id = excluded.document_id,
                     source = excluded.source,
@@ -2547,7 +2653,9 @@ class NationalStore:
                     parsed_hash = excluded.parsed_hash,
                     parser_version = excluded.parser_version,
                     object_path = excluded.object_path,
-                    parsed_at = excluded.parsed_at
+                    parsed_at = excluded.parsed_at,
+                    legal_revision_id = excluded.legal_revision_id,
+                    is_current = excluded.is_current
                 """,
                 (
                     parsed.revision_id,
@@ -2559,6 +2667,8 @@ class NationalStore:
                     parsed.parser_version,
                     object_path,
                     timestamp,
+                    effective_legal_revision_id,
+                    int(bool(is_current)),
                 ),
             )
             connection.execute(
@@ -2607,6 +2717,41 @@ class NationalStore:
                 (revision_id,),
             ).fetchone()
         return self._dict(row)
+
+    def get_active_parsed_revision(self, legal_revision_id: str) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM parsed_revisions
+                WHERE COALESCE(legal_revision_id, revision_id) = ?
+                  AND is_current = 1
+                ORDER BY parsed_at DESC, revision_id DESC
+                LIMIT 1
+                """,
+                (legal_revision_id,),
+            ).fetchone()
+        return self._dict(row)
+
+    def list_current_parsed_revisions(self, source: str | None = None) -> list[dict[str, Any]]:
+        clauses = ["pr.is_current = 1"]
+        params: list[Any] = []
+        if source is not None:
+            clauses.append("pr.source = ?")
+            params.append(source)
+        where = " AND ".join(clauses)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT pr.*
+                FROM parsed_revisions pr
+                JOIN documents d
+                  ON d.current_revision_id = COALESCE(pr.legal_revision_id, pr.revision_id)
+                WHERE {where}
+                ORDER BY pr.document_id, pr.revision_id
+                """,
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_span(self, span_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -3916,7 +4061,9 @@ class NationalStore:
                 """
                 SELECT DISTINCT sd.source, sd.source_id
                 FROM snapshot_revisions sr
-                JOIN documents d ON d.current_revision_id = sr.revision_id
+                JOIN parsed_revisions pr ON pr.revision_id = sr.revision_id
+                JOIN documents d
+                  ON d.current_revision_id = COALESCE(pr.legal_revision_id, pr.revision_id)
                 JOIN source_documents sd ON sd.document_id = d.document_id
                 WHERE sr.snapshot_id = ? AND sd.link_status = 'linked'
                 """,
@@ -3958,6 +4105,7 @@ class NationalStore:
                         SELECT 1 FROM parsed_revisions pr
                         JOIN spans s ON s.revision_id = pr.revision_id
                         WHERE pr.document_id = d.document_id
+                          AND pr.is_current = 1
                     )
                     """
                 ).fetchone()["total"]
@@ -3969,6 +4117,7 @@ class NationalStore:
                     FROM parsed_revisions pr
                     JOIN spans s ON s.revision_id = pr.revision_id
                     WHERE pr.document_id IS NOT NULL
+                      AND pr.is_current = 1
                       AND COALESCE(s.review_required, 0) = 0
                     """
                 ).fetchone()["total"]
@@ -4022,11 +4171,24 @@ class NationalStore:
             )
             searchable_passages = int(
                 connection.execute(
-                    "SELECT COUNT(*) AS total FROM spans WHERE COALESCE(review_required, 0) = 0"
+                    """
+                    SELECT COUNT(*) AS total
+                    FROM spans s
+                    JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
+                    WHERE pr.is_current = 1
+                      AND COALESCE(s.review_required, 0) = 0
+                    """
                 ).fetchone()["total"]
             )
             total_spans = int(
-                connection.execute("SELECT COUNT(*) AS total FROM spans").fetchone()["total"]
+                connection.execute(
+                    """
+                    SELECT COUNT(*) AS total
+                    FROM spans s
+                    JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
+                    WHERE pr.is_current = 1
+                    """
+                ).fetchone()["total"]
             )
             embedding_vectors = int(
                 connection.execute(
@@ -4043,7 +4205,9 @@ class NationalStore:
                     """
                     SELECT COUNT(DISTINCT vc.document_id) AS total
                     FROM vector_chunks vc
+                    JOIN parsed_revisions pr ON pr.revision_id = vc.revision_id
                     WHERE vc.document_id IS NOT NULL
+                      AND pr.is_current = 1
                     """
                 ).fetchone()["total"]
             )
@@ -4060,6 +4224,137 @@ class NationalStore:
             "embedding_vectors": embedding_vectors,
             "vector_bytes": vector_bytes,
             "documents_with_vectors": vector_documents,
+        }
+
+    def corpus_quality_counts(self) -> dict[str, Any]:
+        with self._connect() as connection:
+            parsed_by_version = {
+                str(row["parser_version"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT parser_version, COUNT(*) AS total
+                    FROM parsed_revisions
+                    GROUP BY parser_version
+                    ORDER BY parser_version
+                    """
+                ).fetchall()
+            }
+            active_versions = {
+                str(row["parser_version"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT parser_version, COUNT(*) AS total
+                    FROM parsed_revisions
+                    WHERE is_current = 1
+                    GROUP BY parser_version
+                    ORDER BY parser_version
+                    """
+                ).fetchall()
+            }
+            review_by_kind = {
+                str(row["kind"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT s.kind, COUNT(*) AS total
+                    FROM spans s
+                    JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
+                    WHERE pr.is_current = 1 AND COALESCE(s.review_required, 0) = 1
+                    GROUP BY s.kind
+                    """
+                ).fetchall()
+            }
+            span_kinds = {
+                str(row["kind"]): int(row["total"])
+                for row in connection.execute(
+                    """
+                    SELECT s.kind, COUNT(*) AS total
+                    FROM spans s
+                    JOIN parsed_revisions pr ON pr.revision_id = s.revision_id
+                    WHERE pr.is_current = 1
+                    GROUP BY s.kind
+                    """
+                ).fetchall()
+            }
+            zero_span_documents = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) AS total
+                    FROM documents d
+                    JOIN parsed_revisions pr
+                      ON pr.legal_revision_id = d.current_revision_id
+                     AND pr.is_current = 1
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM spans s WHERE s.revision_id = pr.revision_id
+                    )
+                    """
+                ).fetchone()["total"]
+            )
+            documents_total = int(
+                connection.execute("SELECT COUNT(*) AS total FROM documents").fetchone()["total"]
+            )
+            metadata_counts = {
+                "documents_with_jurisdiction": int(
+                    connection.execute(
+                        "SELECT COUNT(*) AS total FROM documents WHERE jurisdiction IS NOT NULL AND jurisdiction <> ''"
+                    ).fetchone()["total"]
+                ),
+                "documents_with_level": int(
+                    connection.execute(
+                        "SELECT COUNT(*) AS total FROM documents WHERE level IS NOT NULL AND level <> ''"
+                    ).fetchone()["total"]
+                ),
+                "documents_with_regions": int(
+                    connection.execute(
+                        "SELECT COUNT(DISTINCT document_id) AS total FROM document_regions"
+                    ).fetchone()["total"]
+                ),
+                "documents_with_doc_group": int(
+                    connection.execute(
+                        "SELECT COUNT(*) AS total FROM documents WHERE doc_group IS NOT NULL AND doc_group <> ''"
+                    ).fetchone()["total"]
+                ),
+                "documents_with_fields": int(
+                    connection.execute(
+                        "SELECT COUNT(DISTINCT document_id) AS total FROM document_fields"
+                    ).fetchone()["total"]
+                ),
+            }
+            duplicate_numbers = int(
+                connection.execute(
+                    """
+                    SELECT COUNT(*) AS total FROM (
+                        SELECT canonical_number
+                        FROM documents
+                        WHERE canonical_number IS NOT NULL AND canonical_number <> ''
+                        GROUP BY canonical_number
+                        HAVING COUNT(*) > 1
+                    )
+                    """
+                ).fetchone()["total"]
+            )
+            change_status = {
+                str(row["status"]): int(row["total"])
+                for row in connection.execute(
+                    "SELECT status, COUNT(*) AS total FROM change_candidates GROUP BY status"
+                ).fetchall()
+            }
+            pending_review_items = int(
+                connection.execute(
+                    "SELECT COUNT(*) AS total FROM review_items WHERE status = 'pending_review'"
+                ).fetchone()["total"]
+            )
+        return {
+            "documents_total": documents_total,
+            "active_parsed_by_version": active_versions,
+            "parsed_by_version": parsed_by_version,
+            "span_kinds": span_kinds,
+            "review_required_by_kind": review_by_kind,
+            "review_required_total": sum(review_by_kind.values()),
+            "zero_span_documents": zero_span_documents,
+            "metadata": metadata_counts,
+            "duplicate_document_numbers": duplicate_numbers,
+            "change_candidates_by_status": change_status,
+            "pending_review_items": pending_review_items,
         }
 
     def corpus_breakdown_counts(self) -> dict[str, Any]:

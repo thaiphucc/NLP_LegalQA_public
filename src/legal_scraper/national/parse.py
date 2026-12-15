@@ -18,7 +18,7 @@ from legal_scraper.national.source import revision_id_for
 from legal_scraper.national.store import NationalStore
 
 
-PARSER_VERSION = "vi-legal-parser-v1"
+PARSER_VERSION = "vi-legal-parser-v2"
 
 _RE_PART = re.compile(r"^Phần\s+(thứ\s+\S+|\d+|[IVXLC]+)\b[\.:]?\s*(.*)$", re.IGNORECASE)
 _RE_CHAPTER = re.compile(r"^Chương\s+([IVXLC]+|\d+)\b[\.:]?\s*(.*)$", re.IGNORECASE)
@@ -274,30 +274,102 @@ def _is_page_artifact(text: str) -> bool:
     return bool(_RE_PAGE_ARTIFACT.match(text.strip()))
 
 
+def _is_layout_table_row(text: str) -> bool:
+    upper = text.strip().upper()
+    return upper.startswith(("NƠI NHẬN", "SỐ:")) or any(
+        marker in upper
+        for marker in (
+            "CỘNG HÒA XÃ HỘI",
+            "CỘNG HOÀ XÃ HỘI",
+            "ĐỘC LẬP - TỰ DO",
+            "ĐỘC LẬP – TỰ DO",
+        )
+    )
+
+
+def _is_real_table_block(lines: list["_Line"], index: int) -> bool:
+    """Separate portal layout tables (letterhead, recipient box) from real tables."""
+    if index >= len(lines) or not _is_table_line(lines[index].text):
+        return False
+    if _is_layout_table_row(lines[index].text):
+        return False
+    row_lines: list[str] = []
+    cursor = index
+    while (
+        cursor < len(lines)
+        and _is_table_line(lines[cursor].text)
+        and not _is_layout_table_row(lines[cursor].text)
+    ):
+        row_lines.append(lines[cursor].text.strip())
+        cursor += 1
+    joined_upper = " ".join(row_lines).upper()
+    if any(
+        marker in joined_upper
+        for marker in (
+            "CỘNG HÒA XÃ HỘI",
+            "CỘNG HOÀ XÃ HỘI",
+            "ĐỘC LẬP - TỰ DO",
+            "ĐỘC LẬP – TỰ DO",
+        )
+    ):
+        return False
+    if row_lines and row_lines[0].upper().startswith(("NƠI NHẬN", "SỐ:")):
+        return False
+    if len(row_lines) < 2:
+        return False
+    cell_counts = [
+        sum(1 for cell in row.split("|") if cell.strip())
+        for row in row_lines
+    ]
+    if min(cell_counts) < 2:
+        return False
+    first_cells = [cell.strip().casefold() for cell in row_lines[0].split("|")]
+    header_tokens = (
+        "tt",
+        "stt",
+        "tên",
+        "nội dung",
+        "chỉ tiêu",
+        "đơn vị",
+        "ghi chú",
+        "cơ quan",
+        "tổ chức",
+        "ngành",
+        "lĩnh vực",
+        "mức",
+        "số lượng",
+    )
+    if len(row_lines) >= 3:
+        return True
+    return any(token in cell for cell in first_cells for token in header_tokens)
+
+
 def _starts_quote(text: str) -> bool:
     return bool(text) and text[0] in _QUOTE_PAIRS
+
+
+def _ends_quote(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or len(stripped) < 2:
+        return False
+    if re.search(r'["”’](?:[.,;:]?)$', stripped):
+        return True
+    return bool(re.search(r"'[,.;:]?$", stripped))
 
 
 def _single_line_quoted(text: str) -> bool:
     stripped = text.strip()
     if len(stripped) < 2:
         return False
-    if stripped[0] == '"' and stripped.endswith('"'):
+    if stripped[0] == '"' and _ends_quote(stripped):
         return stripped.count('"') >= 2
-    if stripped[0] == "“" and stripped.endswith("”"):
-        return True
-    if stripped[0] == "‘" and stripped.endswith("’"):
-        return True
-    if stripped[0] == "'" and stripped.endswith("'"):
+    if stripped[0] == "“" and _ends_quote(stripped):
+        return "”" in stripped
+    if stripped[0] == "‘" and _ends_quote(stripped):
+        return "’" in stripped
+    if stripped[0] == "'" and _ends_quote(stripped):
         return stripped.count("'") >= 2
     return False
-
-
-def _ends_quote(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
-        return False
-    return stripped.endswith(('"', "”", "’")) and len(stripped) > 1
 
 
 def _extract_amendment_target(text: str) -> str | None:
@@ -576,7 +648,11 @@ class _ParserState:
             row_start = index
         row_lines: list[_Line] = []
         cursor = row_start
-        while cursor < len(lines) and _is_table_line(lines[cursor].text):
+        while (
+            cursor < len(lines)
+            and _is_table_line(lines[cursor].text)
+            and not _is_layout_table_row(lines[cursor].text)
+        ):
             row_lines.append(lines[cursor])
             cursor += 1
         if not row_lines:
@@ -678,22 +754,29 @@ class _ParserState:
             cursor = index + 1
             closed = True
         else:
-            while cursor < len(lines):
-                current = lines[cursor]
-                current_stripped = current.text.strip()
-                if cursor > index and (
-                    _section_heading(current_stripped)
-                    or _structural_heading(current_stripped)
-                ):
+            closing_index: int | None = None
+            for probe in range(index, len(lines)):
+                if _ends_quote(lines[probe].text.strip()):
+                    closing_index = probe
                     break
-                quote_lines.append(current)
-                cursor += 1
-                if cursor > index + 1 and _ends_quote(current_stripped):
-                    closed = True
-                    break
-                if cursor == index + 1 and _ends_quote(current_stripped):
-                    closed = True
-                    break
+            if closing_index is not None:
+                quote_lines = lines[index : closing_index + 1]
+                cursor = closing_index + 1
+                closed = True
+            else:
+                # Unclosed quote: stop before the next source heading rather than
+                # swallowing the rest of the act, and require review.
+                while cursor < len(lines):
+                    current = lines[cursor]
+                    current_stripped = current.text.strip()
+                    if cursor > index and (
+                        _section_heading(current_stripped)
+                        or _structural_heading(current_stripped)
+                    ):
+                        break
+                    quote_lines.append(current)
+                    cursor += 1
+                closed = False
         if not quote_lines:
             return index + 1
         start = quote_lines[0].start
@@ -770,24 +853,6 @@ class _ParserState:
                 self.last_line_end = line.end
                 index += 1
                 continue
-            if _is_table_line(stripped) or (
-                _is_table_title(stripped)
-                and index + 1 < len(lines)
-                and _is_table_line(lines[index + 1].text)
-            ):
-                if self.in_signature:
-                    self.in_signature = False
-                    self.last_included_end = None
-                index = self.consume_table(index)
-                continue
-            if _starts_quote(stripped) or self.expect_amendment_quote:
-                if self.in_signature:
-                    self.in_signature = False
-                    self.last_included_end = None
-                index = self.consume_quote(index, target=self.amendment_target)
-                self.expect_amendment_quote = False
-                self.amendment_target = None
-                continue
             if _is_signature_start(stripped):
                 self.close_all_nodes()
                 self.in_signature = True
@@ -795,6 +860,38 @@ class _ParserState:
                 self._add_line_block("signature_footer", line, reason="signature_footer")
                 self.last_line_end = line.end
                 index += 1
+                continue
+            is_real_table = (
+                _is_table_line(stripped)
+                and _is_real_table_block(lines, index)
+            ) or (
+                _is_table_title(stripped)
+                and index + 1 < len(lines)
+                and _is_table_line(lines[index + 1].text)
+                and _is_real_table_block(lines, index + 1)
+            )
+            if is_real_table:
+                if self.in_signature:
+                    self.in_signature = False
+                    self.last_included_end = None
+                index = self.consume_table(index)
+                continue
+            starts_quote = _starts_quote(stripped)
+            next_is_structural = bool(
+                _structural_heading(stripped)
+                or _clause_heading(stripped)
+                or _point_heading(stripped)
+                or _is_signature_start(stripped)
+            )
+            if starts_quote or (
+                self.expect_amendment_quote and not next_is_structural
+            ):
+                if self.in_signature:
+                    self.in_signature = False
+                    self.last_included_end = None
+                index = self.consume_quote(index, target=self.amendment_target)
+                self.expect_amendment_quote = False
+                self.amendment_target = None
                 continue
             if self.in_signature:
                 self._add_line_block("signature_footer", line, reason="signature_footer")
@@ -836,6 +933,9 @@ class _ParserState:
             if point is not None:
                 label, body = point
                 self.open_structural(("point", label, _LEVELS["point"], None, body), line)
+                if _is_amendment_intro(line.text):
+                    self.expect_amendment_quote = True
+                    self.amendment_target = _extract_amendment_target(line.text)
                 self.last_line_end = line.end
                 index += 1
                 continue
@@ -1020,10 +1120,24 @@ def parse_document(
     return state.build()
 
 
+def parse_revision_id_for(
+    legal_revision_id: str,
+    parser_version: str = PARSER_VERSION,
+) -> str:
+    if parser_version == "vi-legal-parser-v1":
+        return legal_revision_id
+    digest = hashlib.sha256(
+        f"{legal_revision_id}|{parser_version}".encode("utf-8")
+    ).hexdigest()[:24]
+    return f"revp_{digest}"
+
+
 def store_parsed_document(
     store: NationalStore,
     parsed: ParsedDocument,
     *,
+    legal_revision_id: str | None = None,
+    is_current: bool = True,
     now: datetime | None = None,
 ) -> str:
     payload = canonical_json_bytes(parsed.to_dict())
@@ -1041,6 +1155,8 @@ def store_parsed_document(
         parsed,
         object_path=relative_path,
         parsed_hash=parsed_hash,
+        legal_revision_id=legal_revision_id or parsed.revision_id,
+        is_current=is_current,
         now=now,
     )
     store.update_stage_status(

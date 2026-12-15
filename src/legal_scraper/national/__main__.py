@@ -36,6 +36,7 @@ from legal_scraper.national.sync import (
     fetch_documents,
     parse_pending_documents,
     plan_sync_round,
+    reparse_stored_documents,
     run_sync_daemon,
     run_sync_pipeline,
 )
@@ -84,10 +85,19 @@ def _build_parser() -> argparse.ArgumentParser:
     parse_parser.add_argument("--run-id")
     parse_parser.add_argument("--data-dir", type=Path)
 
+    reparse_parser = subparsers.add_parser(
+        "reparse",
+        help="Reparse stored current revisions with the active parser version",
+    )
+    reparse_parser.add_argument("--source")
+    reparse_parser.add_argument("--force", action="store_true")
+    reparse_parser.add_argument("--data-dir", type=Path)
+
     snapshot_parser = subparsers.add_parser(
         "snapshot",
         help="Create an immutable snapshot from current parsed revisions",
     )
+    snapshot_parser.add_argument("--coverage-run-id")
     snapshot_parser.add_argument("--data-dir", type=Path)
 
     sync_parser = subparsers.add_parser(
@@ -467,10 +477,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         _print_json(result)
         return 0 if not result["errors"] else 1
 
-    if args.command == "snapshot":
+    if args.command == "reparse":
         store = NationalStore(args.data_dir)
         try:
-            snapshot_id, revision_ids = create_snapshot_from_store(store)
+            result = reparse_stored_documents(
+                store,
+                source=args.source,
+                force=args.force,
+            )
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(result)
+        return 0 if not result["errors"] else 1
+
+    if args.command == "snapshot":
+        store = NationalStore(args.data_dir)
+        coverage_path: str | None = None
+        try:
+            if args.coverage_run_id:
+                coverage_file = write_coverage(args.coverage_run_id, store=store)
+                coverage_path = str(coverage_file.relative_to(store.data_dir))
+            snapshot_id, revision_ids = create_snapshot_from_store(
+                store,
+                coverage_path=coverage_path,
+            )
         except Exception as exc:
             print(str(exc), file=sys.stderr)
             return 1
@@ -479,6 +510,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "snapshot_id": snapshot_id,
                 "status": "pending",
                 "revision_count": len(revision_ids),
+                "coverage_path": coverage_path,
             }
         )
         return 0

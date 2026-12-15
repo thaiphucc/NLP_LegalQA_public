@@ -222,6 +222,89 @@ def test_amendment_quote_does_not_create_fake_clause() -> None:
     assert not quote.review_required
 
 
+def test_multiline_amendment_quote_keeps_internal_target_articles_quoted() -> None:
+    document = _source_document(
+        """
+        <p>Điều 1. Sửa đổi, bổ sung một số điều của Luật Đấu giá tài sản</p>
+        <p>1. Sửa đổi khoản 2 Điều 3 như sau:</p>
+        <p>a) Sửa đổi điểm a khoản 2 như sau:</p>
+        <p>"a) Nội dung điểm được sửa đổi.".</p>
+        <p>22. Sửa đổi, bổ sung Điều 36 và Điều 37 như sau:</p>
+        <p>"Điều 36. Xem tài sản đấu giá</p>
+        <p>Nội dung điều 36.</p>
+        <p>Điều 37. Địa điểm tổ chức phiên đấu giá</p>
+        <p>Nội dung điều 37.".</p>
+        <p>23. Sửa đổi Điều 38 như sau:</p>
+        <p>"Điều 38. Quy định khác</p>
+        <p>Nội dung điều 38."</p>
+        """
+    )
+
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+
+    articles = [span for span in parsed.spans if span.kind == "article"]
+    assert [(span.label, span.structural_path) for span in articles] == [
+        ("1", "main/article:1")
+    ]
+    clauses = [span for span in parsed.spans if span.kind == "clause"]
+    assert any(span.label == "1" for span in clauses)
+    assert any(span.label == "22" for span in clauses)
+    assert any(span.label == "23" for span in clauses)
+    point_intro = next(
+        span
+        for span in parsed.spans
+        if span.kind == "point"
+        and span.label == "a"
+        and span.text.startswith("a) Sửa đổi")
+    )
+    assert point_intro.structural_path == "main/article:1/clause:1/point:a"
+    quotes = [span for span in parsed.spans if span.kind == "quoted_amendment"]
+    assert len(quotes) >= 3
+    combined = next(quote for quote in quotes if "Điều 37" in quote.text)
+    assert "Điều 36" in combined.text
+    assert "Điều 38" not in combined.text
+    assert combined.parent_span_id is not None
+    assert not combined.review_required
+    assert all(
+        span.kind != "article" or span.label == "1"
+        for span in parsed.spans
+    )
+
+
+def test_layout_tables_are_not_emitted_as_real_table_spans() -> None:
+    document = _source_document(
+        """
+        <table>
+          <tr><td>ỦY BAN NHÂN DÂN THÀNH PHỐ CẦN THƠ</td>
+              <td>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM Độc lập - Tự do - Hạnh phúc</td></tr>
+          <tr><td>Số: 114/2026/QĐ-UBND</td><td>Cần Thơ, ngày 14 tháng 12 năm 2026</td></tr>
+        </table>
+        <p>Điều 1. Phạm vi điều chỉnh</p>
+        <p>Nội dung điều 1.</p>
+        <p>Bảng 1. Mức phạt (Đơn vị: đồng)</p>
+        <table>
+          <tr><th>Hành vi</th><th>Mức phạt</th></tr>
+          <tr><td>Không đội mũ</td><td>400.000</td></tr>
+          <tr><td>Vượt đèn đỏ</td><td>800.000</td></tr>
+        </table>
+        <table>
+          <tr><td>Nơi nhận:</td><td>- Văn phòng Chính phủ;</td></tr>
+          <tr><td></td><td>- Bộ Tư pháp;</td></tr>
+        </table>
+        """
+    )
+
+    parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+    tables = [span for span in parsed.spans if span.kind == "table"]
+    assert len(tables) == 1
+    assert "Hành vi" in tables[0].text
+    assert "400.000" in tables[0].text
+    assert "Nơi nhận" not in tables[0].text
+    assert "ỦY BAN NHÂN DÂN" not in tables[0].text
+    assert any(block.reason == "signature_footer" for block in parsed.blocks)
+    assert any(block.reason == "document_header" for block in parsed.blocks)
+
+
 def test_parser_supports_alphanumeric_clause_and_points_directly_under_article() -> None:
     document = _source_document(
         """

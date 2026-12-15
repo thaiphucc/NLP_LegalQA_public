@@ -442,8 +442,8 @@ def test_identity_keeps_same_number_documents_in_different_localities_separate(
     assert by_source_id[vinh_long.source_id]["document_id"] == second.document_id
     stored = store.get_document(second.document_id)
     assert stored is not None
-    assert stored["jurisdiction"] is None
-    assert stored["level"] is None
+    assert stored["jurisdiction"] == "Vĩnh Long"
+    assert stored["level"] == "local"
     assert stored["title"] == "Quy định Vĩnh Long"
 
 

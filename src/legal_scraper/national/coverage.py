@@ -315,6 +315,7 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
 
     corpus_counts = store.corpus_coverage_counts()
     corpus_breakdowns = store.corpus_breakdown_counts()
+    corpus_quality = store.corpus_quality_counts()
     corpus = CorpusCoverage(
         source_ids=int(corpus_counts["source_ids"]),
         resolved_documents=int(corpus_counts["resolved_documents"]),
@@ -353,14 +354,15 @@ def build_coverage(run_id: str, store: NationalStore | None = None) -> Coverage:
             "by_level": corpus_breakdowns["by_level"],
             "by_doc_type": corpus_breakdowns["by_doc_type"],
             "by_effect_status": corpus_breakdowns["by_effect_status"],
-            "by_field": {
-                "counts": corpus_breakdowns["by_field"],
-                "multi_label": True,
-                "unique_resolved_documents": corpus.resolved_documents,
-                "note": "field counts overlap; do not sum as a document total",
-            },
-        },
-    }
+             "by_field": {
+                 "counts": corpus_breakdowns["by_field"],
+                 "multi_label": True,
+                 "unique_resolved_documents": corpus.resolved_documents,
+                 "note": "field counts overlap; do not sum as a document total",
+             },
+             "quality": corpus_quality,
+         },
+     }
     ratios = {
         "fulltext_over_resolved": _ratio_entry(
             corpus.documents_with_fulltext,

@@ -138,8 +138,11 @@ def citation_for(
         parsed_payload = json.loads(parsed_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return _review(span_id, snapshot_id, "parsed_object_mismatch", span=span)
+    legal_revision_id = str(
+        parsed_revision.get("legal_revision_id") or revision_id
+    )
     try:
-        legal_payload = load_legal_payload(store, revision_id)
+        legal_payload = load_legal_payload(store, legal_revision_id)
     except KeyError:
         return _review(span_id, snapshot_id, "legal_revision_missing", span=span)
     except (ObjectIntegrityError, OSError, UnicodeDecodeError, json.JSONDecodeError):
