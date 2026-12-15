@@ -31,6 +31,10 @@ from legal_scraper.national.parse import (
     parse_revision_id_for,
     store_parsed_document,
 )
+from legal_scraper.national.priority import (
+    ingestion_priority,
+    source_record_priority,
+)
 from legal_scraper.national.source import (
     NationalError,
     Portal,
@@ -276,7 +280,15 @@ def plan_sync_round(
     if intervals:
         interval_start, interval_end = intervals[rotation_index % len(intervals)]
         source_ids = tuple(
-            store.ingested_source_ids_between(source, interval_start, interval_end)
+            _ordered_source_ids(
+                store,
+                source,
+                store.ingested_source_ids_between(
+                    source,
+                    interval_start,
+                    interval_end,
+                ),
+            )
         )
         update_tasks.append(
             SyncTask(
@@ -615,6 +627,37 @@ def _record_needs_fetch(record: Mapping[str, Any] | None) -> bool:
     )
 
 
+def _source_priority(store: NationalStore, source: str, source_id: str) -> tuple[int, str]:
+    record = store.get_source_record(source, source_id)
+    priority = source_record_priority(record)
+    link = store.get_source_document(source, source_id)
+    if link is not None:
+        document = store.get_document(str(link["document_id"]))
+        if document is not None:
+            priority = min(
+                priority,
+                ingestion_priority(
+                    document_number=document.get("canonical_number"),
+                    doc_type=document.get("doc_type"),
+                    level=document.get("level"),
+                    organs=store.get_document_organs(str(document["document_id"])),
+                ),
+            )
+    return priority, source_id
+
+
+def _ordered_source_ids(
+    store: NationalStore,
+    source: str,
+    source_ids: Sequence[str],
+) -> list[str]:
+    unique_ids = {str(item).strip() for item in source_ids if str(item).strip()}
+    return sorted(
+        unique_ids,
+        key=lambda source_id: _source_priority(store, source, source_id),
+    )
+
+
 def _pending_ids_from(
     store: NationalStore,
     source: str,
@@ -627,7 +670,7 @@ def _pending_ids_from(
             store.get_source_record(source, source_id)
         ):
             pending.append(source_id)
-    return sorted(set(pending))
+    return _ordered_source_ids(store, source, pending)
 
 
 def _read_pending_fetch_queue(store: NationalStore) -> list[str]:
@@ -646,7 +689,7 @@ def _merge_pending_fetch_queue(
 ) -> list[str]:
     queued = set(_read_pending_fetch_queue(store))
     queued.update(_pending_ids_from(store, source, source_ids))
-    ordered = sorted(queued)
+    ordered = _ordered_source_ids(store, source, sorted(queued))
     store.set_sync_state("pending_fetch", ordered, now=now)
     return ordered
 
@@ -674,6 +717,7 @@ def fetch_documents(
         ):
             continue
         candidates.append(source_id)
+    candidates = _ordered_source_ids(store, source_name, candidates)
     if limit is not None:
         candidates = candidates[: int(limit)]
     requests_before = int(getattr(portal, "requests_made", 0) or 0)

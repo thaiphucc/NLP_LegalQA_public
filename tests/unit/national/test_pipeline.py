@@ -10,13 +10,18 @@ from typing import Any
 
 import pytest
 
-from legal_scraper.national.catalog import ingest_supplemental_ids
+from legal_scraper.national.catalog import (
+    ingest_supplemental_ids,
+    ingest_supplemental_records,
+)
 from legal_scraper.national.documents import SourceDocument
+from legal_scraper.national.priority import ingestion_priority
 from legal_scraper.national.source import (
     Portal,
     RawResponse,
     SourceConfig,
     SourceNotFoundError,
+    SourceRecord,
 )
 from legal_scraper.national.store import NationalStore
 from legal_scraper.national.sync import (
@@ -181,6 +186,60 @@ def _recent_plan(now: datetime) -> SyncPlan:
         history_cursor=date(2024, 6, 28),
         rotation_index=0,
     )
+
+
+def test_central_first_priority_prefers_national_documents() -> None:
+    assert ingestion_priority(document_number="36/2024/QH15", doc_type="Luật") == 0
+    assert ingestion_priority(document_number="71/2024/NĐ-CP") == 0
+    assert ingestion_priority(document_number="04/2024/TT-BNV") == 0
+    assert ingestion_priority(document_number="134/2026/QĐ-UBND") == 2
+    assert ingestion_priority(document_number="16/2024/NQ-HĐND") == 2
+    assert ingestion_priority(organs=("Quốc hội",)) == 0
+    assert ingestion_priority(organs=("UBND Quận 6",)) == 2
+
+
+def test_fetch_documents_fetches_central_before_local_with_limit(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    ingest_supplemental_records(
+        store,
+        records=[
+            SourceRecord(
+                source="phapluat.gov.vn",
+                source_id="local-134",
+                document_number="134/2026/QĐ-UBND",
+                doc_type="Quyết định",
+                issue_date=date(2026, 12, 14),
+            ),
+            SourceRecord(
+                source="phapluat.gov.vn",
+                source_id="central-37",
+                document_number="37/2024/QH15",
+                doc_type="Luật",
+                issue_date=date(2024, 6, 27),
+            ),
+        ],
+        discovery_kind="search",
+        now=now,
+    )
+    portal = DetailPortal(
+        {
+            "local-134": _source_document("local-134"),
+            "central-37": _source_document("central-37"),
+        }
+    )
+    batch = fetch_documents(
+        store,
+        portal,
+        ["local-134", "central-37"],
+        only_pending=True,
+        limit=1,
+        now=now,
+    )
+    assert batch.checked == 1
+    assert batch.changed == 1
+    assert store.get_source_document("phapluat.gov.vn", "central-37") is not None
+    assert store.get_source_document("phapluat.gov.vn", "local-134") is None
 
 
 def test_fetch_documents_stores_parses_and_records_missing_links(tmp_path: Path) -> None:

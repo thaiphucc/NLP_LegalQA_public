@@ -40,6 +40,8 @@ The above GIF shows query decomposition, amendment-aware source metadata, and pe
 
 A separate [bounded legal evidence pilot](docs/pilot-case-study.md) demonstrates versioned motorcycle-fine answers with a deterministic evidence gate, an optional read-only agent, and measured raw fixed results.
 
+National-corpus ingestion follows strict [central-first ingestion rules](docs/national-ingestion-rules.md): central legal documents are fetched before local documents, while review, live-policy, and budget gates still apply before publication.
+
 ## System Snapshot
 
 | Area | Current public runtime |
