@@ -47,7 +47,8 @@ CALIBRATION_THRESHOLDS = {
 # weak retrieval hit. Accented and unaccented forms are both listed.
 COMMON_WORD_STOPWORDS = frozenset({
     "áp", "ap", "bản", "ban", "bao", "biết", "biet", "các", "cac", "cho",
-    "có", "co", "củ", "của", "cua", "điều", "dieu", "điểm", "diem",
+    "có", "co", "còn", "con", "củ", "của", "cua", "điều", "dieu",
+    "điểm", "diem",
     "định", "dinh", "dụng", "dung", "được", "duoc", "gì", "gi", "hãy",
     "hay", "hỏi", "hoi", "khoản", "khoan", "không", "khong", "là", "la",
     "luật", "luat", "một", "mot", "nào", "nao", "năm", "nam", "ngày",

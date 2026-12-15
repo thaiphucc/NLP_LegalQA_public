@@ -311,3 +311,28 @@ def test_search_missing_requested_article_returns_no_other_passage(tmp_path: Pat
     )
 
     assert results == []
+
+
+def test_search_returns_no_evidence_for_existing_document_and_missing_topic(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    document = make_source_document(
+        "<p>Điều 1. Phạm vi</p><p>Quy định về trật tự đô thị.</p>",
+        source_id="missing-topic-doc",
+        document_number="77/2024/QH15",
+        title="Luật thử nghiệm",
+    )
+    _, revision_id, _ = persist_document(store, document)
+    store.create_snapshot("snap-1", [revision_id])
+    backend = LocalSearchBackend(store)
+
+    results = search(
+        "Luật 77/2024/QH15 quy định gì về Sao Hỏa Lam?",
+        snapshot_id="snap-1",
+        backend=backend,
+        store=store,
+        search_mode="fulltext",
+    )
+
+    assert results == []

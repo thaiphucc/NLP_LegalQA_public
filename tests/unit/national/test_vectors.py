@@ -1154,3 +1154,27 @@ def test_synthesis_model_cannot_decide_applicability(tmp_path: Path) -> None:
     assert result.reason == "applicability_rules_not_reviewed"
     assert result.citations == ()
     assert model.calls == []
+
+
+def test_hybrid_search_rejects_unrelated_topic_of_existing_document(
+    tmp_path: Path,
+) -> None:
+    store, snapshot_id, _ = _two_passage_store(tmp_path)
+    spec = _spec()
+    provider = FakeEmbeddingProvider(spec)
+    build_vector_index(store, snapshot_id, mode="hybrid", spec=spec, provider=provider)
+    backend = HybridLocalBackend(
+        store,
+        vector_plan={snapshot_id: ["Alpha alpha", "Beta beta"]},
+    )
+
+    results = search(
+        "Luật 01/2024/QH15 quy định gì về Sao Hỏa Lam?",
+        snapshot_id=snapshot_id,
+        backend=backend,
+        store=store,
+        search_mode="hybrid",
+        embedding_provider=provider,
+    )
+
+    assert results == []

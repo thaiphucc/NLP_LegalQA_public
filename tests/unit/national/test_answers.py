@@ -355,6 +355,24 @@ def test_answer_does_not_answer_from_document_title_alone(tmp_path: Path) -> Non
     assert result.answer is None
 
 
+def test_answer_refuses_missing_topic_in_existing_document(tmp_path: Path) -> None:
+    store, backend = _tt03_store(tmp_path)
+
+    result = answer(
+        Question(
+            query="Thông tư 03/2017/TT-BVHTTDL quy định gì về Sao Hỏa Lam?",
+            mode="lookup",
+        ),
+        store=store,
+        backend=backend,
+        snapshot_id="snap-1",
+    )
+
+    assert result.status == "out_of_coverage"
+    assert result.reason == "no_evidence_in_snapshot"
+    assert result.citations == ()
+
+
 def test_answer_applicability_without_reviewed_rules_is_insufficient(tmp_path: Path) -> None:
     store, backend = _tt03_store(tmp_path)
 

@@ -294,21 +294,30 @@ def _record_supports_query(
     normalized_numbers: set[str],
     coordinate: Coordinate | None,
 ) -> bool:
-    """Keep weak hits only when they have query-specific lexical or ID support."""
+    """Keep hits only when they have query-specific lexical or ID support."""
+    if coordinate is not None and _passage_matches_coordinate(record, coordinate):
+        return True
+    record_content_tokens = _tokens(record.title) | _tokens(record.text)
+    document_tokens = _tokens(record.document_number or "")
     if (
         normalized_numbers
         and record.document_number
         and normalize_document_number(record.document_number) in normalized_numbers
     ):
-        return True
-    if coordinate is not None and _passage_matches_coordinate(record, coordinate):
-        return True
+        content_query_tokens = query_tokens - document_tokens
+        if not content_query_tokens:
+            return True
+        return bool(record_content_tokens & content_query_tokens)
     if not query_tokens:
         return False
-    record_tokens = _tokens(record.title) | _tokens(record.text)
-    if record.document_number:
-        record_tokens.update(_tokens(record.document_number))
-    return bool(record_tokens & query_tokens)
+    return bool((record_content_tokens | document_tokens) & query_tokens)
+
+
+def _document_only_query(query_text: str) -> bool:
+    tokens = discriminative_tokens(query_text)
+    for number in extract_document_numbers(query_text):
+        tokens -= _tokens(number)
+    return not tokens
 
 
 def _json_list(value: Any) -> tuple[str, ...]:
@@ -1128,7 +1137,12 @@ def _search_impl(
                 spec=hybrid_spec,
             ):
                 add(record, base, reason)
-            if not candidates and document_ids:
+            if (
+                not candidates
+                and document_ids
+                and coordinate is None
+                and _document_only_query(query_text)
+            ):
                 for target_doc_id in document_ids:
                     per_doc = backend.passages_for_documents(
                         snapshot_id,
@@ -1153,27 +1167,25 @@ def _search_impl(
                     coordinate=coordinate,
                 ):
                     add(record, 5.0 + record.score + _specificity_bonus(record), "fulltext")
-            if not fulltext_hits:
+            if (
+                document_ids
+                and coordinate is None
+                and _document_only_query(query_text)
+            ):
+                covered_docs = {
+                    record.document_id
+                    for record, _, _ in candidates.values()
+                }
                 for target_doc_id in document_ids:
-                    per_doc = backend.passages_for_documents(
-                        snapshot_id,
-                        [target_doc_id],
-                        limit=max(2, min(limit, 5)),
-                    )
-                    for record in per_doc:
-                        add(record, 10.0, "document_number")
-            elif len(document_ids) > 1:
-                covered_docs = {record.document_id for record in fulltext_hits}
-                for target_doc_id in document_ids:
-                    if target_doc_id in covered_docs:
+                    if candidates and target_doc_id in covered_docs:
                         continue
                     per_doc = backend.passages_for_documents(
                         snapshot_id,
                         [target_doc_id],
-                        limit=2,
+                        limit=max(2, min(limit, 5)) if not candidates else 2,
                     )
                     for record in per_doc:
-                        add(record, 1.0, "document_number")
+                        add(record, 10.0 if not candidates else 1.0, "document_number")
         else:
             escaped = escape_lucene_query(query_text)
             fulltext_hits = backend.fulltext_search(
