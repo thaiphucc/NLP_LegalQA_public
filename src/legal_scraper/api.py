@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Literal
@@ -11,9 +12,10 @@ import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from legal_scraper.config import ConfigurationError, RuntimeConfig
+from legal_scraper.research_agent.contracts import Claim, TraceEvent
 
 
 try:
@@ -28,6 +30,8 @@ load_dotenv()
 
 
 class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     role: str = Field(..., pattern="^(user|assistant)$")
     content: str
 
@@ -35,6 +39,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
     chat_history: list[ChatMessage] = Field(default_factory=list)
+    conversation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,128}$")
     decompose: bool = True
     hybrid: bool = True
     aggregate: str = Field(default="rrf", pattern="^(rrf|mean_score|max)$")
@@ -61,9 +66,10 @@ class AmendmentItem(BaseModel):
 class SourceItem(BaseModel):
     uid: str
     label: str
-    score: float
+    score: float | None = None
     uid_formatted: str
     context_snippet: str
+    evidence_id: str | None = None
     document_number: str | None = None
     document_title: str | None = None
     source_url: str | None = None
@@ -82,6 +88,12 @@ class ChatResponse(BaseModel):
     rewritten_query: str | None = None
     sub_queries: list[str] = Field(default_factory=list)
     cypher_query: str | None = None
+    strategy: str | None = None
+    status: str | None = None
+    claims: list[Claim] | None = None
+    trace: list[TraceEvent] | None = None
+    stop_reason: str | None = None
+    missing: list[str] = Field(default_factory=list)
 
 
 _components: dict[str, Any] = {}
@@ -91,12 +103,33 @@ def _demo_mode_enabled() -> bool:
     return os.getenv("LEGALQA_DEMO", "").lower() in {"1", "true", "yes", "on"}
 
 
+def _configured_runtime_hint() -> str:
+    if os.getenv("LEGALQA_CHAT_RUNTIME", "").strip().lower() == "agent":
+        return "agent"
+    if _demo_mode_enabled():
+        return "demo"
+    return "pipeline"
+
+
+def _runtime_name() -> str:
+    runtime = _components.get("runtime")
+    if runtime in {"demo", "pipeline", "agent"}:
+        return runtime
+    if _components.get("demo_mode"):
+        return "demo"
+    if _components.get("agent_model") is not None:
+        return "agent"
+    return "pipeline"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize shared components and expose startup failures via readiness."""
     try:
         settings = RuntimeConfig.from_env()
     except ConfigurationError as exc:
+        _components.clear()
+        _components["runtime"] = _configured_runtime_hint()
         _components["startup_error"] = str(exc)
         print(f"[api] Configuration error: {exc}")
         yield
@@ -106,6 +139,7 @@ async def lifespan(app: FastAPI):
     if settings.demo_mode:
         _components.update(
             {
+                "runtime": "demo",
                 "demo_mode": True,
                 "provider": "demo",
                 "model_name": "offline-demo",
@@ -115,6 +149,76 @@ async def lifespan(app: FastAPI):
         print("[api] Demo mode enabled. Heavy RAG components were not loaded.")
         yield
         _components.clear()
+        return
+
+    if settings.chat_runtime == "agent":
+        from legal_scraper.embedder import Neo4jEmbedder
+        from legal_scraper.reranker import VietnameseReranker
+        from legal_scraper.research_agent.opencode_go import (
+            OpenCodeGoProvider,
+            ProviderError,
+        )
+
+        assert settings.neo4j is not None
+        assert settings.opencode_go is not None
+        embedder = None
+        provider = None
+        print("[api] Initializing research agent components...")
+        started = time.time()
+        try:
+            embedder = Neo4jEmbedder(
+                uri=settings.neo4j.uri,
+                user=settings.neo4j.user,
+                password=settings.neo4j.password,
+                database=settings.neo4j.database,
+            )
+            reranker = VietnameseReranker()
+            provider = OpenCodeGoProvider(settings.opencode_go)
+            provider.verify_model()
+            _components.update(
+                {
+                    "runtime": "agent",
+                    "settings": settings,
+                    "embedder": embedder,
+                    "reranker": reranker,
+                    "agent_model": provider,
+                    "provider": "opencode-go",
+                    "model_name": settings.opencode_go.model,
+                    "reranker_device": reranker.device,
+                }
+            )
+            print(f"[api] Agent components loaded in {time.time() - started:.1f}s")
+        except ProviderError as exc:
+            if embedder is not None:
+                embedder.close()
+            if provider is not None:
+                provider.close()
+            _components.clear()
+            _components["runtime"] = "agent"
+            _components["startup_error"] = (
+                f"Agent model verification failed: {exc.code}"
+            )
+            print(f"[api] Agent model verification failed: {exc.code}")
+        except Exception as exc:
+            if embedder is not None:
+                embedder.close()
+            if provider is not None:
+                provider.close()
+            _components.clear()
+            _components["runtime"] = "agent"
+            _components["startup_error"] = "Agent component initialization failed"
+            print(f"[api] Agent component initialization failed: {type(exc).__name__}")
+
+        yield
+
+        current_embedder = _components.get("embedder")
+        if current_embedder is not None:
+            current_embedder.close()
+        agent_model = _components.get("agent_model")
+        if agent_model is not None:
+            agent_model.close()
+        _components.clear()
+        print("[api] Shutdown complete.")
         return
 
     from legal_scraper.embedder import Neo4jEmbedder
@@ -159,6 +263,7 @@ async def lifespan(app: FastAPI):
 
         _components.update(
             {
+                "runtime": "pipeline",
                 "settings": settings,
                 "embedder": embedder,
                 "rewriter": rewriter,
@@ -176,6 +281,7 @@ async def lifespan(app: FastAPI):
         if embedder is not None:
             embedder.close()
         _components.clear()
+        _components["runtime"] = "pipeline"
         _components["startup_error"] = f"Component initialization failed: {exc}"
         print(f"[api] Component initialization failed: {exc}")
 
@@ -232,8 +338,9 @@ def _require_ready(*, check_llm: bool = False) -> dict[str, Any]:
     startup_error = _components.get("startup_error")
     if startup_error:
         raise HTTPException(status_code=503, detail=startup_error)
+    runtime = _runtime_name()
     if _components.get("demo_mode"):
-        return {"status": "ready", "mode": "demo"}
+        return {"status": "ready", "mode": "demo", "runtime": "demo"}
     embedder = _components.get("embedder")
     settings = _components.get("settings")
     if embedder is None or settings is None:
@@ -267,12 +374,12 @@ def _require_ready(*, check_llm: bool = False) -> dict[str, Any]:
                 "labels": database["incomplete_embeddings"],
             },
         )
-    if check_llm:
+    if check_llm and runtime != "agent":
         try:
             _probe_llm(settings)
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return {"status": "ready", "mode": "real", **database}
+    return {"status": "ready", "mode": "real", "runtime": runtime, **database}
 
 
 @app.get("/health")
@@ -283,6 +390,7 @@ def health():
     return {
         "status": "ok" if initialized else "degraded",
         "ready": initialized,
+        "runtime": _runtime_name(),
         "demo_mode": bool(_components.get("demo_mode")),
         "provider": _components.get("provider"),
         "model": _components.get("model_name"),
@@ -317,6 +425,117 @@ def _complete_timings(
     return completed
 
 
+_AGENT_PROVIDER_ERROR_STATUSES: dict[str, int] = {
+    "rate_limited": 429,
+    "timeout": 504,
+    "protocol_error": 502,
+    "invalid_tool_call": 502,
+    "invalid_tool_id": 502,
+    "truncated": 502,
+    "missing_credentials": 503,
+    "invalid_model": 503,
+    "unsupported_model": 503,
+    "unauthorized": 503,
+    "forbidden": 503,
+    "network_error": 503,
+    "unexpected_status": 503,
+}
+_AGENT_ERROR_DETAILS: dict[int, str] = {
+    504: "The research agent timed out.",
+    429: "The research agent rate limit was exceeded.",
+    502: "The research agent returned an invalid model response.",
+    503: "The research agent is unavailable.",
+}
+
+
+def _run_agent_chat(req: ChatRequest) -> ChatResponse:
+    from legal_scraper.research_agent.graph_tools import (
+        GraphToolbox,
+        GraphUnavailableError,
+    )
+    from legal_scraper.research_agent.loop import (
+        AgentLimits,
+        AgentTimeoutError,
+        run_agent,
+    )
+    from legal_scraper.research_agent.opencode_go import ProviderError
+
+    embedder = _components.get("embedder")
+    reranker = _components.get("reranker")
+    agent_model = _components.get("agent_model")
+    if embedder is None or agent_model is None:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
+
+    conversation_id = req.conversation_id or secrets.token_hex(16)
+    history = [
+        {"role": message.role, "content": message.content}
+        for message in req.chat_history
+    ][-req.max_history * 2 :]
+
+    try:
+        toolbox = GraphToolbox(embedder, reranker, run_id=secrets.token_hex(4))
+        result = run_agent(
+            req.query,
+            history,
+            agent_model,
+            toolbox,
+            AgentLimits(),
+            session_id=conversation_id,
+        )
+    except AgentTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=_AGENT_ERROR_DETAILS[504]) from exc
+    except ProviderError as exc:
+        status_code = _AGENT_PROVIDER_ERROR_STATUSES.get(exc.code, 503)
+        raise HTTPException(
+            status_code=status_code, detail=_AGENT_ERROR_DETAILS[status_code]
+        ) from exc
+    except (GraphUnavailableError, Neo4jError, ServiceUnavailable, OSError) as exc:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from exc
+
+    cited_ids = {
+        evidence_id for claim in result.claims for evidence_id in claim.evidence_ids
+    }
+    seen_ids: set[str] = set()
+    sources: list[SourceItem] = []
+    for item in result.evidence:
+        if item.evidence_id not in cited_ids or item.evidence_id in seen_ids:
+            continue
+        seen_ids.add(item.evidence_id)
+        context = item.context or item.quote
+        sources.append(
+            SourceItem(
+                uid=item.uid,
+                label=item.label,
+                score=None,
+                evidence_id=item.evidence_id,
+                uid_formatted=item.uid_formatted,
+                context_snippet=context[:300],
+                evidence_excerpt=item.quote,
+                document_number=item.document_number,
+                document_title=item.document_title,
+                source_url=item.source_url,
+                effective_date=item.effective_date,
+                expire_date=item.expire_date,
+                status=item.status,
+                amended_by=[],
+            )
+        )
+
+    return ChatResponse(
+        answer=result.answer,
+        intent="retrieve",
+        mode="real",
+        sources=sources,
+        timings={"total": round(result.usage.elapsed_ms / 1000, 3)},
+        strategy=result.strategy,
+        status=result.status,
+        claims=result.claims,
+        trace=result.trace,
+        stop_reason=result.stop_reason,
+        missing=list(result.missing),
+    )
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     if _components.get("demo_mode"):
@@ -328,6 +547,9 @@ def chat(req: ChatRequest):
 
     request_started = time.perf_counter()
     _require_ready(check_llm=False)
+
+    if _runtime_name() == "agent":
+        return _run_agent_chat(req)
 
     from legal_scraper.embedder import Neo4jEmbedder
 

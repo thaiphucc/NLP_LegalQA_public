@@ -12,6 +12,7 @@ Usage::
 
 import html
 import os
+import uuid
 import requests
 import streamlit as st
 
@@ -192,6 +193,9 @@ if "messages" not in st.session_state:
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 
+if "conversation_id" not in st.session_state:
+    st.session_state.conversation_id = uuid.uuid4().hex
+
 
 # ---------------------------------------------------------------------------
 # Sidebar — pipeline controls + status
@@ -207,6 +211,7 @@ with st.sidebar:
     status = "disconnected"
     demo_mode = False
     readiness_detail = ""
+    chat_runtime = st.session_state.get("api_runtime", "pipeline")
     try:
         health_response = requests.get(f"{API_BASE}/health", timeout=3)
         health_response.raise_for_status()
@@ -215,6 +220,18 @@ with st.sidebar:
         model = health.get("model", "N/A")
         reranker_device = health.get("reranker_device")
         demo_mode = health.get("demo_mode", False)
+        runtime_value = health.get("runtime")
+        if runtime_value in {"demo", "pipeline", "agent"}:
+            chat_runtime = runtime_value
+        else:
+            chat_runtime = "demo" if demo_mode else "pipeline"
+        previous_runtime = st.session_state.get("api_runtime")
+        if previous_runtime is not None and previous_runtime != chat_runtime:
+            st.session_state.messages.clear()
+            st.session_state.chat_history.clear()
+            st.session_state.conversation_id = uuid.uuid4().hex
+        st.session_state.api_runtime = chat_runtime
+        st.caption(f"Runtime: {chat_runtime}")
         mode_text = "Demo" if demo_mode else "Full RAG"
 
         ready_response = requests.get(
@@ -310,6 +327,7 @@ with st.sidebar:
     if st.button("✕  Xóa cuộc trò chuyện", use_container_width=True, type="secondary"):
         st.session_state.messages.clear()
         st.session_state.chat_history.clear()
+        st.session_state.conversation_id = uuid.uuid4().hex
         st.rerun()
 
 
@@ -348,11 +366,17 @@ def render_source_card(source: dict) -> None:
             + "</div>"
         )
 
+    score = source.get("score")
+    score_html = (
+        f'<span class="source-score"> · score: {esc(score)}</span>'
+        if score is not None
+        else ""
+    )
     card_html = (
         '<div class="source-card">'
         f'<span class="source-uid">{esc(source.get("uid_formatted"))}</span>'
         f'<span class="source-label">{esc(source.get("label"))}</span>'
-        f'<span class="source-score"> · score: {esc(source.get("score"))}</span>'
+        f"{score_html}"
         f'<div class="source-title">{esc(number)} · {esc(title)}</div>'
         f'<div class="source-meta">Hiệu lực: {effective} · '
         f"Trạng thái tại thời điểm thu thập: {status_text} · {source_link}</div>"
@@ -378,6 +402,78 @@ def render_timings(timings: dict[str, float]) -> None:
         f"total: {total:.2f}s</span>"
     )
     st.markdown(f'<div class="timing-bar">{chips}</div>', unsafe_allow_html=True)
+
+
+def render_agent_message(message: dict) -> None:
+    st.markdown(message["content"])
+    status = message.get("status")
+    if status:
+        st.caption(f"Trạng thái: {status}")
+
+    sources_by_id: dict[str, dict] = {}
+    for source in message.get("sources") or []:
+        evidence_id = source.get("evidence_id")
+        if evidence_id and evidence_id not in sources_by_id:
+            sources_by_id[evidence_id] = source
+
+    for claim in message.get("claims") or []:
+        if not isinstance(claim, dict):
+            continue
+        claim_text = claim.get("text")
+        if claim_text:
+            st.markdown(f"- {claim_text}")
+        for evidence_id in claim.get("evidence_ids") or []:
+            source = sources_by_id.get(evidence_id)
+            if source is None:
+                continue
+            label = source.get("uid_formatted") or source.get("uid") or evidence_id
+            with st.expander(f"Xem căn cứ · {label}"):
+                render_source_card(source)
+
+    missing = message.get("missing") or []
+    if missing:
+        st.warning("Phần chưa đủ căn cứ: " + "; ".join(str(item) for item in missing))
+
+    trace = message.get("trace") or []
+    stop_reason = message.get("stop_reason")
+    timings = message.get("timings") or {}
+    if trace or stop_reason or timings:
+        with st.expander("Chi tiết agent"):
+            if stop_reason:
+                st.caption(f"Lý do dừng: {stop_reason}")
+            for entry in trace:
+                if not isinstance(entry, dict):
+                    continue
+                parts = []
+                if entry.get("step") is not None:
+                    parts.append(f"step {entry.get('step')}")
+                for key in ("event", "purpose_code", "result_code"):
+                    value = entry.get(key)
+                    if value:
+                        parts.append(str(value))
+                if entry.get("tool"):
+                    parts.append(f"tool={entry['tool']}")
+                if entry.get("uid"):
+                    parts.append(f"uid={entry['uid']}")
+                if entry.get("candidate_count") is not None:
+                    parts.append(f"candidates={entry['candidate_count']}")
+                if entry.get("amendment_step") is not None:
+                    parts.append(f"amendments={entry['amendment_step']}")
+                if entry.get("elapsed_ms") is not None:
+                    parts.append(f"elapsed_ms={entry['elapsed_ms']}")
+                if (
+                    entry.get("input_tokens") is not None
+                    or entry.get("output_tokens") is not None
+                ):
+                    parts.append(
+                        f"tokens={entry.get('input_tokens') or 0}/"
+                        f"{entry.get('output_tokens') or 0}"
+                    )
+                if entry.get("stop_reason"):
+                    parts.append(f"stop_reason={entry['stop_reason']}")
+                st.text(" | ".join(parts))
+            if timings:
+                render_timings(timings)
 
 
 # ---------------------------------------------------------------------------
@@ -454,19 +550,26 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
     with st.chat_message("assistant"):
         with st.spinner("Analyzing and searching…"):
             try:
-                payload = {
-                    "query": prompt,
-                    "chat_history": st.session_state.chat_history,
-                    "decompose": decompose,
-                    "hybrid": hybrid,
-                    "aggregate": aggregate,
-                    "fetch_k": fetch_k,
-                    "rerank_top": rerank_top,
-                    "top_k": top_k,
-                    "max_history": max_history,
-                    "labels": labels,
-                    "expand": expand,
-                }
+                if chat_runtime == "agent":
+                    payload = {
+                        "query": prompt,
+                        "chat_history": st.session_state.chat_history,
+                        "conversation_id": st.session_state.conversation_id,
+                    }
+                else:
+                    payload = {
+                        "query": prompt,
+                        "chat_history": st.session_state.chat_history,
+                        "decompose": decompose,
+                        "hybrid": hybrid,
+                        "aggregate": aggregate,
+                        "fetch_k": fetch_k,
+                        "rerank_top": rerank_top,
+                        "top_k": top_k,
+                        "max_history": max_history,
+                        "labels": labels,
+                        "expand": expand,
+                    }
                 resp = requests.post(
                     f"{API_BASE}/chat",
                     json=payload,

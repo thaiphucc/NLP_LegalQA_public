@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import Literal
+
+from legal_scraper.research_agent.opencode_go import OpenCodeGoConfig, ProviderError
 
 
 class ConfigurationError(ValueError):
@@ -91,21 +94,56 @@ class LLMConfig:
         return f"{self.base_url.rstrip('/')}/models"
 
 
+def _opencode_config_error(code: str) -> str:
+    if code == "missing_credentials":
+        return "OPENCODE_API_KEY must be set for agent chat runtime"
+    if code == "invalid_model":
+        return "OPENCODE_GO_MODEL must be set for agent chat runtime"
+    return f"OpenCode Go configuration is invalid for agent chat runtime ({code})"
+
+
 @dataclass(frozen=True)
 class RuntimeConfig:
     demo_mode: bool
     neo4j: Neo4jConfig | None = None
     llm: LLMConfig | None = None
     enable_cypher_query: bool = False
+    chat_runtime: Literal["pipeline", "agent"] = "pipeline"
+    opencode_go: OpenCodeGoConfig | None = None
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
+        raw_runtime = os.getenv("LEGALQA_CHAT_RUNTIME", "").strip().lower()
+        if raw_runtime not in ("", "pipeline", "agent"):
+            raise ConfigurationError(
+                "LEGALQA_CHAT_RUNTIME must be one of: pipeline, agent"
+            )
+        chat_runtime: Literal["pipeline", "agent"] = (
+            "agent" if raw_runtime == "agent" else "pipeline"
+        )
         demo_mode = env_flag("LEGALQA_DEMO")
         if demo_mode:
-            return cls(demo_mode=True)
+            if chat_runtime == "agent":
+                raise ConfigurationError(
+                    "LEGALQA_CHAT_RUNTIME=agent cannot be combined with LEGALQA_DEMO"
+                )
+            return cls(demo_mode=True, chat_runtime="pipeline")
+        if chat_runtime == "agent":
+            try:
+                opencode_go = OpenCodeGoConfig.from_env()
+            except ProviderError as exc:
+                raise ConfigurationError(_opencode_config_error(exc.code)) from exc
+            return cls(
+                demo_mode=False,
+                neo4j=Neo4jConfig.from_env(),
+                enable_cypher_query=False,
+                chat_runtime="agent",
+                opencode_go=opencode_go,
+            )
         return cls(
             demo_mode=False,
             neo4j=Neo4jConfig.from_env(),
             llm=LLMConfig.from_env(),
             enable_cypher_query=env_flag("ENABLE_CYPHER_QUERY"),
+            chat_runtime="pipeline",
         )
