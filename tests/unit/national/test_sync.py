@@ -1057,3 +1057,41 @@ def test_hybrid_snapshot_reuse_resolves_cached_hf_main_without_loading(
             profile="hybrid",
             require_ready_profile=True,
         )
+
+def test_ready_hybrid_snapshot_without_vector_pin_is_not_reusable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = NationalStore(tmp_path / "store")
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    document = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung không có pin vector hybrid.</p>",
+        source_id="missing-hybrid-pin",
+    )
+    report = sync_documents(store, [document], now=now)
+    assert report.errors == ()
+    revision_ids = sync_module.current_parsed_revision_ids(store)
+    assert revision_ids
+
+    snapshot_id, _ = sync_module.create_snapshot_from_store(store, now=now)
+    store.pin_snapshot_vector_config(snapshot_id, profile="hybrid")
+    store.update_snapshot_status(snapshot_id, "ready")
+    snapshot = store.get_snapshot(snapshot_id)
+    assert snapshot is not None
+    assert snapshot["profile"] == "hybrid"
+    assert snapshot["vector_index_name"] is None
+
+    monkeypatch.delenv("NATIONAL_VECTOR_MODEL_PATH", raising=False)
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "missing-hf-cache"))
+    assert (
+        sync_module._snapshot_reusable(
+            store,
+            snapshot,
+            current_revision_ids=revision_ids,
+            current_metadata_hash=store.current_snapshot_metadata_hash(revision_ids),
+            coverage_path=None,
+            profile="hybrid",
+            require_ready_profile=True,
+        )
+        is False
+    )

@@ -1252,9 +1252,6 @@ def _snapshot_reusable(
     if not _snapshot_coverage_matches(store, candidate, coverage_path):
         return False
     if profile == "hybrid":
-        from legal_scraper.national.vectors import resolve_local_embedding_spec
-
-        expected = resolve_local_embedding_spec()
         pinned = {
             "vector_index_name": str(candidate.get("vector_index_name") or ""),
             "vector_model_name": str(candidate.get("vector_model_name") or ""),
@@ -1265,10 +1262,28 @@ def _snapshot_reusable(
                 candidate.get("vector_chunking_version") or ""
             ),
         }
-        has_any = any(
-            value not in (None, "") for value in pinned.values()
+        has_any = any(value not in (None, "") for value in pinned.values())
+        has_complete_pin = (
+            has_any
+            and pinned["vector_index_name"] != ""
+            and pinned["vector_model_name"] != ""
+            and pinned["vector_model_version"] != ""
+            and pinned["vector_preprocessing"] != ""
+            and pinned["vector_chunking_version"] != ""
+            and pinned["vector_dimensions"] is not None
+            and int(pinned["vector_dimensions"] or 0) > 0
         )
-        if has_any and (
+        if require_ready_profile:
+            if not has_complete_pin:
+                return False
+        elif not has_any:
+            return True
+        elif not has_complete_pin:
+            return False
+        from legal_scraper.national.vectors import resolve_local_embedding_spec
+
+        expected = resolve_local_embedding_spec()
+        if (
             pinned["vector_index_name"] != expected.index_name
             or pinned["vector_model_name"] != expected.model_name
             or pinned["vector_model_version"] != expected.model_version
