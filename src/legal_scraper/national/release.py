@@ -1520,13 +1520,26 @@ def migrate_snapshots_check(data_dir: str | Path) -> dict[str, Any]:
 def migrate_snapshots(
     store: NationalStore,
     *,
+    driver: Any = None,
+    store_id: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    publisher: GraphPublisher | None = None
+    if driver is not None:
+        effective_store_id = str(store_id or "").strip()
+        if not effective_store_id:
+            raise GraphConfigError(
+                "store_id is required when driver is supplied"
+            )
+        publisher = GraphPublisher(driver, effective_store_id)
+        publisher.verify_store_identity()
     results: list[dict[str, Any]] = []
     snapshots = store.list_snapshots()
     for snapshot in snapshots:
         snapshot_id = str(snapshot["snapshot_id"])
         existing_rows = store.list_snapshot_revision_metadata(snapshot_id)
+        payload: Mapping[str, Any] | None = None
+        manifest_hash: str | None = None
         try:
             if existing_rows and snapshot.get("metadata_hash"):
                 for row in existing_rows:
@@ -1555,67 +1568,107 @@ def migrate_snapshots(
                     raise ReleaseManifestError(
                         f"snapshot metadata hash mismatch for {snapshot_id}"
                     )
-                results.append(
-                    {
-                        "snapshot_id": snapshot_id,
-                        "status": "already_migrated",
-                        "metadata_rows": len(existing_rows),
-                        "metadata_hash": entry_hash,
-                    }
-                )
-                continue
-            payload, manifest_hash = _read_manifest_artifact_files(
-                store.data_dir,
-                snapshot_id,
-            )
-            entries = _manifest_v1_metadata_rows(payload)
-            revision_ids = set(store.list_snapshot_revisions(snapshot_id))
-            if revision_ids != {item["revision_id"] for item in entries}:
-                raise ReleaseManifestError(
-                    "manifest v1 revisions do not match snapshot revisions"
-                )
-            snapshot_hash = store.save_snapshot_metadata_rows(
-                snapshot_id,
-                entries,
-                now=now,
-            )
-            profile = str(payload.get("profile") or "fulltext")
-            vector_index = (
-                dict(payload.get("vector_index") or {})
-                if profile == "hybrid"
-                else {}
-            )
-            if vector_index:
-                store.pin_snapshot_vector_config(
-                    snapshot_id,
-                    profile=profile,
-                    index_name=str(vector_index.get("index_name") or ""),
-                    model_name=str(vector_index.get("model_name") or ""),
-                    model_version=str(vector_index.get("model_version") or ""),
-                    preprocessing=str(vector_index.get("preprocessing") or ""),
-                    dimensions=int(vector_index.get("dimensions") or 0),
-                    chunking_version=str(vector_index.get("chunking_version") or ""),
-                )
+                entry = {
+                    "snapshot_id": snapshot_id,
+                    "status": "already_migrated",
+                    "metadata_rows": len(existing_rows),
+                    "metadata_hash": entry_hash,
+                }
             else:
-                store.pin_snapshot_vector_config(
+                payload, manifest_hash = _read_manifest_artifact_files(
+                    store.data_dir,
                     snapshot_id,
-                    profile=profile,
-                    index_name=None,
-                    model_name=None,
-                    model_version=None,
-                    preprocessing=None,
-                    dimensions=None,
-                    chunking_version=None,
                 )
-            results.append(
-                {
+                entries = _manifest_v1_metadata_rows(payload)
+                revision_ids = set(store.list_snapshot_revisions(snapshot_id))
+                if revision_ids != {item["revision_id"] for item in entries}:
+                    raise ReleaseManifestError(
+                        "manifest v1 revisions do not match snapshot revisions"
+                    )
+                snapshot_hash = store.save_snapshot_metadata_rows(
+                    snapshot_id,
+                    entries,
+                    now=now,
+                )
+                profile = str(payload.get("profile") or "fulltext")
+                vector_index = (
+                    dict(payload.get("vector_index") or {})
+                    if profile == "hybrid"
+                    else {}
+                )
+                if vector_index:
+                    store.pin_snapshot_vector_config(
+                        snapshot_id,
+                        profile=profile,
+                        index_name=str(vector_index.get("index_name") or ""),
+                        model_name=str(vector_index.get("model_name") or ""),
+                        model_version=str(vector_index.get("model_version") or ""),
+                        preprocessing=str(vector_index.get("preprocessing") or ""),
+                        dimensions=int(vector_index.get("dimensions") or 0),
+                        chunking_version=str(
+                            vector_index.get("chunking_version") or ""
+                        ),
+                    )
+                else:
+                    store.pin_snapshot_vector_config(
+                        snapshot_id,
+                        profile=profile,
+                        index_name=None,
+                        model_name=None,
+                        model_version=None,
+                        preprocessing=None,
+                        dimensions=None,
+                        chunking_version=None,
+                    )
+                entry = {
                     "snapshot_id": snapshot_id,
                     "status": "migrated",
                     "manifest_hash": manifest_hash,
                     "metadata_rows": len(entries),
                     "metadata_hash": snapshot_hash,
                 }
-            )
+            if publisher is not None:
+                if payload is None or manifest_hash is None:
+                    payload, manifest_hash = _read_manifest_artifact_files(
+                        store.data_dir,
+                        snapshot_id,
+                    )
+                if str(payload.get("snapshot_id") or "") != snapshot_id:
+                    raise ReleaseManifestError(
+                        "manifest snapshot id does not match snapshot"
+                    )
+                profile = str(payload.get("profile") or "fulltext")
+                graph_report = publisher.publish_manifest(
+                    payload,
+                    manifest_hash,
+                    profile=profile,
+                    now=now,
+                )
+                if isinstance(graph_report, Mapping):
+                    graph_summary = dict(graph_report)
+                else:
+                    graph_summary = {
+                        "status": getattr(graph_report, "status", None),
+                        "profile": getattr(graph_report, "profile", None),
+                        "manifest_hash": getattr(
+                            graph_report,
+                            "manifest_hash",
+                            None,
+                        ),
+                        "counts_actual": getattr(
+                            graph_report,
+                            "counts_actual",
+                            None,
+                        ),
+                        "relationships_actual": getattr(
+                            graph_report,
+                            "relationships_actual",
+                            None,
+                        ),
+                        "indexes": getattr(graph_report, "indexes", None),
+                    }
+                entry["graph"] = graph_summary
+            results.append(entry)
         except Exception as exc:
             raise ReleaseManifestError(
                 f"migrate snapshot {snapshot_id} failed: {exc}"
@@ -1624,6 +1677,9 @@ def migrate_snapshots(
         "migrated": sum(1 for item in results if item["status"] == "migrated"),
         "already_migrated": sum(
             1 for item in results if item["status"] == "already_migrated"
+        ),
+        "graph_migrated": sum(
+            1 for item in results if isinstance(item.get("graph"), Mapping)
         ),
         "snapshots": results,
     }

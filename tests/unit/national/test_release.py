@@ -380,6 +380,76 @@ def test_migrate_snapshots_readonly_check_backfill_and_artifacts(
         migrate_snapshots(tamper_store)
 
 
+def test_migrate_snapshots_replays_verified_manifest_to_graph(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import legal_scraper.national.release as release
+
+    store, snapshot_id, manifest_bytes, _ = _legacy_v1_snapshot(
+        tmp_path / "graph-migrate"
+    )
+    published: list[tuple[str, str, str, int]] = []
+
+    class StubPublisher:
+        def __init__(self, driver: object, store_id: str) -> None:
+            assert store_id == "store-test"
+            self.driver = driver
+
+        def verify_store_identity(self) -> None:
+            return None
+
+        def publish_manifest(
+            self,
+            manifest: dict[str, object],
+            manifest_hash: str,
+            *,
+            profile: str = "fulltext",
+            interrupt_after: str | None = None,
+            now: object = None,
+        ) -> dict[str, object]:
+            published.append(
+                (
+                    str(manifest["snapshot_id"]),
+                    manifest_hash,
+                    profile,
+                    int(manifest["manifest_version"]),
+                )
+            )
+            return {
+                "status": "ready",
+                "profile": profile,
+                "manifest_hash": manifest_hash,
+                "snapshot_id": manifest["snapshot_id"],
+            }
+
+    monkeypatch.setattr(release, "GraphPublisher", StubPublisher)
+    expected_hash = hashlib.sha256(manifest_bytes).hexdigest()
+    result = migrate_snapshots(
+        store,
+        driver=object(),
+        store_id="store-test",
+    )
+
+    assert result["migrated"] == 1
+    assert result["graph_migrated"] == 1
+    entry = result["snapshots"][0]
+    assert entry["snapshot_id"] == snapshot_id
+    assert entry["graph"]["status"] == "ready"
+    assert published == [(snapshot_id, expected_hash, "fulltext", 1)]
+
+    rerun = migrate_snapshots(
+        store,
+        driver=object(),
+        store_id="store-test",
+    )
+    assert rerun["migrated"] == 0
+    assert rerun["already_migrated"] == 1
+    assert rerun["graph_migrated"] == 1
+    assert published[-1] == (snapshot_id, expected_hash, "fulltext", 1)
+    assert (store.releases_dir / snapshot_id / "manifest.json").read_bytes() == manifest_bytes
+
+
 def test_manifest_is_immutable_and_verifies_objects_and_counts(tmp_path: Path) -> None:
     store, _, revision_id, snapshot_id = _store_with_snapshot(tmp_path)
 

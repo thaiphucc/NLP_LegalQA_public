@@ -1890,6 +1890,11 @@ def run_sync_plan(
                     "status": "skipped",
                     "reason": "source_blocked",
                 }
+            elif errors:
+                publish_summary = {
+                    "status": "skipped",
+                    "reason": "task_errors",
+                }
             else:
                 current_ids = current_parsed_revision_ids(store)
                 if not current_ids:

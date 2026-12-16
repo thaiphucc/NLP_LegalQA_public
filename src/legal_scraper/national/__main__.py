@@ -828,7 +828,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report = migrate_snapshots_check(args.data_dir)
                 _print_json(report)
                 return 0 if not report.get("errors") else 1
-            report = migrate_snapshots(NationalStore(args.data_dir))
+            config = load_national_config()
+            store = NationalStore(args.data_dir)
+            driver = config.create_driver()
+            try:
+                report = migrate_snapshots(
+                    store,
+                    driver=driver,
+                    store_id=config.store_id,
+                )
+            finally:
+                driver.close()
         except Exception as exc:
             print(str(exc), file=sys.stderr)
             return 1

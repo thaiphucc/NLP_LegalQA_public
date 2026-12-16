@@ -897,6 +897,89 @@ def test_run_sync_plan_runs_sitemap_after_seed_inventory_and_pending_fetch(
     assert coverage["discoveries"]["sitemap"] == 1
 
 
+@pytest.mark.parametrize("error_runner", ["parse", "reparse"])
+def test_run_sync_plan_skips_publish_on_task_errors(
+    tmp_path: Path,
+    error_runner: str,
+) -> None:
+    store = NationalStore(tmp_path)
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    seed = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung ban đầu.</p>",
+        source_id="active-doc",
+        issue_date=date(2024, 6, 1),
+    )
+    sync_documents(store, [seed], now=now)
+    active_snapshot_id, _ = sync_module.create_snapshot_from_store(store, now=now)
+    store.update_snapshot_status(active_snapshot_id, "ready", now=now)
+    store.set_active_snapshot(active_snapshot_id, now=now)
+    active_before = store.get_active_snapshot()
+    assert active_before is not None
+    assert active_before["snapshot_id"] == active_snapshot_id
+
+    # A newer parsed revision makes the active snapshot stale so the publish
+    # path would otherwise create and publish a new snapshot.
+    newer = _document(
+        "<p>Điều 1. Phạm vi</p><p>Nội dung bổ sung.</p>",
+        source_id="newer-doc",
+        issue_date=date(2024, 7, 1),
+    )
+    sync_documents(store, [newer], now=now)
+
+    plan = SyncPlan(
+        generated_at=now.isoformat(),
+        tasks=(),
+        recent_window=(date(2026, 12, 8), date(2026, 12, 15)),
+        history_cursor=date(2026, 12, 16),
+        rotation_index=0,
+    )
+    portal = FakePortal({})
+    publish_calls: list[str] = []
+
+    def failing_runner(*args, **kwargs):
+        return {
+            "checked": 1,
+            "parsed": 0,
+            "reparsed": 0,
+            "skipped": 0,
+            "errors": [{"source_id": "broken-doc", "error": "parse_failed"}],
+        }
+
+    def forbidden_publish(*args, **kwargs):
+        publish_calls.append("publish")
+        raise AssertionError("publish must not run when sync tasks failed")
+
+    runner_kwargs = (
+        {"parse_runner": failing_runner}
+        if error_runner == "parse"
+        else {"reparse_runner": failing_runner}
+    )
+    report = run_sync_plan(
+        store,
+        plan,
+        portal=portal,
+        now=now,
+        publish_enabled=True,
+        publish_runner=forbidden_publish,
+        **runner_kwargs,
+    )
+
+    assert report.status == "failed"
+    assert report.errors
+    assert publish_calls == []
+    assert report.publish == {"status": "skipped", "reason": "task_errors"}
+    assert report.snapshot_id is None
+    assert store.get_active_snapshot_id() == active_snapshot_id
+    active_after = store.get_active_snapshot()
+    assert active_after is not None
+    assert active_after["snapshot_id"] == active_snapshot_id
+    assert active_after["activated_at"] == active_before["activated_at"]
+    assert [snapshot["snapshot_id"] for snapshot in store.list_snapshots()] == [
+        active_snapshot_id
+    ]
+    assert report.last_successful_sync is None
+
+
 def test_run_sync_plan_blocks_when_sitemap_scan_is_blocked(tmp_path: Path) -> None:
     store = NationalStore(tmp_path)
     now = datetime(2026, 12, 15, tzinfo=timezone.utc)
