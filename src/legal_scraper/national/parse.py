@@ -635,6 +635,7 @@ class _ParserState:
     def open_structural(self, heading: tuple[str, str, int, str | None, str], line: _Line) -> None:
         kind, label, level, title, _ = heading
         self.close_nodes_for_level(level)
+        self.last_table_span = None
         parent = self.stack[-1] if self.stack and self.stack[-1].level < level else None
         review_required = False
         review_reason: str | None = None
@@ -961,6 +962,7 @@ class _ParserState:
 
     def consume_quote(self, index: int, *, target: str | None) -> int:
         lines = self.lines
+        self.last_table_span = None
         first_line = lines[index]
         stripped = first_line.text.strip()
         quote_lines: list[_Line] = []
@@ -1167,6 +1169,7 @@ class _ParserState:
                 index += 1
                 continue
             if not self.first_structural_in_section:
+                self.last_table_span = None
                 if self.section["kind"] in {"attached", "annex"} and _is_attached_note(stripped):
                     self.section["title"] = f"{self.section['title']} {stripped}"
                 reason = (
@@ -1198,6 +1201,7 @@ class _ParserState:
                 self.last_line_end = line.end
                 index += 1
                 continue
+            self.last_table_span = None
             if self.stack:
                 top = self.stack[-1]
                 self._add_line_block(

@@ -629,6 +629,26 @@ def test_annex_notes_without_a_parent_table_are_kept_and_flagged(tmp_path: Path)
     assert citation.review_reason == "unbound_annex_note"
 
 
+def test_annex_note_after_intervening_content_is_unbound() -> None:
+    for intervening in ("Nội dung chen giữa bảng và ghi chú.", "1. Khoản chen giữa."):
+        document = _source_document(
+            f"""
+            <p>PHỤ LỤC SỐ 01</p>
+            <p>Bảng 1. Tiêu đề (Đơn vị: đồng)</p>
+            <p>Hành vi | Mức phạt</p>
+            <p>A | 100.000</p>
+            <p>{intervening}</p>
+            <p>Ghi chú:</p>
+            <p>1. Ghi chú không còn gắn với bảng cũ.</p>
+            """
+        )
+        parsed = parse_document(document, document_id="doc-1", revision_id="rev-1")
+        note = next(span for span in parsed.spans if span.kind == "annex_note")
+        assert note.parent_span_id is None
+        assert note.review_required
+        assert note.review_reason == "unbound_annex_note"
+
+
 def test_annex_table_keeps_sparse_rows_stops_at_signature_and_flags_missing_context(
     tmp_path: Path,
 ) -> None:

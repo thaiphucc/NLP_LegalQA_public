@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -769,6 +770,152 @@ def test_summary_only_content_preserves_tab_provenance_and_metadata(tmp_path: Pa
     blocked = enrich_documents(store, ["summary-1"], mode="from_store")
     assert blocked["results"][0]["fields"]["content_text"]["status"] == "blocked"
     assert store.count_legal_revisions(stored.document_id) == revision_count
+
+
+def test_stale_unlinked_summary_is_not_paired_with_newer_primary(tmp_path: Path) -> None:
+    old_timestamp = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+    old_primary = replace(
+        _response(
+            _detail_payload(
+                "stale-summary-1",
+                content=None,
+                fields=["Giao thông"],
+            )
+        ),
+        fetched_at=old_timestamp,
+    )
+    old_summary = replace(
+        _response(
+            _detail_payload(
+                "stale-summary-1",
+                content="<p>Nội dung cũ từ tóm tắt</p>",
+                fields=["Giao thông"],
+                view_count=5,
+            )
+        ),
+        fetched_at=old_timestamp,
+    )
+    old_responses = [old_primary, old_summary]
+    old_portal = Portal(
+        SourceConfig(),
+        transport=DetailTransport(lambda *args, **kwargs: old_responses.pop(0)),
+    )
+    store = NationalStore(tmp_path / "store")
+    store_document(store, old_portal.detail("stale-summary-1"))
+
+    new_payload = _detail_payload(
+        "stale-summary-1",
+        content="<p>Nội dung mới chỉ từ nội dung</p>",
+        fields=["Chưa phân loại"],
+        view_count=9,
+    )
+    new_raw = _raw_payload(new_payload)
+    new_document = parse_detail_response(
+        new_payload,
+        source="phapluat.gov.vn",
+        source_id="stale-summary-1",
+        source_url=(
+            "https://phapluat.gov.vn/api/legal-documents/detail"
+            "?docGUId=stale-summary-1&tabName=noidung"
+        ),
+        readable_url="https://phapluat.gov.vn/legal-documents/stale-summary-1",
+        response_hash=hashlib.sha256(new_raw).hexdigest(),
+        fetched_at=datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc),
+        response_body=new_raw,
+        response_tab="noidung",
+    )
+    stored = store_document(store, new_document)
+    store_parsed_document(
+        store,
+        parse_document(
+            new_document,
+            document_id=stored.document_id,
+            revision_id=stored.revision_id,
+        ),
+        legal_revision_id=stored.revision_id,
+    )
+    responses = store.get_source_responses("phapluat.gov.vn", "stale-summary-1")
+    summary_rows = [row for row in responses if row["tab"] == "tomtat"]
+    primary_row = next(
+        row for row in responses if row["response_hash"] == stored.response_hash
+    )
+    assert len(summary_rows) == 1
+    assert summary_rows[0]["fetched_at"] != primary_row["fetched_at"]
+    assert summary_rows[0]["legal_content_hash"] != stored.legal_content_hash
+
+    loaded = load_stored_source_document(store, "phapluat.gov.vn", "stale-summary-1")
+    assert loaded.content_text == "Nội dung mới chỉ từ nội dung"
+    assert loaded.fields == ("Chưa phân loại",)
+    assert loaded.raw_metadata.get("viewCount") == 9
+    assert loaded.summary_response_hash is None
+    assert loaded.summary_raw_metadata == {}
+    assert loaded.response_hash == stored.response_hash
+    assert loaded.metadata_evidence
+    assert {
+        (item.source_tab, item.source_hash) for item in loaded.metadata_evidence
+    } == {("noidung", stored.response_hash)}
+
+    revision_count = store.count_legal_revisions(stored.document_id)
+    result = enrich_documents(store, ["stale-summary-1"], mode="from_store")
+    entry = result["results"][0]
+    assert entry["changed"] is False
+    assert entry["fields"]["fields"]["status"] == "unchanged"
+    assert store.count_legal_revisions(stored.document_id) == revision_count
+    assert store.get_document(stored.document_id)["current_revision_id"] == stored.revision_id
+    assert (
+        store.get_legal_revision(stored.revision_id)["legal_content_hash"]
+        == stored.legal_content_hash
+    )
+
+
+def test_enrich_blocks_and_preserves_legal_revision_when_legal_object_is_corrupt(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path / "store")
+    document = _parse_with_raw(
+        _detail_payload("corrupt-1"),
+        source_id="corrupt-1",
+    )
+    stored = store_document(store, document)
+    revision = store.get_legal_revision(stored.revision_id)
+    assert revision is not None
+    legal_path = store.data_dir / str(revision["object_path"])
+    assert legal_path.exists()
+    corrupt_bytes = b"{not-valid-legal-json"
+    legal_path.write_bytes(corrupt_bytes)
+    revision_count = store.count_legal_revisions(stored.document_id)
+    current_hash = str(revision["legal_content_hash"])
+
+    from_store = enrich_documents(store, ["corrupt-1"], mode="from_store")
+    from_store_entry = from_store["results"][0]
+    assert from_store_entry["reason"] == "blocked"
+    assert from_store_entry["changed"] is False
+    assert from_store_entry["fields"]["content_text"]["status"] == "blocked"
+
+    portal_result = enrich_documents(
+        store,
+        ["corrupt-1"],
+        mode="portal",
+        portal=Portal(
+            SourceConfig(),
+            transport=DetailTransport(
+                lambda *args, **kwargs: _response(
+                    _detail_payload("corrupt-1", content="<p>Nội dung mới</p>")
+                )
+            ),
+        ),
+    )
+    portal_entry = portal_result["results"][0]
+    assert portal_entry["reason"] == "blocked"
+    assert portal_entry["changed"] is False
+    assert portal_entry["fields"]["content_text"]["status"] == "blocked"
+    assert store.count_legal_revisions(stored.document_id) == revision_count
+    current_revision = store.get_legal_revision(stored.revision_id)
+    assert current_revision is not None
+    assert current_revision["legal_content_hash"] == current_hash
+    assert current_revision["object_path"] == revision["object_path"]
+    assert store.get_document(stored.document_id)["current_revision_id"] == stored.revision_id
+    assert legal_path.read_bytes() == corrupt_bytes
 
 
 def test_enrich_taxonomy_decodes_ids_only_when_official_and_applicable(

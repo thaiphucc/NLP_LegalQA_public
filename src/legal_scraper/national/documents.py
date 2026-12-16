@@ -912,8 +912,6 @@ def _find_summary_response_row(
     ]
     if len(same_fetch) == 1:
         return same_fetch[0]
-    if len(summary_rows) == 1:
-        return summary_rows[0]
     return None
 
 

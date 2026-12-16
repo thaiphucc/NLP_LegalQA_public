@@ -440,8 +440,14 @@ def _apply_document(
             old_revision_id = str(current["current_revision_id"])
             try:
                 old_payload = load_legal_payload(store, old_revision_id)
-            except (ObjectIntegrityError, KeyError, OSError, json.JSONDecodeError):
-                old_payload = None
+            except (
+                ObjectIntegrityError,
+                KeyError,
+                OSError,
+                json.JSONDecodeError,
+                UnicodeDecodeError,
+            ) as exc:
+                return _blocked_result(source_id, f"{type(exc).__name__}: {exc}")
     old_evidence = (
         _old_evidence_rows(store, old_revision_id) if old_revision_id else []
     )

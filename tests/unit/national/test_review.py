@@ -463,6 +463,151 @@ def test_review_decide_requires_proposal_and_correction_for_missing_article(
     assert store.is_rule_approved(second["rule_id"]) is True
 
 
+def test_review_widening_scope_to_document_requires_correction_basis(
+    tmp_path: Path,
+) -> None:
+    fixture = _setup_fixture(tmp_path)
+    store = fixture["store"]
+    candidate = fixture["candidate"]
+    assert candidate["target_scope"] == "clause"
+    candidate_id = candidate["candidate_id"]
+    proposal = _proposal_from_show(store, candidate_id)
+    proposal.update({"target_scope": "document", "target_span_id": None})
+
+    with pytest.raises(ReviewError, match="correction_basis") as excinfo:
+        decide_review(
+            store,
+            candidate_id,
+            role="source_maintainer",
+            decision="approved",
+            approved_by="Nguyen Van A",
+            basis="reviewed",
+            proposal=proposal,
+        )
+    assert "target_scope_changed" in str(excinfo.value)
+    assert "target_coordinates_corrected" in str(excinfo.value)
+
+    proposal["correction_basis"] = "The amendment replaces the whole target document"
+    approved = _approve_both(store, candidate_id, proposal)
+    assert approved["state"] == "approved"
+    rule = store.get_applicability_rule(approved["rule_id"])
+    assert rule["target_scope"] == "document"
+    assert rule["target_article"] is None
+    assert rule["target_clause"] is None
+    assert rule["target_point"] is None
+    unchanged = store.get_change_candidate(candidate_id)
+    assert unchanged["target_scope"] == "clause"
+    assert unchanged["target_article"] == candidate["target_article"]
+    assert unchanged["target_clause"] == candidate["target_clause"]
+
+
+def test_review_point_clause_coordinate_mismatch_requires_correction_basis(
+    tmp_path: Path,
+) -> None:
+    fixture = _setup_fixture(
+        tmp_path,
+        index=2,
+        source_html=(
+            "<p>Điều 1. Sửa đổi điểm a khoản 1 Điều 1 của Luật số 02/2024/QH15</p>"
+            "<p>1. Sửa đổi điểm a khoản 1 Điều 1 như sau:</p>"
+            '<p>"a) Nội dung sửa đổi."</p>'
+            "<p>Điều 2. Hiệu lực thi hành</p>"
+            "<p>Luật này có hiệu lực từ ngày 01/01/2025.</p>"
+        ),
+        target_html=(
+            "<p>Điều 1. Phạm vi điều chỉnh</p>"
+            "<p>a) Điểm a.</p>"
+        ),
+    )
+    store = fixture["store"]
+    candidate = fixture["candidate"]
+    assert candidate["target_scope"] == "point"
+    assert candidate["target_article"] == "1"
+    assert candidate["target_clause"] == "1"
+    assert candidate["target_point"] == "a"
+    point_span = next(
+        span
+        for span in fixture["target_spans"]
+        if span["kind"] == "point" and span["label"] == "a"
+    )
+    assert "clause:" not in point_span["structural_path"]
+    candidate_id = candidate["candidate_id"]
+    proposal = _proposal_from_show(store, candidate_id)
+    assert proposal["target_scope"] == "point"
+    proposal["target_span_id"] = point_span["span_id"]
+
+    with pytest.raises(ReviewError, match="correction_basis") as excinfo:
+        decide_review(
+            store,
+            candidate_id,
+            role="source_maintainer",
+            decision="approved",
+            approved_by="Nguyen Van A",
+            basis="reviewed",
+            proposal=proposal,
+        )
+    assert "target_coordinates_corrected" in str(excinfo.value)
+
+    proposal["correction_basis"] = "Point a is directly under Article 1 in the target text"
+    approved = _approve_both(store, candidate_id, proposal)
+    assert approved["state"] == "approved"
+    rule = store.get_applicability_rule(approved["rule_id"])
+    assert rule["target_scope"] == "point"
+    assert rule["target_article"] == "1"
+    assert rule["target_clause"] is None
+    assert rule["target_point"] == "a"
+    assert rule["target_span_id"] == point_span["span_id"]
+
+    inverse_fixture = _setup_fixture(
+        tmp_path,
+        index=3,
+        source_html=(
+            "<p>Điều 1. Sửa đổi điểm a Điều 1 của Luật số 03/2024/QH15</p>"
+            "<p>1. Sửa đổi điểm a Điều 1 như sau:</p>"
+            '<p>"a) Nội dung sửa đổi."</p>'
+            "<p>Điều 2. Hiệu lực thi hành</p>"
+            "<p>Luật này có hiệu lực từ ngày 01/01/2025.</p>"
+        ),
+        target_html=(
+            "<p>Điều 1. Phạm vi điều chỉnh</p>"
+            "<p>1. Khoản một.</p>"
+            "<p>a) Điểm a.</p>"
+        ),
+    )
+    inverse_store = inverse_fixture["store"]
+    inverse_candidate = inverse_fixture["candidate"]
+    assert inverse_candidate["target_scope"] == "point"
+    assert inverse_candidate["target_article"] == "1"
+    assert inverse_candidate["target_clause"] is None
+    assert inverse_candidate["target_point"] == "a"
+    inverse_point = next(
+        span
+        for span in inverse_fixture["target_spans"]
+        if span["kind"] == "point" and span["label"] == "a"
+    )
+    assert "clause:1" in inverse_point["structural_path"]
+    inverse_id = inverse_candidate["candidate_id"]
+    inverse_proposal = _proposal_from_show(inverse_store, inverse_id)
+    with pytest.raises(ReviewError, match="correction_basis"):
+        decide_review(
+            inverse_store,
+            inverse_id,
+            role="source_maintainer",
+            decision="approved",
+            approved_by="Nguyen Van A",
+            basis="reviewed",
+            proposal=inverse_proposal,
+        )
+    inverse_proposal["correction_basis"] = "Point a sits under clause 1 of Article 1"
+    inverse_approved = _approve_both(inverse_store, inverse_id, inverse_proposal)
+    inverse_rule = inverse_store.get_applicability_rule(inverse_approved["rule_id"])
+    assert inverse_rule["target_scope"] == "point"
+    assert inverse_rule["target_article"] == "1"
+    assert inverse_rule["target_clause"] == "1"
+    assert inverse_rule["target_point"] == "a"
+    assert inverse_rule["target_span_id"] == inverse_point["span_id"]
+
+
 def test_review_two_roles_distinct_people_proposal_match_replay_and_reject(
     tmp_path: Path,
 ) -> None:

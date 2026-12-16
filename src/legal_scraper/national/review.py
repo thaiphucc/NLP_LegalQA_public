@@ -1265,38 +1265,18 @@ def _validate_proposal(
         for field in item.get("missing_fields") or []:
             correction_needed.append(str(field))
 
-    if target_scope != "document":
-        scope = str(candidate.get("target_scope") or "")
-        if scope != target_scope:
-            correction_needed.append("target_scope_changed")
-        if scope == "article":
-            if not candidate.get("target_article") or str(
-                candidate.get("target_article")
-            ).casefold() != derived_article:
-                correction_needed.append("target_coordinates_corrected")
-        elif scope == "clause":
-            if not candidate.get("target_article") or str(
-                candidate.get("target_article")
-            ).casefold() != derived_article:
-                correction_needed.append("target_coordinates_corrected")
-            if not candidate.get("target_clause") or str(
-                candidate.get("target_clause")
-            ).casefold() != derived_clause:
-                correction_needed.append("target_coordinates_corrected")
-        elif scope == "point":
-            if not candidate.get("target_article") or str(
-                candidate.get("target_article")
-            ).casefold() != derived_article:
-                correction_needed.append("target_coordinates_corrected")
-            if derived_clause is not None and (
-                not candidate.get("target_clause")
-                or str(candidate.get("target_clause")).casefold() != derived_clause
-            ):
-                correction_needed.append("target_coordinates_corrected")
-            if not candidate.get("target_point") or str(
-                candidate.get("target_point")
-            ).casefold() != derived_point:
-                correction_needed.append("target_coordinates_corrected")
+    scope = str(candidate.get("target_scope") or "")
+    if scope != target_scope:
+        correction_needed.append("target_scope_changed")
+    for field, derived_value in (
+        ("target_article", derived_article),
+        ("target_clause", derived_clause),
+        ("target_point", derived_point),
+    ):
+        raw_value = candidate.get(field)
+        candidate_value = str(raw_value).casefold() if raw_value else None
+        if candidate_value != derived_value:
+            correction_needed.append("target_coordinates_corrected")
     correction_needed = list(dict.fromkeys(correction_needed))
     if correction_needed and not correction_basis:
         raise ReviewError(
