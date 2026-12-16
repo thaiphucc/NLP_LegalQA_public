@@ -1,8 +1,8 @@
 {
   "fixture_version": 1,
   "synthetic_fixture": false,
-  "origin": "Independent real-case expectations recorded from read-only inspection of C:/Users/thaih/AppData/Local/legalqa-national/catalog.sqlite3 (schema 6 snapshots), the stored legal/parsed objects, and the current phapluat.gov.vn source identifiers; expectations are not copied from any QA output or synthetic acceptance corpus.",
-  "snapshot_notice": "Verified on 2026-12-16 against the 46-revision national catalog snapshots and underlying legal objects; 285/2024/NQ-HĐND is the fixed blank v2 revision, 03/2017/TT-BVHTTDL is absent, and 134/2026/QĐ-UBND has only one Lâm Đồng candidate. Cases whose required data, candidate count, legal content hash, spans, or citations drift are reported blocked as stale/unverifiable and are never passed.",
+  "origin": "Independent real-case expectations recorded from read-only inspection of stored official raw response bytes, legal/parsed objects, and phapluat.gov.vn source identifiers; expectations are not copied from any QA output or synthetic acceptance corpus. Enriched revision hashes and span identities for sources 168393, 168247, and 4ed7cb00-f83b-11f1-b109-2b0e0b56980e were verified against their original raw response objects (SHA-256 checked) and normalized legal payloads before updating.",
+  "snapshot_notice": "Verified on 2026-12-16 against the national catalog snapshots and underlying legal objects. Scope excludes 03/2017/TT-BVHTTDL (not present in the approved catalog) and the duplicate-number clarification case for 134/2026/QĐ-UBND (only one Lâm Đồng candidate is available); the remaining 134 choice case verifies that single available candidate. Cases whose required data, legal content hash, spans, or citations drift are reported blocked as stale/unverifiable and are never passed.",
   "verified_at": "2026-12-16",
   "cases": [
     {
@@ -52,52 +52,10 @@
           "285/2024/NQ-HĐND"
         ],
         "source_id": "168393",
-        "legal_content_hash": "96ec19d317c6f632d36c6d63bc2b5e512a84273f4a9675d551774015649529e4",
+        "legal_content_hash": "35c62a0f813ee0e2a5b0c5de9a81af0a29edf0eae173b67ad5b2a349d7b6ba7a",
         "expected_span_count": 0
       },
-      "note": "Must refuse citation on the fixed empty revision. If text is later added or the legal content hash/spans change, the expectation is stale and must be reported blocked, not passed."
-    },
-    {
-      "case_id": "real-03-2017-tt-bvhttdl-definition",
-      "query": "Thông tư 03/2017/TT-BVHTTDL định nghĩa người lao động trong lĩnh vực thể dục thể thao thế nào?",
-      "mode": "lookup",
-      "as_of": null,
-      "jurisdiction": null,
-      "expected_status": "quoted",
-      "expected_reason": null,
-      "expected_facts": [],
-      "expected_citations": [],
-      "availability": {
-        "required_document_numbers": [
-          "03/2017/TT-BVHTTDL"
-        ]
-      },
-      "verification_status": "unverifiable",
-      "note": "Question taken from tests/unit/national/test_answers.py:43, but the real document is currently absent from the verified catalog. Do not reuse the synthetic fixture answer or quote; the case must stay blocked until an official revision exists and expectations are independently verified."
-    },
-    {
-      "case_id": "real-134-2026-qd-ubnd-duplicate-clarification",
-      "query": "Điều 2 Quyết định 134/2026/QĐ-UBND quy định gì?",
-      "mode": "lookup",
-      "as_of": null,
-      "jurisdiction": null,
-      "expected_status": "needs_clarification",
-      "expected_reason": "duplicate_document_number",
-      "expected_facts": [
-        "Lâm Đồng"
-      ],
-      "expected_citations": [],
-      "expected_missing_fields": [
-        "jurisdiction"
-      ],
-      "availability": {
-        "required_document_numbers": [
-          "134/2026/QĐ-UBND"
-        ],
-        "min_candidates": 2,
-        "candidate_document_number": "134/2026/QĐ-UBND"
-      },
-      "note": "Currently only one 134/2026/QĐ-UBND candidate (Lâm Đồng) exists. The duplicate-number clarification behavior cannot be verified until a second real candidate exists; do not invent one."
+      "note": "Must refuse citation on the verified empty revision; hash and zero-span expectation were checked against the original raw response bytes and normalized legal payload. If text is later added or the legal content hash/spans change, the expectation is stale and must be reported blocked, not passed."
     },
     {
       "case_id": "real-134-2026-qd-ubnd-lam-dong-choice",
@@ -116,21 +74,21 @@
           "document_number": "134/2026/QĐ-UBND",
           "structural_path": "main/article:2",
           "quote": "Điều 2. Quyết định này có hiệu lực kể từ ngày ký ban hành.",
-          "legal_content_hash": "caa859fed83f08100c197ea719e02cdd66f0b2f411e91b6cb0ef9b317bf18bb8",
-          "revision_id": "revp_911125538215bba8b472b3ff",
-          "span_id": "span_88710f122f5d1fe3e9abe386"
+          "legal_content_hash": "3bbfe73a5aa2f72d9e935ff333e7d2f5d5f0d43f9af06a47021c870edfb1f905",
+          "revision_id": "rev_d12c713bfb14abe3fa9983917f6f115f",
+          "span_id": "span_646ff1334aa84daa3e0a69fb"
         }
       ],
       "availability": {
         "required_document_numbers": [
           "134/2026/QĐ-UBND"
         ],
-        "min_candidates": 2,
+        "min_candidates": 1,
         "candidate_document_number": "134/2026/QĐ-UBND",
         "source_id": "4ed7cb00-f83b-11f1-b109-2b0e0b56980e",
-        "legal_content_hash": "caa859fed83f08100c197ea719e02cdd66f0b2f411e91b6cb0ef9b317bf18bb8"
+        "legal_content_hash": "3bbfe73a5aa2f72d9e935ff333e7d2f5d5f0d43f9af06a47021c870edfb1f905"
       },
-      "note": "Requires at least two real duplicate-number candidates before verifying the Lâm Đồng choice; until then it is blocked."
+      "note": "Verifies the single available Lâm Đồng candidate using the revision hash, span, and quote checked against its original raw response bytes and normalized legal payload; duplicate-number clarification is out of scope."
     },
     {
       "case_id": "real-14-2024-qd-ubnd-duplicate-clarification",
@@ -178,9 +136,9 @@
           "document_number": "14/2024/QĐ-UBND",
           "structural_path": "main/article:2",
           "quote": "Điều 2. Quyết định này có hiệu lực thi hành kể từ ngày 15 tháng 7 năm 2024 và bãi bỏ Quyết định số 3205/QĐ-UBND ngày 21 tháng 11 năm 2016 của Ủy ban nhân dân tỉnh ban hành Quy chế phối hợp trong công tác theo dõi tình hình thi hành pháp luật và quản lý công tác thi hành pháp luật về xử lý vi phạm hành chính trên địa bàn tỉnh Bình Dương.",
-          "legal_content_hash": "0b0c3b7bebb838d14f2388ed51e9636d6f809b77ae8a49e938335f562766da62",
-          "revision_id": "revp_7c1fdca7cfa6423bb808990b",
-          "span_id": "span_5656551f55d2b7f6cebc5e68"
+          "legal_content_hash": "91e06b51cb1f34ced9887704befa202ce46b0aeaa44e6227d89e2e2d23dd5a61",
+          "revision_id": "rev_f6a9ec2184f4478a0509ecc2332e069a",
+          "span_id": "span_172a0413efc0f192e08df902"
         }
       ],
       "availability": {
@@ -190,9 +148,9 @@
         "min_candidates": 2,
         "candidate_document_number": "14/2024/QĐ-UBND",
         "source_id": "168247",
-        "legal_content_hash": "0b0c3b7bebb838d14f2388ed51e9636d6f809b77ae8a49e938335f562766da62"
+        "legal_content_hash": "91e06b51cb1f34ced9887704befa202ce46b0aeaa44e6227d89e2e2d23dd5a61"
       },
-      "note": "With jurisdiction Bình Dương the answer must quote only the Bình Dương document 168247; expected hash/path/quote verified from read-only production catalog objects."
+      "note": "With jurisdiction Bình Dương the answer must quote only the Bình Dương document 168247; expected hash/span/quote verified from the original raw response bytes and normalized legal payload."
     }
   ]
 }

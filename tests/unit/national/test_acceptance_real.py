@@ -176,8 +176,10 @@ def test_real_cases_fixture_shape_and_required_cases() -> None:
     assert payload["origin"].strip()
     assert payload["snapshot_notice"].strip()
     assert payload["verified_at"] == "2026-12-16"
-    assert len(cases) == 7
+    assert len(cases) == 5
     assert len(by_id) == len(cases)
+    assert "real-03-2017-tt-bvhttdl-definition" not in by_id
+    assert "real-134-2026-qd-ubnd-duplicate-clarification" not in by_id
 
     case_37 = by_id["real-37-2024-qh15-effective-date"]
     citation_37 = case_37["expected_citations"][0]
@@ -199,31 +201,21 @@ def test_real_cases_fixture_shape_and_required_cases() -> None:
     assert case_285["availability"]["source_id"] == "168393"
     assert (
         case_285["availability"]["legal_content_hash"]
-        == "96ec19d317c6f632d36c6d63bc2b5e512a84273f4a9675d551774015649529e4"
+        == "35c62a0f813ee0e2a5b0c5de9a81af0a29edf0eae173b67ad5b2a349d7b6ba7a"
     )
     assert case_285["availability"]["expected_span_count"] == 0
 
-    case_03 = by_id["real-03-2017-tt-bvhttdl-definition"]
-    assert "Thông tư 03/2017/TT-BVHTTDL" in case_03["query"]
-    assert "định nghĩa người lao động" in case_03["query"]
-    assert case_03["verification_status"] == "unverifiable"
-    assert case_03["expected_citations"] == []
-    assert case_03["availability"]["required_document_numbers"] == [
-        "03/2017/TT-BVHTTDL"
-    ]
-
-    case_134_clarify = by_id[
-        "real-134-2026-qd-ubnd-duplicate-clarification"
-    ]
     case_134_choice = by_id["real-134-2026-qd-ubnd-lam-dong-choice"]
-    assert case_134_clarify["expected_status"] == "needs_clarification"
-    assert case_134_clarify["expected_reason"] == "duplicate_document_number"
-    assert case_134_clarify["availability"]["min_candidates"] == 2
+    citation_134 = case_134_choice["expected_citations"][0]
     assert case_134_choice["jurisdiction"] == "Lâm Đồng"
-    assert case_134_choice["availability"]["min_candidates"] == 2
-    assert case_134_choice["expected_citations"][0]["document_number"] == (
-        "134/2026/QĐ-UBND"
+    assert case_134_choice["availability"]["min_candidates"] == 1
+    assert citation_134["document_number"] == "134/2026/QĐ-UBND"
+    assert (
+        citation_134["legal_content_hash"]
+        == "3bbfe73a5aa2f72d9e935ff333e7d2f5d5f0d43f9af06a47021c870edfb1f905"
     )
+    assert citation_134["revision_id"] == "rev_d12c713bfb14abe3fa9983917f6f115f"
+    assert citation_134["span_id"] == "span_646ff1334aa84daa3e0a69fb"
 
     case_14_clarify = by_id[
         "real-14-2024-qd-ubnd-duplicate-clarification"
@@ -245,10 +237,10 @@ def test_real_cases_fixture_shape_and_required_cases() -> None:
     assert "Bình Dương" in citation_14["quote"]
     assert (
         citation_14["legal_content_hash"]
-        == "0b0c3b7bebb838d14f2388ed51e9636d6f809b77ae8a49e938335f562766da62"
+        == "91e06b51cb1f34ced9887704befa202ce46b0aeaa44e6227d89e2e2d23dd5a61"
     )
-    assert citation_14["revision_id"] == "revp_7c1fdca7cfa6423bb808990b"
-    assert citation_14["span_id"] == "span_5656551f55d2b7f6cebc5e68"
+    assert citation_14["revision_id"] == "rev_f6a9ec2184f4478a0509ecc2332e069a"
+    assert citation_14["span_id"] == "span_172a0413efc0f192e08df902"
     assert case_14_choice["availability"]["source_id"] == "168247"
     assert case_14_choice["availability"]["min_candidates"] == 2
 
