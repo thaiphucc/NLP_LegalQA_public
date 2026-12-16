@@ -69,6 +69,9 @@ def register_rule(
     applies: bool = True,
     effective_date_basis: str | None = None,
     review_status: str = "pending_review",
+    target_document_id: str | None = None,
+    target_revision_id: str | None = None,
+    target_span_id: str | None = None,
     now: datetime | None = None,
 ) -> str:
     if rule_kind not in RULE_KINDS:
@@ -100,6 +103,9 @@ def register_rule(
             "applies": applies,
             "effective_date_basis": effective_date_basis,
             "review_status": review_status,
+            "target_document_id": target_document_id,
+            "target_revision_id": target_revision_id,
+            "target_span_id": target_span_id,
         },
         now=now,
     )
@@ -227,13 +233,39 @@ def _path_has_exact(path: str, kind: str, label: str | None) -> bool:
     return f"{kind}:{str(label).casefold()}" in _segments(path)
 
 
-def _target_matches(rule: dict[str, Any], evidence: Any) -> bool:
+def _target_matches(
+    rule: dict[str, Any],
+    evidence: Any,
+    *,
+    store: NationalStore | None = None,
+    legal_revision_id: str | None = None,
+) -> bool:
     strict = bool(
         rule.get("candidate_id")
         or rule.get("target_span_id")
         or rule.get("target_document_id")
         or rule.get("target_revision_id")
     )
+    rule_target_revision = rule.get("target_revision_id")
+    if rule_target_revision:
+        if not legal_revision_id or str(legal_revision_id) != str(rule_target_revision):
+            return False
+    rule_target_span = rule.get("target_span_id")
+    if rule_target_span:
+        if store is None:
+            return False
+        target_span = store.get_span(str(rule_target_span))
+        if target_span is None or str(
+            target_span.get("revision_id") or ""
+        ) != str(evidence.revision_id or ""):
+            return False
+        target_path = str(target_span.get("structural_path") or "")
+        evidence_path = str(evidence.structural_path or "")
+        if not target_path or (
+            evidence_path != target_path
+            and not evidence_path.startswith(target_path + "/")
+        ):
+            return False
     target_document_id = rule.get("target_document_id")
     if target_document_id:
         if str(evidence.document_id or "") != str(target_document_id):
@@ -490,7 +522,24 @@ def resolve_applicability(
             as_of=as_of,
             jurisdiction=jurisdiction,
         )
-    target_rules = [rule for rule in all_rules if _target_matches(rule, primary)]
+    evidence_revision_id = str(getattr(primary, "revision_id", "") or "")
+    evidence_legal_revision_id = evidence_revision_id
+    if evidence_revision_id:
+        parsed_evidence = store.get_parsed_revision(evidence_revision_id)
+        if parsed_evidence is not None:
+            evidence_legal_revision_id = str(
+                parsed_evidence.get("legal_revision_id") or evidence_revision_id
+            )
+    target_rules = [
+        rule
+        for rule in all_rules
+        if _target_matches(
+            rule,
+            primary,
+            store=store,
+            legal_revision_id=evidence_legal_revision_id,
+        )
+    ]
     if not target_rules:
         return Decision(
             status="insufficient_evidence",

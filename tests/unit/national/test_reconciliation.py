@@ -517,6 +517,222 @@ def test_narrow_reference_scope_keeps_national_ratios_null(
     )
 
 
+def test_date_bounded_national_scope_keeps_national_completeness_unknown(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    sync_documents(
+        store,
+        [
+            _document("doc-bounded-2024"),
+            _document(
+                "doc-bounded-outside",
+                number="36/2024/QH15",
+                issue_date=date(2023, 6, 27),
+            ),
+        ],
+        now=NOW,
+    )
+    run_id = _new_run(store)
+    inventory = _payload(
+        [
+            _ref(
+                source_id="doc-bounded-2024",
+                document_number="35/2024/QH15",
+                issue_date="2024-06-27",
+                level="central",
+            )
+        ],
+        scope={
+            "date_from": "2024-01-01",
+            "date_to": "2024-12-31",
+            "level": "national",
+            "doc_types": [],
+            "regions": [],
+        },
+    )
+    coverage = build_coverage(
+        run_id,
+        store,
+        reference_inventory=inventory,
+    )
+    report = coverage.reference_inventory
+    assert report is not None
+    assert report["inventory"]["scope"]["is_national_scope"] is False
+    assert report["national_scope"] is False
+    assert report["national_completeness"] == "unknown"
+    assert coverage.national_completeness == "unknown"
+    assert report["national_ratios"] is None
+    assert coverage.national_ratios is None
+    assert report["scope_ratios"]["discovered"]["status"] == "available"
+    assert report["scope_ratios"]["discovered"]["value"] == 1.0
+    store_scope = report["scopes"]["store"]
+    assert store_scope["denominator"] == 1
+    assert store_scope["matched"] == 1
+    assert store_scope["missing"] == []
+    assert store_scope["ambiguous"] == []
+    assert store_scope["outside_inventory_count"] == 0
+
+
+def test_snapshot_reconciliation_uses_frozen_metadata_not_live_document(
+    tmp_path: Path,
+) -> None:
+    store = NationalStore(tmp_path)
+    sync_documents(
+        store,
+        [
+            _document(
+                "doc-snapshot-match",
+                number="134/2026/QĐ-UBND",
+                issue_date=date(2026, 12, 14),
+                title="Quyết định Lâm Đồng",
+                doc_type="Quyết định",
+                organs=("UBND Tỉnh Lâm Đồng",),
+                regions=("Lâm Đồng",),
+            ),
+            _document(
+                "doc-snapshot-extra",
+                number="135/2026/QĐ-UBND",
+                issue_date=date(2026, 12, 14),
+                title="Quyết định Lâm Đồng 2",
+                doc_type="Quyết định",
+                organs=("UBND Tỉnh Lâm Đồng",),
+                regions=("Lâm Đồng",),
+            ),
+        ],
+        now=NOW,
+    )
+    current_rows = store.list_current_parsed_revisions()
+    parsed_by_source = {
+        str(row["source_id"]): row for row in current_rows
+    }
+    match_doc_id = str(parsed_by_source["doc-snapshot-match"]["document_id"])
+    extra_doc_id = str(parsed_by_source["doc-snapshot-extra"]["document_id"])
+    revision_ids = sorted(str(row["revision_id"]) for row in current_rows)
+    assert len(revision_ids) == 2
+    store.create_snapshot("snap-frozen-metadata", revision_ids, now=NOW)
+    inventory = _payload(
+        [
+            _ref(
+                source="official-catalog",
+                source_id="ext-local",
+                document_number="134/2026/QĐ-UBND",
+                issue_date="2026-12-14",
+                organs=["UBND tỉnh Lâm Đồng"],
+                regions=["Lâm Đồng"],
+                doc_type="Quyết định",
+            )
+        ],
+        scope={
+            "date_from": None,
+            "date_to": None,
+            "level": "local",
+            "doc_types": ["Quyết định"],
+            "regions": ["Lâm Đồng"],
+        },
+    )
+    before = build_reconciliation_report(
+        store,
+        inventory,
+        snapshot_id="snap-frozen-metadata",
+    )["scopes"]["snapshot"]
+    assert before is not None
+    assert before["matched"] == 1
+    assert before["missing"] == []
+    assert before["outside_inventory_count"] == 1
+    assert before["outside_inventory"][0]["title"] == "Quyết định Lâm Đồng 2"
+    assert before["by_level"]["local"]["discovered"] == 1
+    assert before["ratios"]["discovered"]["value"] == 1.0
+
+    store.update_document_metadata(
+        match_doc_id,
+        record=_document(
+            "doc-snapshot-match",
+            number="99/2026/QĐ-UBND",
+            issue_date=date(2026, 12, 14),
+            title="Quyết định đã sửa",
+            doc_type="Nghị quyết",
+            organs=("UBND Tỉnh Bình Phước",),
+            regions=("Bình Phước",),
+        ),
+        normalized_number="99/2026/qd-ubnd",
+        now=NOW,
+    )
+    store.update_document_scope(
+        match_doc_id,
+        jurisdiction="Tỉnh Bình Phước",
+        level="unknown",
+        region_codes=("Bình Phước",),
+        now=NOW,
+    )
+    store.update_document_metadata(
+        extra_doc_id,
+        record=_document(
+            "doc-snapshot-extra",
+            number="136/2026/QĐ-UBND",
+            issue_date=date(2026, 12, 14),
+            title="Quyết định đã sửa 2",
+            doc_type="Nghị quyết",
+            organs=("UBND Tỉnh Hà Giang",),
+            regions=("Hà Giang",),
+        ),
+        normalized_number="136/2026/qd-ubnd",
+        now=NOW,
+    )
+    store.update_document_scope(
+        extra_doc_id,
+        jurisdiction="Tỉnh Hà Giang",
+        level="unknown",
+        region_codes=("Hà Giang",),
+        now=NOW,
+    )
+    with store.transaction() as connection:
+        connection.execute(
+            """
+            UPDATE legal_revisions
+            SET document_number = ?, title = ?, doc_type = ?, organs_json = ?
+            WHERE document_id = ?
+            """,
+            (
+                "99/2026/QĐ-UBND",
+                "Quyết định đã sửa",
+                "Nghị quyết",
+                json.dumps(["UBND Tỉnh Bình Phước"], ensure_ascii=False),
+                match_doc_id,
+            ),
+        )
+        connection.execute(
+            """
+            UPDATE legal_revisions
+            SET document_number = ?, title = ?, doc_type = ?, organs_json = ?
+            WHERE document_id = ?
+            """,
+            (
+                "136/2026/QĐ-UBND",
+                "Quyết định đã sửa 2",
+                "Nghị quyết",
+                json.dumps(["UBND Tỉnh Hà Giang"], ensure_ascii=False),
+                extra_doc_id,
+            ),
+        )
+    live_match = store.get_document(match_doc_id)
+    assert live_match is not None
+    assert live_match["title"] == "Quyết định đã sửa"
+    assert live_match["canonical_number"] == "99/2026/QĐ-UBND"
+    assert live_match["level"] == "unknown"
+    assert store.get_document_organs(match_doc_id) == ["UBND Tỉnh Bình Phước"]
+    assert [
+        row["region_code"] for row in store.get_document_regions(match_doc_id)
+    ] == ["Bình Phước"]
+
+    after = build_reconciliation_report(
+        store,
+        inventory,
+        snapshot_id="snap-frozen-metadata",
+    )["scopes"]["snapshot"]
+    assert after == before
+
+
 def test_complete_national_ids_do_not_claim_fulltext_or_applicability(
     tmp_path: Path,
 ) -> None:

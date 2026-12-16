@@ -1128,3 +1128,104 @@ def test_extract_changes_flags_effective_date_exceptions_and_multiple_dates(
     assert multiple_changes
     assert multiple_changes[0].effective_date is None
     assert "multiple_effective_dates" in (multiple_changes[0].review_reason or "")
+
+def test_applicability_requires_exact_target_revision_and_span(tmp_path: Path) -> None:
+    store = NationalStore(tmp_path)
+    document = _make_document(
+        "<p>Điều 1. Phạm vi điều chỉnh</p>"
+        "<p>1. Khoản một.</p>"
+        "<p>Nội dung ban đầu.</p>",
+        source_id="target-id-doc",
+        effect_date=date(2020, 1, 1),
+    )
+    document_id, revision_id, parsed = _persist(store, document, snapshot_id="snap-1")
+    article = _span(parsed, "article", "1")
+    clause = _span(parsed, "clause", "1")
+    evidence = _evidence(store, "snap-1", document, document_id, revision_id, article)
+    child_evidence = _evidence(
+        store,
+        "snap-1",
+        document,
+        document_id,
+        revision_id,
+        clause,
+    )
+    rule_id = _rule(
+        store,
+        document_id=document_id,
+        revision_id=revision_id,
+        span_id=article.span_id,
+        rule_kind="base",
+        target_scope="article",
+        target_article="1",
+        target_document_id=document_id,
+        target_revision_id=revision_id,
+        target_span_id=article.span_id,
+        valid_from=date(2020, 1, 1),
+        valid_to=None,
+        verified_until=date(2026, 12, 31),
+    )
+    _approve(
+        store,
+        rule_id,
+        document_id=document_id,
+        revision_id=revision_id,
+        span_id=article.span_id,
+    )
+
+    matched = resolve_applicability(
+        Question(
+            query="Điều 1 có áp dụng không?",
+            mode="applicability",
+            as_of=date(2024, 6, 1),
+        ),
+        [evidence],
+        store=store,
+        snapshot_id="snap-1",
+    )
+    assert matched.status == "answered"
+    assert matched.applicable is True
+
+    descendant = resolve_applicability(
+        Question(
+            query="Khoản 1 Điều 1 có áp dụng không?",
+            mode="applicability",
+            as_of=date(2024, 6, 1),
+        ),
+        [child_evidence],
+        store=store,
+        snapshot_id="snap-1",
+    )
+    assert descendant.status == "answered"
+    assert descendant.applicable is True
+
+    wrong_occurrence = replace(
+        child_evidence,
+        structural_path="main/article:1#2/clause:1",
+    )
+    wrong_occurrence_decision = resolve_applicability(
+        Question(
+            query="Khoản 1 Điều 1 có áp dụng không?",
+            mode="applicability",
+            as_of=date(2024, 6, 1),
+        ),
+        [wrong_occurrence],
+        store=store,
+        snapshot_id="snap-1",
+    )
+    assert wrong_occurrence_decision.status == "insufficient_evidence"
+    assert wrong_occurrence_decision.reason == "applicability_rules_not_reviewed"
+
+    wrong_revision = replace(evidence, revision_id="rev_other")
+    wrong_revision_decision = resolve_applicability(
+        Question(
+            query="Điều 1 có áp dụng không?",
+            mode="applicability",
+            as_of=date(2024, 6, 1),
+        ),
+        [wrong_revision],
+        store=store,
+        snapshot_id="snap-1",
+    )
+    assert wrong_revision_decision.status == "insufficient_evidence"
+    assert wrong_revision_decision.reason == "applicability_rules_not_reviewed"

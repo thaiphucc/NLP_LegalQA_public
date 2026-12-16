@@ -289,9 +289,15 @@ def _parse_scope(raw: Any) -> ReferenceScope:
         if normalized
     )
     is_national_scope = (
-        level_mode == "national"
-        or {"central", "local", "unknown"} <= levels
-    ) and not doc_types and not regions
+        date_from is None
+        and date_to is None
+        and (
+            level_mode == "national"
+            or {"central", "local", "unknown"} <= levels
+        )
+        and not doc_types
+        and not regions
+    )
     return ReferenceScope(
         date_from=date_from,
         date_to=date_to,
@@ -988,6 +994,123 @@ def _run_dataset(data: _StoreData, run_id: str) -> _Dataset:
     )
 
 
+def _frozen_snapshot_entity(
+    data: _StoreData,
+    row: Mapping[str, Any],
+    revision_id: str,
+) -> _Entity:
+    metadata = row.get("metadata")
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    document = metadata.get("document")
+    if not isinstance(document, Mapping):
+        document = {}
+    revision = metadata.get("revision")
+    if not isinstance(revision, Mapping):
+        revision = {}
+    collections = metadata.get("collections")
+    if not isinstance(collections, Mapping):
+        collections = {}
+    document_id_raw = (
+        metadata.get("document_id")
+        or document.get("document_id")
+        or row.get("document_id")
+    )
+    document_id = str(document_id_raw) if document_id_raw else None
+    organs = _parse_json_list(revision.get("organs"))
+    if not organs:
+        organs = _parse_json_list(collections.get("organs"))
+    regions = _parse_json_list(revision.get("regions"))
+    if not regions:
+        collection_regions: list[str] = []
+        for region in collections.get("regions") or []:
+            if isinstance(region, Mapping):
+                code = str(region.get("region_code") or "").strip()
+            else:
+                code = str(region).strip()
+            if code:
+                collection_regions.append(code)
+        regions = tuple(collection_regions)
+    canonical_number = (
+        revision.get("document_number")
+        or document.get("canonical_number")
+    )
+    normalized_number = (
+        document.get("normalized_number")
+        or normalize_document_number(canonical_number)
+    )
+    issue_date = _as_date(
+        revision.get("issue_date") or document.get("issue_date")
+    )
+    doc_type = revision.get("doc_type") or document.get("doc_type")
+    level = _resolve_level(
+        revision.get("level") or document.get("level"),
+        organs=organs,
+        regions=regions,
+        document_number=canonical_number,
+        doc_type=doc_type,
+    )
+    title = str(
+        revision.get("title")
+        or document.get("title")
+        or ""
+    )
+    source_links: set[tuple[str, str]] = set()
+    for mapping in metadata.get("source_mappings") or []:
+        if not isinstance(mapping, Mapping):
+            continue
+        pair = _pair_key(mapping.get("source"), mapping.get("source_id"))
+        if pair[0] and pair[1]:
+            source_links.add(pair)
+    for source, source_id in (
+        (metadata.get("source"), metadata.get("source_id")),
+        (revision.get("source"), revision.get("source_id")),
+    ):
+        pair = _pair_key(source, source_id)
+        if pair[0] and pair[1]:
+            source_links.add(pair)
+    spans = data.spans(revision_id)
+    has_content = any(
+        str(span.get("text") or "").strip() for span in spans
+    )
+    searchable = any(
+        str(span.get("text") or "").strip()
+        and not bool(span.get("review_required"))
+        for span in spans
+    )
+    entity_id = (
+        f"doc:{document_id}" if document_id else f"rev:{revision_id}"
+    )
+    return _Entity(
+        entity_id=entity_id,
+        document_id=document_id,
+        source_links=source_links,
+        canonical_number=str(canonical_number) if canonical_number else None,
+        normalized_number=normalized_number,
+        issue_date=issue_date,
+        organs=tuple(organs),
+        regions=tuple(regions),
+        doc_type=str(doc_type) if doc_type else None,
+        level=level,
+        title=title,
+        discovered=True,
+        has_content=has_content,
+        searchable=searchable,
+        reviewed_applicability=document_id in data.approved_doc_ids
+        if document_id
+        else False,
+    )
+
+
+def _merge_snapshot_entity(existing: _Entity, incoming: _Entity) -> None:
+    existing.source_links.update(incoming.source_links)
+    existing.has_content = existing.has_content or incoming.has_content
+    existing.searchable = existing.searchable or incoming.searchable
+    existing.reviewed_applicability = (
+        existing.reviewed_applicability or incoming.reviewed_applicability
+    )
+
+
 def _snapshot_dataset(
     data: _StoreData,
     *,
@@ -1004,7 +1127,34 @@ def _snapshot_dataset(
         revision_ids = data.store.list_snapshot_revisions(snapshot_id)
     else:
         return None
+    frozen_by_revision: dict[str, Mapping[str, Any]] = {}
+    if snapshot_id is not None:
+        for row in data.store.list_snapshot_revision_metadata(snapshot_id):
+            revision_key = str(row.get("revision_id") or "")
+            if revision_key:
+                frozen_by_revision[revision_key] = row
     by_document: dict[str, _Entity] = {}
+    if frozen_by_revision:
+        for revision_id in revision_ids:
+            row = frozen_by_revision.get(revision_id)
+            if row is None:
+                continue
+            entity = _frozen_snapshot_entity(data, row, revision_id)
+            existing = by_document.get(entity.entity_id)
+            if existing is None:
+                by_document[entity.entity_id] = entity
+            else:
+                _merge_snapshot_entity(existing, entity)
+        return _Dataset.build(
+            "snapshot",
+            list(by_document.values()),
+            metadata={
+                "snapshot_id": snapshot_id,
+                "revision_ids": revision_ids,
+                "revision_count": len(revision_ids),
+            },
+            approved_doc_ids=data.approved_doc_ids,
+        )
     for revision_id in revision_ids:
         parsed = data.store.get_parsed_revision(revision_id)
         if parsed is None:
