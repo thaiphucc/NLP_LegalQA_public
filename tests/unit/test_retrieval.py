@@ -121,6 +121,25 @@ def test_build_context_str_adds_amendment_sibling_and_child_context():
     assert "Child detail" in context
 
 
+def test_colloquial_red_light_query_uses_the_indexed_legal_term():
+    class SearchRecorder:
+        def hybrid_search(self, labels, query, k):
+            self.query = query
+            return []
+
+    embedder = SearchRecorder()
+    retrieval.retrieve_and_build_context(
+        embedder=embedder,
+        reranker=None,
+        query="Vượt đèn đỏ phạt bao nhiêu?",
+        decompose=False,
+    )
+
+    assert embedder.query == (
+        "không chấp hành hiệu lệnh của đèn tín hiệu giao thông phạt bao nhiêu?"
+    )
+
+
 def test_decomposed_pipeline_records_each_retrieval_stage(monkeypatch):
     class FakeDecomposer:
         def decompose(self, query):

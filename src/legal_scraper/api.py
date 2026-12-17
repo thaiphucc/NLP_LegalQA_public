@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -12,10 +13,18 @@ import requests
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j.exceptions import Neo4jError, ServiceUnavailable
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from legal_scraper.config import ConfigurationError, RuntimeConfig
-from legal_scraper.research_agent.contracts import Claim, TraceEvent
+from legal_scraper.research_agent.contracts import AgentResult, Claim, TraceEvent
+from legal_scraper.research_agent.worker import WorkerJob
 
 
 try:
@@ -32,6 +41,45 @@ load_dotenv()
 _MAX_CHAT_MESSAGE_CHARS = 20000
 _MAX_CHAT_HISTORY_MESSAGES = 100
 _MAX_CHAT_HISTORY_TOTAL_CHARS = 40000
+_AGENT_REQUEST_TIMEOUT_SECONDS = 120.0
+_AGENT_PROBE_TIMEOUT_SECONDS = 5.0
+_READY_RETRY_AFTER_SECONDS = 2
+_RETRY_AFTER_HEADERS = {"Retry-After": str(_READY_RETRY_AFTER_SECONDS)}
+_SAFE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_AGENT_WORKER_FATAL_CODES = frozenset(
+    {
+        "missing_credentials",
+        "invalid_model",
+        "unsupported_model",
+        "unauthorized",
+        "forbidden",
+        "configuration_error",
+    }
+)
+_AGENT_SAFE_ERROR_DETAILS = frozenset(
+    {
+        "OPENCODE_API_KEY",
+        "OPENCODE_GO_MODEL",
+        "NEO4J_URI",
+        "NEO4J_USER",
+        "NEO4J_PASSWORD",
+        "NEO4J_DATABASE",
+    }
+)
+_READY_TRANSIENT_FAILURE_CODES = frozenset(
+    {
+        "busy",
+        "not_ready",
+        "stale_generation",
+        "closed",
+        "worker_crashed",
+        "protocol_error",
+        "frame_too_large",
+        "internal_error",
+        "timeout",
+    }
+)
 
 
 class ChatMessage(BaseModel):
@@ -54,6 +102,7 @@ class ChatRequest(BaseModel):
         if not value.strip():
             raise ValueError("query must not be blank")
         return value
+
     @model_validator(mode="after")
     def _bounded_history_total(self) -> "ChatRequest":
         total = sum(len(message.content) for message in self.chat_history)
@@ -90,6 +139,7 @@ class SourceItem(BaseModel):
     score: float | None = None
     uid_formatted: str
     context_snippet: str
+    evidence_excerpt: str | None = None
     evidence_id: str | None = None
     document_number: str | None = None
     document_title: str | None = None
@@ -138,9 +188,20 @@ def _runtime_name() -> str:
         return runtime
     if _components.get("demo_mode"):
         return "demo"
-    if _components.get("agent_model") is not None:
+    if _components.get("agent_supervisor") is not None:
         return "agent"
     return "pipeline"
+
+
+def _detect_reranker_device() -> str:
+    try:
+        import torch
+    except Exception:
+        return "cpu"
+    try:
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
 
 
 @asynccontextmanager
@@ -173,73 +234,48 @@ async def lifespan(app: FastAPI):
         return
 
     if settings.chat_runtime == "agent":
-        from legal_scraper.embedder import Neo4jEmbedder
-        from legal_scraper.reranker import VietnameseReranker
-        from legal_scraper.research_agent.opencode_go import (
-            OpenCodeGoProvider,
-            ProviderError,
-        )
+        from legal_scraper.research_agent.supervisor import WorkerSupervisor
 
         assert settings.neo4j is not None
         assert settings.opencode_go is not None
-        embedder = None
-        provider = None
-        print("[api] Initializing research agent components...")
+        _components.update(
+            {
+                "runtime": "agent",
+                "settings": settings,
+                "provider": "opencode-go",
+                "model_name": settings.opencode_go.model,
+                "reranker_device": _detect_reranker_device(),
+            }
+        )
+        print("[api] Starting research agent worker...")
         started = time.time()
+        supervisor = None
         try:
-            embedder = Neo4jEmbedder(
-                uri=settings.neo4j.uri,
-                user=settings.neo4j.user,
-                password=settings.neo4j.password,
-                database=settings.neo4j.database,
-            )
-            reranker = VietnameseReranker()
-            provider = OpenCodeGoProvider(settings.opencode_go)
-            provider.verify_model()
-            _components.update(
-                {
-                    "runtime": "agent",
-                    "settings": settings,
-                    "embedder": embedder,
-                    "reranker": reranker,
-                    "agent_model": provider,
-                    "provider": "opencode-go",
-                    "model_name": settings.opencode_go.model,
-                    "reranker_device": reranker.device,
-                }
-            )
-            print(f"[api] Agent components loaded in {time.time() - started:.1f}s")
-        except ProviderError as exc:
-            if embedder is not None:
-                embedder.close()
-            if provider is not None:
-                provider.close()
-            _components.clear()
-            _components["runtime"] = "agent"
-            _components["startup_error"] = (
-                f"Agent model verification failed: {exc.code}"
-            )
-            print(f"[api] Agent model verification failed: {exc.code}")
+            supervisor = WorkerSupervisor()
+            supervisor.start()
+            _components["agent_supervisor"] = supervisor
+            print(f"[api] Agent worker started in {time.time() - started:.1f}s")
         except Exception as exc:
-            if embedder is not None:
-                embedder.close()
-            if provider is not None:
-                provider.close()
+            if supervisor is not None:
+                try:
+                    supervisor.close()
+                except Exception:
+                    pass
+            _components.pop("agent_supervisor", None)
+            _components["startup_error"] = "Agent worker initialization failed"
+            print(f"[api] Agent worker initialization failed: {type(exc).__name__}")
+
+        try:
+            yield
+        finally:
+            current_supervisor = _components.get("agent_supervisor")
+            if current_supervisor is not None:
+                try:
+                    current_supervisor.close()
+                except Exception as exc:
+                    print(f"[api] Agent worker shutdown failed: {type(exc).__name__}")
             _components.clear()
-            _components["runtime"] = "agent"
-            _components["startup_error"] = "Agent component initialization failed"
-            print(f"[api] Agent component initialization failed: {type(exc).__name__}")
-
-        yield
-
-        current_embedder = _components.get("embedder")
-        if current_embedder is not None:
-            current_embedder.close()
-        agent_model = _components.get("agent_model")
-        if agent_model is not None:
-            agent_model.close()
-        _components.clear()
-        print("[api] Shutdown complete.")
+            print("[api] Shutdown complete.")
         return
 
     from legal_scraper.embedder import Neo4jEmbedder
@@ -340,6 +376,89 @@ def _database_readiness(embedder) -> dict[str, Any]:
     return embedder.get_database_status()
 
 
+def _database_readiness_problem(status: object) -> str | dict[str, object] | None:
+    from legal_scraper.research_agent.worker import database_readiness_problem
+
+    return database_readiness_problem(status)
+
+
+def _validate_database_status(status: object) -> dict[str, Any]:
+    problem = _database_readiness_problem(status)
+    if problem is not None:
+        raise HTTPException(status_code=503, detail=problem)
+    if not isinstance(status, dict):
+        raise HTTPException(
+            status_code=503,
+            detail="Neo4j is unavailable; start or configure the database",
+        )
+    return status
+
+
+def _agent_supervisor_state(supervisor: Any) -> str | None:
+    if supervisor is None:
+        return None
+    try:
+        state = supervisor.state()
+    except Exception:
+        return None
+    return state if isinstance(state, str) else None
+
+
+def _agent_worker_error_summary(supervisor: Any) -> str | None:
+    if supervisor is None:
+        return None
+    state = _agent_supervisor_state(supervisor)
+    if state is None:
+        return "The research agent is unavailable."
+    if state in {"ready", "starting", "recovering"}:
+        return None
+    if state not in {"degraded", "closing", "closed"}:
+        return None
+    code = getattr(supervisor, "last_error_code", None)
+    detail = getattr(supervisor, "last_error_detail", None)
+    if isinstance(code, str) and _SAFE_ERROR_CODE_RE.fullmatch(code):
+        message = f"The research agent is unavailable: {code}"
+        if isinstance(detail, str) and detail in _AGENT_SAFE_ERROR_DETAILS:
+            message += f" ({detail})"
+        return message
+    return "The research agent is unavailable."
+
+
+def _ready_retry_headers(
+    supervisor: Any, *, reply_code: Any = None
+) -> dict[str, str] | None:
+    state = _agent_supervisor_state(supervisor)
+    if state in {"busy", "recovering", "starting"}:
+        return dict(_RETRY_AFTER_HEADERS)
+    if isinstance(reply_code, str) and reply_code in _READY_TRANSIENT_FAILURE_CODES:
+        return dict(_RETRY_AFTER_HEADERS)
+    return None
+
+
+def _deadline_after(supervisor: Any, timeout_seconds: float) -> float:
+    try:
+        deadline = float(supervisor.deadline_after(timeout_seconds))
+    except Exception:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from None
+    return deadline
+
+
+def _deadline_passed(supervisor: Any, deadline_at: float) -> bool:
+    try:
+        now = float(supervisor.deadline_after(0.0))
+    except Exception:
+        return True
+    return now >= deadline_at
+
+
+def _reply_matches_job(job: WorkerJob, reply: Any) -> bool:
+    return (
+        getattr(reply, "generation", None) == job.generation
+        and getattr(reply, "request_id", None) == job.request_id
+        and getattr(reply, "kind", None) == job.kind
+    )
+
+
 def _probe_llm(settings: RuntimeConfig) -> None:
     assert settings.llm is not None
     headers = {}
@@ -373,28 +492,7 @@ def _require_ready(*, check_llm: bool = False) -> dict[str, Any]:
             status_code=503,
             detail="Neo4j is unavailable; start or configure the database",
         ) from exc
-    if database["documents"] == 0 or database["retrieval_nodes"] == 0:
-        raise HTTPException(
-            status_code=503,
-            detail="Neo4j is empty; run scripts/bootstrap_neo4j.py",
-        )
-    if database["missing_indexes"] or database["offline_indexes"]:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Retrieval indexes are not ready",
-                "missing_indexes": database["missing_indexes"],
-                "offline_indexes": database["offline_indexes"],
-            },
-        )
-    if database["incomplete_embeddings"]:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Retrieval embeddings are incomplete",
-                "labels": database["incomplete_embeddings"],
-            },
-        )
+    database = _validate_database_status(database)
     if check_llm and runtime != "agent":
         try:
             _probe_llm(settings)
@@ -407,11 +505,28 @@ def _require_ready(*, check_llm: bool = False) -> dict[str, Any]:
 def health():
     """Liveness endpoint. Use /ready before routing user traffic."""
     startup_error = _components.get("startup_error")
+    runtime = _runtime_name()
+    if runtime == "agent":
+        supervisor = _components.get("agent_supervisor")
+        if not startup_error:
+            startup_error = _agent_worker_error_summary(supervisor)
+        state = _agent_supervisor_state(supervisor)
+        ready = supervisor is not None and not startup_error and state == "ready"
+        return {
+            "status": "ok" if ready else "degraded",
+            "ready": ready,
+            "runtime": "agent",
+            "demo_mode": False,
+            "provider": _components.get("provider"),
+            "model": _components.get("model_name"),
+            "reranker_device": _components.get("reranker_device"),
+            "startup_error": startup_error,
+        }
     initialized = bool(_components) and not startup_error
     return {
         "status": "ok" if initialized else "degraded",
         "ready": initialized,
-        "runtime": _runtime_name(),
+        "runtime": runtime,
         "demo_mode": bool(_components.get("demo_mode")),
         "provider": _components.get("provider"),
         "model": _components.get("model_name"),
@@ -423,6 +538,8 @@ def health():
 @app.get("/ready")
 def ready(check_llm: bool = False):
     """Readiness endpoint for configuration, data, indexes and optional LLM probe."""
+    if _runtime_name() == "agent":
+        return _agent_ready()
     return _require_ready(check_llm=check_llm)
 
 
@@ -469,55 +586,189 @@ _AGENT_ERROR_DETAILS: dict[int, str] = {
 }
 
 
-def _run_agent_chat(req: ChatRequest) -> ChatResponse:
-    from legal_scraper.research_agent.graph_tools import (
-        GraphToolbox,
-        GraphUnavailableError,
-    )
-    from legal_scraper.research_agent.loop import (
-        AgentLimits,
-        AgentTimeoutError,
-        run_agent,
-    )
-    from legal_scraper.research_agent.opencode_go import ProviderError
+def _agent_ready() -> dict[str, Any]:
+    startup_error = _components.get("startup_error")
+    if startup_error:
+        raise HTTPException(status_code=503, detail=startup_error)
+    supervisor = _components.get("agent_supervisor")
+    if supervisor is None:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
+    state = _agent_supervisor_state(supervisor)
+    if state in {"busy", "recovering", "starting"}:
+        raise HTTPException(
+            status_code=503,
+            detail=_AGENT_ERROR_DETAILS[503],
+            headers=dict(_RETRY_AFTER_HEADERS),
+        )
+    if state == "degraded":
+        detail = _agent_worker_error_summary(supervisor) or _AGENT_ERROR_DETAILS[503]
+        code = getattr(supervisor, "last_error_code", None)
+        headers = (
+            None if code in _AGENT_WORKER_FATAL_CODES else dict(_RETRY_AFTER_HEADERS)
+        )
+        raise HTTPException(status_code=503, detail=detail, headers=headers)
+    if state != "ready":
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
 
+    deadline_at = _deadline_after(supervisor, _AGENT_PROBE_TIMEOUT_SECONDS)
+    try:
+        generation = supervisor.generation
+    except Exception:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from None
+    try:
+        probe_job = WorkerJob(
+            generation=generation,
+            request_id=secrets.token_hex(8),
+            kind="probe",
+            session_id="probe",
+            deadline_at=deadline_at,
+        )
+    except Exception:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from None
+    try:
+        reply = supervisor.execute(probe_job, deadline_at=deadline_at)
+    except Exception:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from None
+    if _deadline_passed(supervisor, deadline_at):
+        raise HTTPException(
+            status_code=503,
+            detail=_AGENT_ERROR_DETAILS[503],
+            headers=_ready_retry_headers(supervisor),
+        )
+    if not _reply_matches_job(probe_job, reply):
+        raise HTTPException(
+            status_code=503,
+            detail=_AGENT_ERROR_DETAILS[503],
+            headers=_ready_retry_headers(supervisor),
+        )
+    status = getattr(reply, "status", None)
+    if status == "timeout":
+        raise HTTPException(
+            status_code=503,
+            detail=_AGENT_ERROR_DETAILS[503],
+            headers=dict(_RETRY_AFTER_HEADERS),
+        )
+    if status == "failure":
+        reply_code = getattr(reply, "code", None)
+        if reply_code == "graph_unavailable":
+            raise HTTPException(
+                status_code=503,
+                detail="Neo4j is unavailable; start or configure the database",
+            )
+        raise HTTPException(
+            status_code=503,
+            detail=_AGENT_ERROR_DETAILS[503],
+            headers=_ready_retry_headers(supervisor, reply_code=reply_code),
+        )
+    if status != "result" or not isinstance(getattr(reply, "result", None), dict):
+        raise HTTPException(
+            status_code=503,
+            detail=_AGENT_ERROR_DETAILS[503],
+            headers=_ready_retry_headers(supervisor),
+        )
+    try:
+        database = _validate_database_status(reply.result)
+    except HTTPException as exc:
+        headers = _ready_retry_headers(supervisor)
+        if exc.headers:
+            headers = exc.headers
+        raise HTTPException(
+            status_code=503, detail=exc.detail, headers=headers
+        ) from None
+    return {"status": "ready", "mode": "real", "runtime": "agent", **database}
+
+
+def _agent_failure_http_error(reply: Any, supervisor: Any) -> HTTPException:
+    code = getattr(reply, "code", None)
+    if code == "graph_unavailable":
+        return HTTPException(
+            status_code=503,
+            detail="Neo4j is unavailable; start or configure the database",
+        )
+    if isinstance(code, str) and code in _AGENT_PROVIDER_ERROR_STATUSES:
+        status_code = _AGENT_PROVIDER_ERROR_STATUSES[code]
+        if code == "protocol_error" and _agent_supervisor_state(supervisor) in {
+            "recovering",
+            "degraded",
+            "closing",
+            "closed",
+        }:
+            status_code = 503
+        return HTTPException(
+            status_code=status_code,
+            detail=_AGENT_ERROR_DETAILS.get(status_code, _AGENT_ERROR_DETAILS[503]),
+        )
+    return HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
+
+
+def _run_agent_chat(req: ChatRequest) -> ChatResponse:
     if any(message.model_extra for message in req.chat_history):
         raise HTTPException(
             status_code=422,
             detail="Agent chat history accepts only role and content",
         )
 
-    embedder = _components.get("embedder")
-    reranker = _components.get("reranker")
-    agent_model = _components.get("agent_model")
-    if embedder is None or agent_model is None:
+    if _components.get("startup_error"):
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
+    supervisor = _components.get("agent_supervisor")
+    if supervisor is None:
         raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
 
+    request_deadline = _deadline_after(supervisor, _AGENT_REQUEST_TIMEOUT_SECONDS)
     conversation_id = req.conversation_id or secrets.token_hex(16)
     history = [
         {"role": message.role, "content": message.content}
         for message in req.chat_history
     ][-req.max_history * 2 :]
+    if (
+        not _SAFE_SESSION_RE.fullmatch(conversation_id)
+        or len(history) > _MAX_CHAT_HISTORY_MESSAGES
+        or sum(len(item["content"]) for item in history) > _MAX_CHAT_HISTORY_TOTAL_CHARS
+    ):
+        raise HTTPException(status_code=422, detail="Invalid chat request")
+
+    if _agent_supervisor_state(supervisor) != "ready":
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
 
     try:
-        toolbox = GraphToolbox(embedder, reranker, run_id=secrets.token_hex(4))
-        result = run_agent(
-            req.query,
-            history,
-            agent_model,
-            toolbox,
-            AgentLimits(),
+        generation = supervisor.generation
+    except Exception:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from None
+    try:
+        job = WorkerJob(
+            generation=generation,
+            request_id=secrets.token_hex(8),
+            kind="chat",
+            question=req.query,
+            history=history,
             session_id=conversation_id,
+            deadline_at=request_deadline,
         )
-    except AgentTimeoutError as exc:
-        raise HTTPException(status_code=504, detail=_AGENT_ERROR_DETAILS[504]) from exc
-    except ProviderError as exc:
-        status_code = _AGENT_PROVIDER_ERROR_STATUSES.get(exc.code, 503)
-        raise HTTPException(
-            status_code=status_code, detail=_AGENT_ERROR_DETAILS[status_code]
-        ) from exc
-    except (GraphUnavailableError, Neo4jError, ServiceUnavailable, OSError) as exc:
-        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from exc
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid chat request") from None
+    except Exception:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from None
+
+    try:
+        reply = supervisor.execute(job, deadline_at=request_deadline)
+    except Exception:
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503]) from None
+
+    if _deadline_passed(supervisor, request_deadline):
+        raise HTTPException(status_code=504, detail=_AGENT_ERROR_DETAILS[504])
+    if not _reply_matches_job(job, reply):
+        raise HTTPException(status_code=504, detail=_AGENT_ERROR_DETAILS[504])
+    status = getattr(reply, "status", None)
+    if status == "timeout":
+        raise HTTPException(status_code=504, detail=_AGENT_ERROR_DETAILS[504])
+    if status == "failure":
+        raise _agent_failure_http_error(reply, supervisor)
+    if status != "result" or not isinstance(getattr(reply, "result", None), dict):
+        raise HTTPException(status_code=503, detail=_AGENT_ERROR_DETAILS[503])
+    try:
+        result = AgentResult.model_validate(reply.result)
+    except Exception:
+        raise HTTPException(status_code=502, detail=_AGENT_ERROR_DETAILS[502]) from None
 
     cited_ids = {
         evidence_id for claim in result.claims for evidence_id in claim.evidence_ids
@@ -572,11 +823,11 @@ def chat(req: ChatRequest):
         demo_response["mode"] = "demo"
         return ChatResponse(**demo_response)
 
-    request_started = time.perf_counter()
-    _require_ready(check_llm=False)
-
     if _runtime_name() == "agent":
         return _run_agent_chat(req)
+
+    request_started = time.perf_counter()
+    _require_ready(check_llm=False)
 
     from legal_scraper.embedder import Neo4jEmbedder
 
@@ -689,6 +940,7 @@ def chat(req: ChatRequest):
         retrieval.final_results, retrieval.final_scores
     ):
         context = retrieval.context_map.get((result.uid, result.label), "")
+        evidence_start = context.find("\nĐiều ") + 1
         metadata = retrieval.source_metadata_map.get(result.uid, {})
         amendments = [
             AmendmentItem(
@@ -713,6 +965,7 @@ def chat(req: ChatRequest):
                 score=round(adjusted_score, 4),
                 uid_formatted=Neo4jEmbedder.format_uid_vn(result.uid),
                 context_snippet=context[:300],
+                evidence_excerpt=context[evidence_start:][:1800] or None,
                 document_number=metadata.get("document_number"),
                 document_title=metadata.get("document_title"),
                 source_url=metadata.get("source_url"),

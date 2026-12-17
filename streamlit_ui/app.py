@@ -12,7 +12,10 @@ Usage::
 
 import html
 import os
+import re
+import time
 import uuid
+
 import requests
 import streamlit as st
 
@@ -23,11 +26,126 @@ import streamlit as st
 st.set_page_config(
     page_title="Hỏi đáp và tư vấn pháp luật về giao thông",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 API_BASE = os.getenv("API_BASE", "http://localhost:8000")
 CHAT_TIMEOUT_SECONDS = float(os.getenv("CHAT_TIMEOUT_SECONDS", "300"))
+SUGGESTED_QUESTIONS = (
+    "Vượt đèn đỏ phạt bao nhiêu?",
+    "Xe máy đi vào làn BRT bị phạt bao nhiêu?",
+)
+FINE_AMOUNT = re.compile(r"\b\d+(?:[.,]\d+)*\s*(?:triệu(?:\s+đồng)?|đồng|VND)\b", re.I)
+ANSWER_SECTION = re.compile(r"(?m)(?=^#{1,6}[ \t]+|^[ \t]*\*\*\d+[.)][ \t]+)")
+RECOVERY_POLL_SECONDS = 2
+RECOVERY_SLOW_POLL_SECONDS = 15
+RECOVERY_SLOW_AFTER_SECONDS = 30
+AGENT_TIMEOUT_MESSAGE = (
+    "The research agent timed out. The conversation is saved and the chat input "
+    "will reopen automatically."
+)
+AGENT_TEMPORARY_MESSAGE = (
+    "The research agent is temporarily unavailable. The conversation is saved "
+    "and the chat input will reopen automatically."
+)
+AGENT_RATE_LIMIT_MESSAGE = (
+    "The research agent rate limit was exceeded. Please try again later."
+)
+AGENT_INVALID_RESPONSE_MESSAGE = "The research agent returned an invalid response."
+AGENT_UNAVAILABLE_MESSAGE = "The research agent is unavailable."
+AGENT_BAD_REQUEST_MESSAGE = (
+    "The request was rejected. Check the question and conversation history."
+)
+PIPELINE_TIMEOUT_MESSAGE = "The request timed out. Please try again."
+PIPELINE_UNAVAILABLE_MESSAGE = (
+    "The chat API is currently unavailable. Please try again."
+)
+PIPELINE_RATE_LIMIT_MESSAGE = "The API rate limit was exceeded. Please try again later."
+PIPELINE_INVALID_RESPONSE_MESSAGE = "The API returned an invalid response."
+PIPELINE_BAD_REQUEST_MESSAGE = (
+    "The request was rejected. Check the question and conversation history."
+)
+EMPTY_ANSWER_MESSAGE = "The API returned an empty answer."
+GENERIC_ERROR_MESSAGE = "Unable to complete the request."
+
+
+class _ChatTurnError(Exception):
+    def __init__(self, message: str, *, recover: bool = False) -> None:
+        super().__init__(message)
+        self.message = message
+        self.recover = recover
+
+
+def _safe_http_error(status_code: int, *, agent_runtime: bool) -> _ChatTurnError:
+    if status_code == 504:
+        if agent_runtime:
+            return _ChatTurnError(AGENT_TIMEOUT_MESSAGE, recover=True)
+        return _ChatTurnError(PIPELINE_TIMEOUT_MESSAGE, recover=False)
+    if status_code == 503:
+        if agent_runtime:
+            return _ChatTurnError(AGENT_TEMPORARY_MESSAGE, recover=True)
+        return _ChatTurnError(PIPELINE_UNAVAILABLE_MESSAGE, recover=False)
+    if status_code == 429:
+        return _ChatTurnError(
+            AGENT_RATE_LIMIT_MESSAGE if agent_runtime else PIPELINE_RATE_LIMIT_MESSAGE,
+            recover=False,
+        )
+    if status_code == 502:
+        return _ChatTurnError(
+            AGENT_INVALID_RESPONSE_MESSAGE
+            if agent_runtime
+            else PIPELINE_INVALID_RESPONSE_MESSAGE,
+            recover=False,
+        )
+    if status_code == 422:
+        return _ChatTurnError(
+            AGENT_BAD_REQUEST_MESSAGE
+            if agent_runtime
+            else PIPELINE_BAD_REQUEST_MESSAGE,
+            recover=False,
+        )
+    if status_code >= 500:
+        return _ChatTurnError(
+            AGENT_UNAVAILABLE_MESSAGE
+            if agent_runtime
+            else PIPELINE_UNAVAILABLE_MESSAGE,
+            recover=False,
+        )
+    return _ChatTurnError(GENERIC_ERROR_MESSAGE, recover=False)
+
+
+def _reset_chat_session() -> None:
+    st.session_state.messages = []
+    st.session_state.chat_history = []
+    st.session_state.conversation_id = uuid.uuid4().hex
+    st.session_state.agent_recovery = False
+    st.session_state.agent_recovery_started_at = None
+    st.session_state.agent_recovery_slow_poll = False
+    st.session_state.agent_error = None
+    st.session_state.suggestions_dismissed = False
+
+
+def _record_failed_turn(
+    prompt: str, error: _ChatTurnError, *, agent_runtime: bool
+) -> None:
+    if not agent_runtime:
+        st.error(error.message)
+        st.session_state.messages.append(
+            {"role": "assistant", "content": error.message}
+        )
+        return
+    if st.session_state.messages and st.session_state.messages[-1] == {
+        "role": "user",
+        "content": prompt,
+    }:
+        st.session_state.messages.pop()
+    st.session_state.agent_error = error.message
+    if error.recover:
+        st.session_state.agent_recovery = True
+        st.session_state.agent_recovery_started_at = time.monotonic()
+        st.session_state.agent_recovery_slow_poll = False
+    st.rerun()
+
 
 # ---------------------------------------------------------------------------
 # Custom CSS
@@ -74,10 +192,22 @@ html, body, [class*="css"] {
     margin: 0;
     letter-spacing: -0.02em;
 }
-.header-subtitle {
-    font-size: 0.9rem;
-    color: rgba(250, 250, 250, 0.55);
-    margin-top: 0.25rem;
+
+/* ---- Suggested questions ---- */
+[class*="st-key-suggested_question_"] button {
+    justify-content: flex-start;
+    min-height: 4.25rem;
+    padding: 0.75rem 1rem;
+    text-align: left;
+    border-color: rgba(122, 175, 255, 0.32);
+    border-radius: 12px;
+}
+[class*="st-key-suggested_question_"] button:hover,
+[class*="st-key-suggested_question_"] button:focus-visible {
+    border-color: #7AAFFF;
+}
+@media (prefers-reduced-motion: reduce) {
+    .header-container::before { animation: none; }
 }
 
 /* ---- Chat messages ---- */
@@ -124,6 +254,7 @@ html, body, [class*="css"] {
     margin-top: 0.4rem;
     line-height: 1.5;
 }
+.source-amount { color: #dceaff; font-weight: 700; }
 .source-title {
     color: rgba(250,250,250,0.92);
     font-size: 0.88rem;
@@ -196,6 +327,21 @@ if "chat_history" not in st.session_state:
 if "conversation_id" not in st.session_state:
     st.session_state.conversation_id = uuid.uuid4().hex
 
+if "agent_recovery" not in st.session_state:
+    st.session_state.agent_recovery = False
+
+if "agent_recovery_started_at" not in st.session_state:
+    st.session_state.agent_recovery_started_at = None
+
+if "agent_recovery_slow_poll" not in st.session_state:
+    st.session_state.agent_recovery_slow_poll = False
+
+if "agent_error" not in st.session_state:
+    st.session_state.agent_error = None
+
+if "suggestions_dismissed" not in st.session_state:
+    st.session_state.suggestions_dismissed = False
+
 
 # ---------------------------------------------------------------------------
 # Sidebar — pipeline controls + status
@@ -227,12 +373,10 @@ with st.sidebar:
             chat_runtime = "demo" if demo_mode else "pipeline"
         previous_runtime = st.session_state.get("api_runtime")
         if previous_runtime is not None and previous_runtime != chat_runtime:
-            st.session_state.messages.clear()
-            st.session_state.chat_history.clear()
-            st.session_state.conversation_id = uuid.uuid4().hex
+            _reset_chat_session()
         st.session_state.api_runtime = chat_runtime
         st.caption(f"Runtime: {chat_runtime}")
-        mode_text = "Demo" if demo_mode else "Full RAG"
+        ready_text = "Ready (Demo)" if demo_mode else "Ready"
 
         ready_response = requests.get(
             f"{API_BASE}/ready",
@@ -242,7 +386,7 @@ with st.sidebar:
         if ready_response.ok:
             status = "ok"
             st.markdown(
-                f'<span class="status-dot status-ok"></span> Ready (Mode: {mode_text})',
+                f'<span class="status-dot status-ok"></span> {ready_text}',
                 unsafe_allow_html=True,
             )
             st.caption(f"Provider: {provider} | Model: {model}")
@@ -266,68 +410,55 @@ with st.sidebar:
             unsafe_allow_html=True,
         )
         st.caption(f"Cannot reach {API_BASE}")
-    st.markdown("---")
-    st.markdown(
-        '<div class="sidebar-section-title">Pipeline Configuration</div>',
-        unsafe_allow_html=True,
-    )
-
-    decompose = st.toggle(
-        "Query Decomposition",
-        value=True,
-        help="Split the question into multiple sub-queries",
-    )
-    hybrid = st.toggle("Hybrid Search", value=True, help="Vector + BM25 keyword search")
-    expand = st.toggle(
-        "Context Expansion",
-        value=True,
-        help="Expand child content (Clause/Point) for Articles",
-    )
-
-    aggregate = st.selectbox(
-        "Aggregation",
-        ["rrf", "mean_score", "max"],
-        index=0,
-        help="Result aggregation strategy",
-    )
-
-    labels = st.multiselect(
-        "Node Labels",
-        ["Article", "Clause", "Point"],
-        default=["Article", "Clause", "Point"],
-        help="Node types to search",
-    )
-
-    st.markdown(
-        '<div class="sidebar-section-title">Retrieval Tuning</div>',
-        unsafe_allow_html=True,
-    )
-
-    fetch_k = st.slider("Fetch K (candidates per search)", 5, 100, 30, step=5)
-    rerank_top = st.slider(
-        "Rerank Pool",
-        5,
-        50,
-        30,
-        step=5,
-        help="Number of candidates to rerank via cross-encoder",
-    )
-    top_k = st.slider(
-        "Top K (final results)",
-        1,
-        20,
-        5,
-        help="Number of final results used for answer generation",
-    )
-    max_history = st.slider(
-        "Max History (turns)", 1, 30, 10, help="Maximum conversation turns to keep"
-    )
+    with st.expander("Cài đặt nâng cao"):
+        decompose = st.toggle(
+            "Query Decomposition",
+            value=True,
+            help="Split the question into multiple sub-queries",
+        )
+        hybrid = st.toggle(
+            "Hybrid Search", value=True, help="Vector + BM25 keyword search"
+        )
+        expand = st.toggle(
+            "Context Expansion",
+            value=True,
+            help="Expand child content (Clause/Point) for Articles",
+        )
+        aggregate = st.selectbox(
+            "Aggregation",
+            ["rrf", "mean_score", "max"],
+            index=0,
+            help="Result aggregation strategy",
+        )
+        labels = st.multiselect(
+            "Node Labels",
+            ["Article", "Clause", "Point"],
+            default=["Article", "Clause", "Point"],
+            help="Node types to search",
+        )
+        fetch_k = st.slider("Fetch K (candidates per search)", 5, 100, 30, step=5)
+        rerank_top = st.slider(
+            "Rerank Pool",
+            5,
+            50,
+            30,
+            step=5,
+            help="Number of candidates to rerank via cross-encoder",
+        )
+        top_k = st.slider(
+            "Top K (final results)",
+            1,
+            20,
+            5,
+            help="Number of final results used for answer generation",
+        )
+        max_history = st.slider(
+            "Max History (turns)", 1, 30, 10, help="Maximum conversation turns to keep"
+        )
 
     st.markdown("---")
     if st.button("✕  Xóa cuộc trò chuyện", use_container_width=True, type="secondary"):
-        st.session_state.messages.clear()
-        st.session_state.chat_history.clear()
-        st.session_state.conversation_id = uuid.uuid4().hex
+        _reset_chat_session()
         st.rerun()
 
 
@@ -348,9 +479,10 @@ def render_source_card(source: dict) -> None:
     )
     effective = esc(source.get("effective_date") or "Không rõ")
     status_text = esc(source.get("status") or "Không rõ")
-    snippet = str(source.get("context_snippet") or "")
-    snippet = snippet[:300] + ("…" if len(snippet) > 300 else "")
-    snippet_html = esc(snippet).replace("\n", "<br>")
+    excerpt = source.get("evidence_excerpt") or source.get("context_snippet")
+    snippet_html = FINE_AMOUNT.sub(
+        r'<mark class="source-amount">\g<0></mark>', esc(excerpt)
+    ).replace("\n", "<br>")
     amendments = source.get("amended_by") or []
     amendment_html = ""
     if amendments:
@@ -404,8 +536,67 @@ def render_timings(timings: dict[str, float]) -> None:
     st.markdown(f'<div class="timing-bar">{chips}</div>', unsafe_allow_html=True)
 
 
+def cites_source(section: str, source: dict) -> bool:
+    """Match a complete citation before placing its source beside an answer section."""
+    document = source.get("document_number") or source["uid"].split("::", 1)[0]
+    reference = (
+        source.get("uid_formatted", "").removesuffix(document).strip().casefold()
+    )
+    reference = re.sub(r" (?:nghị định|luật|thông tư)(?: số)?$", "", reference)
+    if not reference or not document:
+        return False
+
+    section = " ".join(section.replace("*", "").replace(",", " ").casefold().split())
+    references = re.findall(
+        r"(?<!\w)((?:điểm \w+ )?(?:khoản \w+ )?điều \w+) "
+        rf"(?:(?:nghị định|luật|thông tư) )?(?:số )?"
+        rf"{re.escape(document.casefold())}(?![\w/-])",
+        section,
+    )
+    return reference in references
+
+
+def render_assistant_message(message: dict) -> None:
+    sources = {source["uid"]: source for source in message.get("sources", [])}
+    answer = message["content"]
+    for section in ANSWER_SECTION.split(answer) if sources else [answer]:
+        if not section.strip():
+            continue
+        st.markdown(section)
+        if FINE_AMOUNT.search(section):
+            for uid, source in list(sources.items()):
+                if cites_source(section, source):
+                    with st.expander(f"Xem căn cứ · {source['uid_formatted']}"):
+                        render_source_card(source)
+                    del sources[uid]
+
+    if sources:
+        with st.expander(f"Nguồn tham khảo ({len(sources)})"):
+            for source in sources.values():
+                render_source_card(source)
+
+    rewritten = message.get("rewritten_query")
+    sub_queries = message.get("sub_queries") or []
+    cypher = message.get("cypher_query")
+    timings = message.get("timings")
+    if rewritten or len(sub_queries) > 1 or cypher or timings:
+        with st.expander("Chi tiết pipeline"):
+            if rewritten:
+                st.caption("Truy vấn đã chuẩn hóa")
+                st.text(rewritten)
+            if len(sub_queries) > 1:
+                st.caption("Truy vấn con")
+                for index, query in enumerate(sub_queries, 1):
+                    st.text(f"{index}. {query}")
+            if cypher:
+                st.code(cypher, language="cypher")
+            if timings:
+                render_timings(timings)
+
+
 def render_agent_message(message: dict) -> None:
-    st.markdown(message["content"])
+    content = message["content"]
+    st.markdown(content)
     status = message.get("status")
     if status:
         st.caption(f"Trạng thái: {status}")
@@ -488,7 +679,6 @@ st.markdown(
     """
 <div class="header-container">
     <p class="header-title">Hỏi đáp và tư vấn về luật Giao thông</p>
-    <p class="header-subtitle">Nhập môn ngôn ngữ học thống kê và ứng dụng</p>
 </div>
 """,
     unsafe_allow_html=True,
@@ -499,11 +689,33 @@ if os.getenv("LEGALQA_DEMO", "").strip().lower() in {"1", "true", "yes", "on"}:
 else:
     st.info("Hỏi đáp qua API riêng. Xem chế độ và trạng thái kết nối ở thanh bên.")
 
-if status != "ok":
+recovery_active = bool(st.session_state.get("agent_recovery"))
+
+if status != "ok" and not recovery_active:
     st.warning(
-        "⚠️ Lỗi kết nối hoặc API chưa sẵn sàng. Bạn vẫn có thể nhập câu hỏi nhưng hệ thống có thể không phản hồi.",
+        "API chưa sẵn sàng. Mở thanh bên để kiểm tra kết nối.",
         icon="⚠️",
     )
+
+suggested_prompt = None
+suggestions = None
+if (
+    not st.session_state.messages
+    and not st.session_state.get("suggestions_dismissed")
+    and not recovery_active
+):
+    suggestions = st.empty()
+    with suggestions.container():
+        st.markdown("#### Bạn muốn tra cứu gì?")
+        columns = st.columns(len(SUGGESTED_QUESTIONS))
+        for index, (column, question) in enumerate(zip(columns, SUGGESTED_QUESTIONS)):
+            if column.button(
+                question,
+                key=f"suggested_question_{index}",
+                use_container_width=True,
+                disabled=status != "ok" or recovery_active,
+            ):
+                suggested_prompt = question
 
 
 # ---------------------------------------------------------------------------
@@ -512,48 +724,39 @@ if status != "ok":
 
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-
-        if msg["role"] == "assistant" and msg.get("rewritten_query"):
-            st.caption(f"Rewritten query: _{msg['rewritten_query']}_")
-
-        if msg["role"] == "assistant" and len(msg.get("sub_queries", [])) > 1:
-            with st.expander("Sub-queries", expanded=False):
-                for i, sub_query in enumerate(msg["sub_queries"], 1):
-                    st.text(f"  {i}. {sub_query}")
-
-        # Show sources if available
-        if msg["role"] == "assistant" and msg.get("sources"):
-            with st.expander(
-                f"Sources ({len(msg['sources'])} results)", expanded=False
-            ):
-                for src in msg["sources"]:
-                    render_source_card(src)
-
-        # Show cypher query if available
-        if msg["role"] == "assistant" and msg.get("cypher_query"):
-            with st.expander("Cypher Query", expanded=False):
-                st.code(msg["cypher_query"], language="cypher")
-
-        # Show timings if available
-        if msg["role"] == "assistant" and msg.get("timings"):
-            render_timings(msg["timings"])
+        if msg["role"] == "assistant":
+            if msg.get("strategy") == "agent":
+                render_agent_message(msg)
+            else:
+                render_assistant_message(msg)
+        else:
+            st.markdown(msg["content"])
 
 
 # ---------------------------------------------------------------------------
 # Chat input
 # ---------------------------------------------------------------------------
 
-if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
+typed_prompt = st.chat_input(
+    "Đặt câu hỏi...", disabled=status != "ok" or recovery_active
+)
+prompt = None if recovery_active else (typed_prompt or suggested_prompt)
+if prompt:
+    st.session_state.agent_error = None
+    st.session_state.suggestions_dismissed = True
+    if suggestions is not None:
+        suggestions.empty()
     # Show user message
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
+    agent_runtime = chat_runtime == "agent"
+
     # Call API
-    with st.chat_message("assistant"):
-        with st.spinner("Analyzing and searching…"):
-            try:
+    try:
+        with st.chat_message("assistant"):
+            with st.spinner("Analyzing and searching…"):
                 recent_history = st.session_state.chat_history[-40:]
                 if chat_runtime == "agent":
                     payload = {
@@ -581,63 +784,53 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
                     timeout=CHAT_TIMEOUT_SECONDS,
                 )
                 if not resp.ok:
-                    try:
-                        detail = resp.json().get("detail", resp.text)
-                    except ValueError:
-                        detail = resp.text
-                    raise RuntimeError(f"API returned {resp.status_code}: {detail}")
-                data = resp.json()
+                    raise _safe_http_error(
+                        resp.status_code, agent_runtime=agent_runtime
+                    )
+                try:
+                    data = resp.json()
+                except ValueError:
+                    raise _ChatTurnError(
+                        AGENT_INVALID_RESPONSE_MESSAGE
+                        if chat_runtime == "agent"
+                        else GENERIC_ERROR_MESSAGE
+                    ) from None
+                if not isinstance(data, dict):
+                    raise _ChatTurnError(
+                        AGENT_INVALID_RESPONSE_MESSAGE
+                        if chat_runtime == "agent"
+                        else GENERIC_ERROR_MESSAGE
+                    )
                 answer = str(data.get("answer") or "").strip()
                 if not answer:
-                    raise RuntimeError("API returned an empty answer")
-                sources = data.get("sources", [])
-                timings = data.get("timings", {})
-                rewritten = data.get("rewritten_query")
-                sub_queries = data.get("sub_queries", [])
-                cypher_query = data.get("cypher_query")
-
-                # Show rewritten query if different
-                if rewritten:
-                    st.caption(f"Rewritten query: _{rewritten}_")
-
-                # Show sub-queries
-                if sub_queries and len(sub_queries) > 1:
-                    with st.expander("Sub-queries", expanded=False):
-                        for i, sq in enumerate(sub_queries, 1):
-                            st.text(f"  {i}. {sq}")
-
-                # Show cypher query
-                if cypher_query:
-                    with st.expander("Cypher Query", expanded=False):
-                        st.code(cypher_query, language="cypher")
-
-                # Show answer
-                st.markdown(answer)
-
-                # Show sources
-                if sources:
-                    with st.expander(
-                        f"Nguồn tham khảo ({len(sources)} kết quả)", expanded=False
-                    ):
-                        for src in sources:
-                            render_source_card(src)
-
-                # Show timings
-                if timings:
-                    render_timings(timings)
-
-                # Save to session state
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant",
-                        "content": answer,
-                        "sources": sources,
-                        "timings": timings,
-                        "cypher_query": cypher_query,
-                        "rewritten_query": rewritten,
-                        "sub_queries": sub_queries,
-                    }
+                    raise _ChatTurnError(EMPTY_ANSWER_MESSAGE)
+                message = {
+                    "role": "assistant",
+                    "content": answer,
+                    "sources": data.get("sources", []),
+                    "timings": data.get("timings", {}),
+                    "cypher_query": data.get("cypher_query"),
+                    "rewritten_query": data.get("rewritten_query"),
+                    "sub_queries": data.get("sub_queries", []),
+                }
+                is_agent_response = (
+                    data.get("strategy") == "agent" or chat_runtime == "agent"
                 )
+                if is_agent_response:
+                    message.update(
+                        {
+                            "strategy": data.get("strategy") or "agent",
+                            "status": data.get("status"),
+                            "claims": data.get("claims") or [],
+                            "trace": data.get("trace") or [],
+                            "stop_reason": data.get("stop_reason"),
+                            "missing": data.get("missing") or [],
+                        }
+                    )
+                    render_agent_message(message)
+                else:
+                    render_assistant_message(message)
+                st.session_state.messages.append(message)
 
                 # Update chat_history for next request
                 st.session_state.chat_history.append(
@@ -647,21 +840,74 @@ if prompt := st.chat_input("Đặt câu hỏi...", disabled=status != "ok"):
                     {"role": "assistant", "content": answer}
                 )
 
-            except requests.exceptions.ConnectionError:
-                error_msg = f"Cannot connect to the API server at `{API_BASE}`. Please make sure the server is running."
-                st.error(error_msg)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": error_msg}
-                )
-            except requests.exceptions.Timeout:
-                error_msg = "Request timeout — the server took too long to respond."
-                st.error(error_msg)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": error_msg}
-                )
-            except Exception as e:
-                error_msg = f"Error: {e}"
-                st.error(error_msg)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": error_msg}
-                )
+    except requests.exceptions.ConnectionError:
+        _record_failed_turn(
+            prompt,
+            _ChatTurnError(
+                f"Cannot connect to the API server at `{API_BASE}`. "
+                "Please make sure the server is running.",
+                recover=agent_runtime,
+            ),
+            agent_runtime=agent_runtime,
+        )
+    except requests.exceptions.Timeout:
+        _record_failed_turn(
+            prompt,
+            _ChatTurnError(
+                "Request timeout — the server took too long to respond.",
+                recover=agent_runtime,
+            ),
+            agent_runtime=agent_runtime,
+        )
+    except _ChatTurnError as exc:
+        _record_failed_turn(prompt, exc, agent_runtime=agent_runtime)
+    except Exception:
+        _record_failed_turn(
+            prompt,
+            _ChatTurnError(GENERIC_ERROR_MESSAGE),
+            agent_runtime=agent_runtime,
+        )
+
+if st.session_state.get("agent_error"):
+    st.error(st.session_state.agent_error)
+
+if st.session_state.get("agent_recovery"):
+    recovery_started_at = st.session_state.get("agent_recovery_started_at")
+    if not isinstance(recovery_started_at, (int, float)):
+        recovery_started_at = time.monotonic()
+        st.session_state.agent_recovery_started_at = recovery_started_at
+    recovery_elapsed = time.monotonic() - float(recovery_started_at)
+    if recovery_elapsed >= RECOVERY_SLOW_AFTER_SECONDS:
+        st.session_state.agent_recovery_slow_poll = True
+    poll_interval = (
+        RECOVERY_SLOW_POLL_SECONDS
+        if recovery_elapsed >= RECOVERY_SLOW_AFTER_SECONDS
+        or st.session_state.get("agent_recovery_slow_poll")
+        else RECOVERY_POLL_SECONDS
+    )
+
+    @st.fragment(run_every=poll_interval)
+    def _poll_agent_readiness() -> None:
+        try:
+            ready_response = requests.get(f"{API_BASE}/ready", timeout=5)
+        except requests.RequestException:
+            ready_response = None
+        if ready_response is not None and ready_response.ok:
+            st.session_state.agent_recovery = False
+            st.session_state.agent_recovery_started_at = None
+            st.session_state.agent_recovery_slow_poll = False
+            st.rerun()
+            return
+        current_started_at = st.session_state.get("agent_recovery_started_at")
+        elapsed_now = (
+            time.monotonic() - float(current_started_at)
+            if isinstance(current_started_at, (int, float))
+            else 0.0
+        )
+        if elapsed_now >= RECOVERY_SLOW_AFTER_SECONDS and not st.session_state.get(
+            "agent_recovery_slow_poll"
+        ):
+            st.session_state.agent_recovery_slow_poll = True
+            st.rerun()
+
+    _poll_agent_readiness()

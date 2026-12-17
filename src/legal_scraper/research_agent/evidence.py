@@ -208,6 +208,15 @@ class VerificationFormatError(ValueError):
         super().__init__("Invalid verification response.")
 
 
+class UnsupportedVerdictError(ValueError):
+    """A supported-claim restriction received a non-supported verdict."""
+
+    code = "unsupported_verdict"
+
+    def __init__(self) -> None:
+        super().__init__("Only supported verdicts can restrict a claim.")
+
+
 @dataclass(frozen=True)
 class _ParsedUid:
     document: str
@@ -270,6 +279,40 @@ def parse_verification_response(
         verdict=cast(Verdict, verdict),
         evidence_ids=tuple(identifiers),
     )
+
+
+def restrict_supported_claim(claim: Claim, verdict: SemanticVerdict) -> Claim:
+    """Return a copy of *claim* citing only evidence confirmed as supported.
+
+    ``verdict`` must be a supported :class:`SemanticVerdict` whose confirmed
+    IDs form a non-empty, duplicate-free subset of ``claim.evidence_ids``.
+    Confirmed IDs keep the claim's original order. A non-supported verdict
+    raises :class:`UnsupportedVerdictError`; malformed verdict input raises
+    :class:`VerificationFormatError`. Neither falls back to the original IDs.
+    """
+
+    if not isinstance(verdict, SemanticVerdict):
+        raise VerificationFormatError()
+    if verdict.verdict != "supported":
+        raise UnsupportedVerdictError()
+    confirmed = verdict.evidence_ids
+    if not isinstance(confirmed, (tuple, list)):
+        raise VerificationFormatError()
+    if any(not isinstance(identifier, str) for identifier in confirmed):
+        raise VerificationFormatError()
+    if not confirmed:
+        raise VerificationFormatError()
+    if len(confirmed) != len(set(confirmed)):
+        raise VerificationFormatError()
+    if not set(confirmed) <= set(claim.evidence_ids):
+        raise VerificationFormatError()
+    confirmed_set = set(confirmed)
+    restricted_ids = [
+        evidence_id
+        for evidence_id in claim.evidence_ids
+        if evidence_id in confirmed_set
+    ]
+    return Claim.model_validate({**claim.model_dump(), "evidence_ids": restricted_ids})
 
 
 def validate_claims(
@@ -1245,10 +1288,12 @@ def _check_contradictions(
 __all__ = [
     "EvidenceSource",
     "SemanticVerdict",
+    "UnsupportedVerdictError",
     "ValidationIssue",
     "Verdict",
     "VerificationFormatError",
     "parse_verification_response",
+    "restrict_supported_claim",
     "temporal_snippets",
     "validate_claims",
 ]

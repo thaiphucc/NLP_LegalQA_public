@@ -7,6 +7,8 @@ so that bug fixes and feature additions only need to happen in one place.
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Dict, List, Optional, Tuple
@@ -289,6 +291,14 @@ def retrieve_and_build_context(
     result = RetrievalResult()
     timings: dict[str, float] = {}
 
+    # Use the wording indexed in the legal provisions for this colloquial phrase.
+    query = re.sub(
+        r"\bvượt\s+đèn\s+đỏ\b",
+        "không chấp hành hiệu lệnh của đèn tín hiệu giao thông",
+        query,
+        flags=re.IGNORECASE,
+    )
+
     # ── Step 1: Decompose → Search ──────────────────────────────────────
 
     if decompose:
@@ -314,7 +324,7 @@ def retrieve_and_build_context(
             :fetch_k
         ]
         timings["aggregation"] = round(perf_counter() - t, 3)
-        rerank_query = " ".join([sq["query"] for sq in sub_queries[:-1]])
+        rerank_query = query
     else:
         t = perf_counter()
         search_fn = embedder.hybrid_search if hybrid else embedder.search

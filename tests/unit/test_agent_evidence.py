@@ -12,9 +12,11 @@ from legal_scraper.research_agent.contracts import (
 )
 from legal_scraper.research_agent.evidence import (
     SemanticVerdict,
+    UnsupportedVerdictError,
     ValidationIssue,
     VerificationFormatError,
     parse_verification_response,
+    restrict_supported_claim,
     validate_claims,
 )
 
@@ -563,6 +565,73 @@ def test_verification_parser_accepts_strict_subset_verdicts() -> None:
 
     assert supported == SemanticVerdict(verdict="supported", evidence_ids=(EV_A,))
     assert insufficient == SemanticVerdict(verdict="insufficient", evidence_ids=())
+
+
+def test_restrict_supported_claim_keeps_confirmed_ids_in_claim_order() -> None:
+    claim = Claim(text="Điều 6 quy định nội dung.", evidence_ids=[EV_C, EV_A, EV_B])
+    verdict = SemanticVerdict(verdict="supported", evidence_ids=(EV_B, EV_C))
+
+    restricted = restrict_supported_claim(claim, verdict)
+
+    assert restricted == Claim(
+        text="Điều 6 quy định nội dung.",
+        evidence_ids=[EV_C, EV_B],
+    )
+
+
+def test_restrict_supported_claim_leaves_original_claim_unchanged() -> None:
+    claim = Claim(text="Điều 6 quy định nội dung.", evidence_ids=[EV_A, EV_B])
+    verdict = SemanticVerdict(verdict="supported", evidence_ids=(EV_B,))
+
+    restricted = restrict_supported_claim(claim, verdict)
+
+    assert restricted.evidence_ids == [EV_B]
+    assert claim == Claim(
+        text="Điều 6 quy định nội dung.",
+        evidence_ids=[EV_A, EV_B],
+    )
+
+
+@pytest.mark.parametrize(
+    "verdict_name",
+    ["contradicted", "insufficient", "SUPPORTED", "maybe", None],
+)
+def test_restrict_supported_claim_rejects_non_supported_verdict(
+    verdict_name: Any,
+) -> None:
+    claim = make_claim("Điều 6 quy định nội dung.", EV_A)
+    verdict = SemanticVerdict(verdict=verdict_name, evidence_ids=(EV_A,))
+
+    with pytest.raises(UnsupportedVerdictError):
+        restrict_supported_claim(claim, verdict)
+
+
+@pytest.mark.parametrize(
+    "confirmed_ids",
+    [
+        (),
+        (EV_A, EV_A),
+        (EV_C,),
+        (EV_A, 1),
+        EV_A,
+    ],
+)
+def test_restrict_supported_claim_rejects_invalid_confirmed_ids(
+    confirmed_ids: Any,
+) -> None:
+    claim = make_claim("Điều 6 quy định nội dung.", EV_A, EV_B)
+    verdict = SemanticVerdict(verdict="supported", evidence_ids=confirmed_ids)
+
+    with pytest.raises(VerificationFormatError):
+        restrict_supported_claim(claim, verdict)
+
+
+def test_restrict_supported_claim_rejects_non_verdict_input() -> None:
+    claim = make_claim("Điều 6 quy định nội dung.", EV_A)
+    malformed = {"verdict": "supported", "evidence_ids": (EV_A,)}
+
+    with pytest.raises(VerificationFormatError):
+        restrict_supported_claim(claim, malformed)  # type: ignore[arg-type]
 
 
 def test_each_amendment_target_mention_requires_matching_relation() -> None:

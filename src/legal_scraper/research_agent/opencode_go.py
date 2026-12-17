@@ -120,6 +120,7 @@ class ModelTurn:
     arguments: str | None
     input_tokens: int
     output_tokens: int
+    usage_reported: bool = True
 
     @property
     def content(self) -> str | None:
@@ -221,15 +222,17 @@ def _token_count(usage: dict[str, Any], key: str) -> int:
     return value
 
 
-def _usage_counts(payload: dict[str, Any]) -> tuple[int, int]:
+def _usage_counts(payload: dict[str, Any]) -> tuple[int, int, bool]:
     usage = payload.get("usage")
     if usage is None:
-        return 0, 0
+        return 0, 0, False
     if not isinstance(usage, dict):
         raise ProviderError("protocol_error")
-    return _token_count(usage, "prompt_tokens"), _token_count(
-        usage, "completion_tokens"
-    )
+    has_prompt = "prompt_tokens" in usage
+    has_completion = "completion_tokens" in usage
+    prompt_tokens = _token_count(usage, "prompt_tokens")
+    completion_tokens = _token_count(usage, "completion_tokens")
+    return prompt_tokens, completion_tokens, has_prompt and has_completion
 
 
 def _response_message(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -413,7 +416,7 @@ class OpenCodeGoProvider:
             raise ProviderError("network_error") from None
         payload = _decode_response(response)
         _, message = _response_message(payload)
-        input_tokens, output_tokens = _usage_counts(payload)
+        input_tokens, output_tokens, usage_reported = _usage_counts(payload)
         reasoning_content = _reasoning_content(message)
         content = message.get("content")
         if content is not None and not isinstance(content, str):
@@ -434,6 +437,7 @@ class OpenCodeGoProvider:
                 arguments=None,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                usage_reported=usage_reported,
             )
 
         calls = message.get("tool_calls")
@@ -483,6 +487,7 @@ class OpenCodeGoProvider:
             arguments=arguments,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            usage_reported=usage_reported,
         )
 
 

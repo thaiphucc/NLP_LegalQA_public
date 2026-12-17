@@ -4,10 +4,31 @@ import pytest
 from dotenv import load_dotenv
 from fastapi.testclient import TestClient
 
-from legal_scraper.config import ConfigurationError, RuntimeConfig
+from legal_scraper.config import ConfigurationError, Neo4jConfig, RuntimeConfig
 
 
 pytestmark = pytest.mark.integration
+
+
+def test_repealed_traffic_article_also_marks_its_points():
+    from legal_scraper.embedder import Neo4jEmbedder
+
+    load_dotenv()
+    try:
+        config = Neo4jConfig.from_env()
+    except ConfigurationError as exc:
+        pytest.skip(str(exc))
+
+    previous_rule = "100/2019/NĐ-CP::article::5::clause::5::point::a"
+    current_rule = "168/2024/NĐ-CP::article::6::clause::9::point::b"
+    embedder = Neo4jEmbedder(config.uri, config.user, config.password, config.database)
+    try:
+        repeals = embedder.fetch_abolished_uids([previous_rule, current_rule])
+    finally:
+        embedder.close()
+
+    assert "bãi bỏ" in repeals[previous_rule]
+    assert not repeals[current_rule]
 
 
 def test_full_rag_api_returns_real_sources():

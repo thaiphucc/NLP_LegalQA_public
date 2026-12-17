@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -128,13 +129,42 @@ def _all_visible_text(app) -> str:
 @pytest.fixture
 def agent_chat(monkeypatch):
     app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    import streamlit as st
+
     state = {
         "runtime": "agent",
         "chat_response": copy.deepcopy(AGENT_RESPONSE),
         "post_error": None,
+        "post_status": 200,
+        "post_detail": "provider raw error",
+        "ready_status": 200,
+        "ready_detail": "The research agent is temporarily unavailable.",
         "requests": [],
         "posts": [],
+        "fragment_intervals": [],
+        "rerun_calls": [],
     }
+
+    real_fragment = st.fragment
+    real_rerun = st.rerun
+
+    def spy_fragment(func=None, *, run_every=None, parallel=False):
+        if func is None:
+
+            def decorator(inner):
+                state["fragment_intervals"].append(run_every)
+                return real_fragment(run_every=run_every, parallel=parallel)(inner)
+
+            return decorator
+        state["fragment_intervals"].append(run_every)
+        return real_fragment(run_every=run_every, parallel=parallel)(func)
+
+    def spy_rerun(*args, **kwargs):
+        state["rerun_calls"].append(kwargs.get("scope", "app"))
+        return real_rerun(*args, **kwargs)
+
+    monkeypatch.setattr(st, "fragment", spy_fragment)
+    monkeypatch.setattr(st, "rerun", spy_rerun)
 
     def get(url, **kwargs):
         state["requests"].append(("GET", url, kwargs))
@@ -151,6 +181,10 @@ def agent_chat(monkeypatch):
                 }
             )
         if url.endswith("/ready"):
+            if state["ready_status"] != 200:
+                return _response(
+                    {"detail": state["ready_detail"]}, state["ready_status"]
+                )
             return _response(
                 {
                     "status": "ready",
@@ -166,6 +200,8 @@ def agent_chat(monkeypatch):
         state["posts"].append(copy.deepcopy(json))
         if state["post_error"] is not None:
             raise state["post_error"]
+        if state["post_status"] != 200:
+            return _response({"detail": state["post_detail"]}, state["post_status"])
         return _response(state["chat_response"])
 
     monkeypatch.setattr(requests, "get", get)
@@ -424,3 +460,193 @@ def test_page_switch_clears_conversation_id(agent_chat):
     assert not app.exception
     assert app.session_state["messages"] == []
     assert app.session_state["conversation_id"] != conversation_id
+
+
+def _ready_get_count(state) -> int:
+    return sum(
+        1
+        for method, url, _kwargs in state["requests"]
+        if method == "GET" and url.endswith("/ready")
+    )
+
+
+def test_agent_timeout_shows_one_error_preserves_history_and_excludes_failed_turn(
+    agent_chat,
+):
+    start, state = agent_chat
+    app = start()
+    conversation_id = app.session_state["conversation_id"]
+    app.chat_input[0].set_value("Câu hỏi đầu").run()
+    assert not app.exception
+    assert len(app.session_state["messages"]) == 2
+    assert len(app.session_state["chat_history"]) == 2
+
+    state["post_status"] = 504
+    state["post_detail"] = "SECRET_PROVIDER_BODY unit-opencode-key"
+    state["ready_status"] = 503
+    app.chat_input[0].set_value("Câu hỏi hỏng").run()
+
+    assert not app.exception
+    assert len(app.error) == 1
+    assert "timed out" in app.error[0].value.lower()
+    assert app.chat_input[0].disabled is True
+    assert app.session_state["conversation_id"] == conversation_id
+    assert [msg["content"] for msg in app.session_state["messages"]] == [
+        "Câu hỏi đầu",
+        AGENT_RESPONSE["answer"],
+    ]
+    assert len(app.session_state["chat_history"]) == 2
+    visible = _all_visible_text(app)
+    assert "SECRET_PROVIDER_BODY" not in visible
+    assert "unit-opencode-key" not in visible
+    assert len(state["posts"]) == 2
+
+
+def test_agent_temporary_503_recovers_without_replaying_failed_turn(agent_chat):
+    start, state = agent_chat
+    app = start()
+    conversation_id = app.session_state["conversation_id"]
+    state["post_status"] = 503
+    state["post_detail"] = "SECRET_PROVIDER_DETAIL unit-opencode-key"
+    state["ready_status"] = 503
+
+    app.chat_input[0].set_value("Câu hỏi tạm lỗi").run()
+
+    assert not app.exception
+    assert len(app.error) == 1
+    assert "temporarily unavailable" in app.error[0].value.lower()
+    visible = _all_visible_text(app)
+    assert "SECRET_PROVIDER_DETAIL" not in visible
+    assert "unit-opencode-key" not in visible
+    assert app.chat_input[0].disabled is True
+    assert app.session_state["conversation_id"] == conversation_id
+    assert app.session_state["messages"] == []
+    assert app.session_state["chat_history"] == []
+    assert len(state["posts"]) == 1
+
+    ready_before = _ready_get_count(state)
+    app.run()
+    assert not app.exception
+    assert app.chat_input[0].disabled is True
+    assert len(state["posts"]) == 1
+    assert _ready_get_count(state) > ready_before
+    assert len(app.error) == 1
+    assert "temporarily unavailable" in app.error[0].value.lower()
+
+    state["ready_status"] = 200
+    state["post_status"] = 200
+    app.run()
+    assert not app.exception
+    assert app.chat_input[0].disabled is False
+    assert app.session_state["messages"] == []
+    assert len(state["posts"]) == 1
+
+    app.chat_input[0].set_value("Câu hỏi B").run()
+    assert not app.exception
+    assert len(state["posts"]) == 2
+    assert state["posts"][1]["chat_history"] == []
+    assert app.session_state["conversation_id"] == conversation_id
+    assert len(app.session_state["messages"]) == 2
+
+
+def test_agent_recovery_polls_with_fragment_backoff_and_single_rerun(agent_chat):
+    start, state = agent_chat
+    app = start()
+    state["post_status"] = 504
+    state["ready_status"] = 503
+
+    app.chat_input[0].set_value("Câu A").run()
+
+    assert not app.exception
+    assert app.chat_input[0].disabled is True
+    assert len(state["posts"]) == 1
+    assert state["fragment_intervals"]
+    assert state["fragment_intervals"][-1] == 2
+
+    reruns_before_poll = len(state["rerun_calls"])
+    ready_before = _ready_get_count(state)
+    app.run()
+
+    assert not app.exception
+    assert len(state["posts"]) == 1
+    assert _ready_get_count(state) > ready_before
+    assert app.chat_input[0].disabled is True
+    assert len(app.error) == 1
+    assert state["fragment_intervals"][-1] == 2
+    assert len(state["rerun_calls"]) == reruns_before_poll
+
+    app.session_state["agent_recovery_started_at"] = time.monotonic() - 31.0
+    app.run()
+
+    assert not app.exception
+    assert len(state["posts"]) == 1
+    assert app.chat_input[0].disabled is True
+    assert state["fragment_intervals"][-1] == 15
+    assert any(interval == 15 for interval in state["fragment_intervals"])
+
+    state["ready_status"] = 200
+    reruns_before_ready = len(state["rerun_calls"])
+    ready_before_ready = _ready_get_count(state)
+    app.run()
+
+    assert not app.exception
+    assert app.chat_input[0].disabled is False
+    assert app.session_state["agent_recovery"] is False
+    assert len(state["rerun_calls"]) == reruns_before_ready + 1
+    assert _ready_get_count(state) > ready_before_ready
+    assert len(state["posts"]) == 1
+    fragment_count_after_ready = len(state["fragment_intervals"])
+
+    app.run()
+    assert len(state["posts"]) == 1
+    assert len(state["fragment_intervals"]) == fragment_count_after_ready
+
+
+@pytest.mark.parametrize("status_code", [429, 502])
+def test_agent_provider_errors_use_fixed_safe_messages(agent_chat, status_code):
+    start, state = agent_chat
+    app = start()
+    state["post_status"] = status_code
+    state["post_detail"] = "SECRET_PROVIDER_ERROR unit-opencode-key"
+
+    app.chat_input[0].set_value("Câu hỏi").run()
+
+    assert not app.exception
+    assert len(app.error) == 1
+    visible = _all_visible_text(app)
+    assert "SECRET_PROVIDER_ERROR" not in visible
+    assert "unit-opencode-key" not in visible
+    assert app.session_state["messages"] == []
+    assert app.session_state["chat_history"] == []
+    assert len(state["posts"]) == 1
+    assert app.chat_input[0].disabled is False
+
+
+def test_pipeline_503_preserves_prior_behavior_without_agent_recovery(agent_chat):
+    start, state = agent_chat
+    state["runtime"] = "pipeline"
+    state["post_status"] = 503
+    state["post_detail"] = "SECRET_PIPELINE_DETAIL unit-opencode-key"
+    app = start()
+    conversation_id = app.session_state["conversation_id"]
+
+    app.chat_input[0].set_value("Câu hỏi pipeline").run()
+
+    assert not app.exception
+    assert len(app.error) == 1
+    error_text = app.error[0].value
+    assert "research agent" not in error_text.lower()
+    assert "SECRET_PIPELINE_DETAIL" not in error_text
+    assert "unit-opencode-key" not in error_text
+    messages = app.session_state["messages"]
+    assert len(messages) == 2
+    assert messages[0] == {"role": "user", "content": "Câu hỏi pipeline"}
+    assert messages[1] == {"role": "assistant", "content": error_text}
+    assert app.session_state["chat_history"] == []
+    assert app.session_state["conversation_id"] == conversation_id
+    assert app.session_state["agent_recovery"] is False
+    assert app.session_state["agent_error"] is None
+    assert app.chat_input[0].disabled is False
+    assert state["fragment_intervals"] == []
+    assert len(state["posts"]) == 1
+    assert set(state["posts"][0]) != {"query", "chat_history", "conversation_id"}

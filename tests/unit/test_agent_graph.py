@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +25,7 @@ from legal_scraper.research_agent.graph_tools import (
     GraphToolbox,
     GraphUnavailableError,
 )
+from legal_scraper.research_agent.metrics import RunMetrics
 
 RUN_ID = "deadbeef"
 OTHER_RUN_ID = "cafebabe"
@@ -87,6 +89,17 @@ class FakeDriver:
         return FakeSession(self, self.handler)
 
 
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, milliseconds: float) -> None:
+        self.now += milliseconds / 1000
+
+
 class FakeEmbedder:
     def __init__(self, driver: FakeDriver | None = None) -> None:
         self.driver = driver or FakeDriver()
@@ -96,6 +109,8 @@ class FakeEmbedder:
         self.nodes: dict[tuple[str, str], dict[str, Any]] = {}
         self.hierarchy: dict[str, str] = {}
         self.search_error: BaseException | None = None
+        self.fetch_nodes_error: BaseException | None = None
+        self.fetch_hierarchy_error: BaseException | None = None
         self.fetch_uids: list[list[str]] = []
 
     def _get_driver(self) -> FakeDriver:
@@ -123,9 +138,13 @@ class FakeEmbedder:
         self, uids: list[str], labels: list[str]
     ) -> dict[tuple[str, str], dict[str, Any]]:
         self.fetch_uids.append(list(uids))
+        if self.fetch_nodes_error is not None:
+            raise self.fetch_nodes_error
         return dict(self.nodes)
 
     def fetch_node_hierarchy(self, uids: list[str]) -> dict[str, str]:
+        if self.fetch_hierarchy_error is not None:
+            raise self.fetch_hierarchy_error
         return dict(self.hierarchy)
 
     def retrieve_and_build_context(self, *args: object, **kwargs: object) -> None:
@@ -136,11 +155,14 @@ class FakeReranker:
     def __init__(self, ranking: list[tuple[int, float]]) -> None:
         self.ranking = ranking
         self.calls: list[tuple[str, list[str], int]] = []
+        self.error: BaseException | None = None
 
     def rerank(
         self, query: str, documents: list[str], top_k: int
     ) -> list[tuple[int, float]]:
         self.calls.append((query, documents, top_k))
+        if self.error is not None:
+            raise self.error
         return list(self.ranking)
 
 
@@ -149,6 +171,7 @@ def graph_tool(
     embedder: FakeEmbedder | None = None,
     reranker: FakeReranker | None = None,
     run_id: str = RUN_ID,
+    metrics: RunMetrics | None = None,
     **limits: int,
 ) -> tuple[GraphToolbox, FakeEmbedder, FakeDriver]:
     embedder = embedder or FakeEmbedder()
@@ -156,6 +179,7 @@ def graph_tool(
         embedder,  # type: ignore[arg-type]
         reranker,  # type: ignore[arg-type]
         run_id=run_id,
+        metrics=metrics,
         **limits,
     )
     return toolbox, embedder, embedder.driver
@@ -576,7 +600,8 @@ def test_article_read_bounds_descendants_and_reports_truncation() -> None:
         if "MATCH path = (document:Document)" in query:
             return [read_record(root)]
         if "descendant_path = (root:Article" in query:
-            assert params["query_limit"] == 2
+            assert "LIMIT" not in query
+            assert params == {"uid": ARTICLE_UID}
             return [
                 {"node": first_child, "relative_path": [root, first_child]},
                 {
@@ -932,3 +957,580 @@ def test_execute_rejects_terminal_actions() -> None:
     assert caught.value.code == "invalid_action"
     assert caught.value.retryable is False
     assert driver.queries == []
+
+
+class FailingMetrics:
+    def start(self, phase: str, *, tool: str | None = None) -> int:
+        return 7
+
+    def end(self, span_id: int, *, code: str, **fields: object) -> None:
+        raise RuntimeError("metrics backend failed")
+
+
+class TimedEmbedder(FakeEmbedder):
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__()
+        self.clock = clock
+
+    def _search(
+        self, mode: str, labels: list[str], query: str, k: int
+    ) -> list[SearchResult]:
+        self.clock.advance(10)
+        return super()._search(mode, labels, query, k)
+
+    def fetch_nodes(
+        self, uids: list[str], labels: list[str]
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        self.clock.advance(20)
+        return super().fetch_nodes(uids, labels)
+
+    def fetch_node_hierarchy(self, uids: list[str]) -> dict[str, str]:
+        self.clock.advance(30)
+        return super().fetch_node_hierarchy(uids)
+
+
+class TimedReranker(FakeReranker):
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__([(0, 1.0)])
+        self.clock = clock
+
+    def rerank(
+        self, query: str, documents: list[str], top_k: int
+    ) -> list[tuple[int, float]]:
+        self.clock.advance(40)
+        return super().rerank(query, documents, top_k)
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "keyword"])
+def test_search_metrics_record_selected_search_phase_and_rank_subphases(
+    mode: str,
+) -> None:
+    other_mode = "keyword" if mode == "hybrid" else "hybrid"
+    reranker = FakeReranker([(0, 1.5)])
+    metrics = RunMetrics(clock=FakeClock(), request_id="req_graph_test")
+    toolbox, embedder, _ = graph_tool(reranker=reranker, metrics=metrics)
+    embedder.search_results = [SearchResult(ARTICLE_UID, "Article", 0.75)]
+    embedder.nodes = {
+        (ARTICLE_UID, "Article"): {"content": "Nội dung Điều 6.", "title": None}
+    }
+    embedder.hierarchy = {ARTICLE_UID: "Ngữ cảnh Điều 6"}
+
+    observation = toolbox.search_provisions("Điều 6", mode, step=3)
+
+    assert observation.code == "ok"
+    snapshot = metrics.snapshot()
+    phases = snapshot["phases"]
+    assert phases["search"]["started"] == 0
+    assert phases[other_mode]["started"] == 0
+    for phase in (mode, "fetch_nodes", "hierarchy", "rerank"):
+        assert phases[phase]["started"] == 1
+        assert phases[phase]["completed"] == 1
+        assert phases[phase]["codes"] == {"ok": 1}
+    assert snapshot["tool_started"] == 0
+    assert snapshot["tool_completed"] == 0
+    event_pairs = [(event["event"], event["phase"]) for event in snapshot["events"]]
+    assert event_pairs == [
+        ("phase_start", mode),
+        ("phase_end", mode),
+        ("phase_start", "fetch_nodes"),
+        ("phase_end", "fetch_nodes"),
+        ("phase_start", "hierarchy"),
+        ("phase_end", "hierarchy"),
+        ("phase_start", "rerank"),
+        ("phase_end", "rerank"),
+    ]
+
+
+def test_search_without_reranker_skips_rerank_subphase() -> None:
+    metrics = RunMetrics(clock=FakeClock())
+    toolbox, embedder, _ = graph_tool(reranker=None, metrics=metrics)
+    embedder.search_results = [SearchResult(ARTICLE_UID, "Article", 0.75)]
+    embedder.nodes = {
+        (ARTICLE_UID, "Article"): {"content": "Nội dung Điều 6.", "title": None}
+    }
+
+    observation = toolbox.search_provisions("Điều 6")
+
+    assert observation.code == "ok"
+    assert observation.candidates[0].score == pytest.approx(0.75)
+    phases = metrics.snapshot()["phases"]
+    assert phases["hybrid"]["codes"] == {"ok": 1}
+    assert phases["fetch_nodes"]["codes"] == {"ok": 1}
+    assert phases["hierarchy"]["codes"] == {"ok": 1}
+    assert phases["rerank"]["started"] == 0
+    assert phases["rerank"]["completed"] == 0
+
+
+def test_empty_search_metrics_record_no_results_without_rank_subphases() -> None:
+    reranker = FakeReranker([])
+    metrics = RunMetrics(clock=FakeClock())
+    toolbox, embedder, _ = graph_tool(reranker=reranker, metrics=metrics)
+
+    observation = toolbox.search_provisions("không có kết quả")
+
+    assert observation.code == "no_results"
+    snapshot = metrics.snapshot()
+    phases = snapshot["phases"]
+    assert phases["hybrid"]["started"] == 1
+    assert phases["hybrid"]["completed"] == 1
+    assert phases["hybrid"]["codes"] == {"no_results": 1}
+    for phase in ("fetch_nodes", "hierarchy", "rerank"):
+        assert phases[phase]["started"] == 0
+        assert phases[phase]["completed"] == 0
+    assert snapshot["tool_started"] == 0
+    assert snapshot["tool_completed"] == 0
+
+
+def test_search_subphase_durations_match_wrapped_calls() -> None:
+    clock = FakeClock()
+    metrics = RunMetrics(clock=clock)
+    embedder = TimedEmbedder(clock)
+    embedder.search_results = [SearchResult(ARTICLE_UID, "Article", 0.75)]
+    embedder.nodes = {
+        (ARTICLE_UID, "Article"): {"content": "Nội dung Điều 6.", "title": None}
+    }
+    reranker = TimedReranker(clock)
+    toolbox = GraphToolbox(
+        embedder,  # type: ignore[arg-type]
+        reranker,  # type: ignore[arg-type]
+        run_id=RUN_ID,
+        metrics=metrics,
+    )
+
+    observation = toolbox.search_provisions("Điều 6", "hybrid")
+
+    assert observation.code == "ok"
+    phases = metrics.snapshot()["phases"]
+    assert phases["hybrid"]["total_ms"] == 10
+    assert phases["fetch_nodes"]["total_ms"] == 20
+    assert phases["hierarchy"]["total_ms"] == 30
+    assert phases["rerank"]["total_ms"] == 40
+
+
+@pytest.mark.parametrize(
+    ("mode", "error_kind", "expected_exception", "expected_code", "metric_code"),
+    [
+        (
+            "keyword",
+            "fulltext",
+            GraphToolError,
+            "fulltext_error",
+            "error",
+        ),
+        (
+            "keyword",
+            "unavailable",
+            GraphUnavailableError,
+            "graph_unavailable",
+            "graph_unavailable",
+        ),
+        (
+            "hybrid",
+            "unavailable",
+            GraphUnavailableError,
+            "graph_unavailable",
+            "graph_unavailable",
+        ),
+    ],
+)
+def test_search_failure_metrics_use_safe_codes_and_keep_exception(
+    mode: str,
+    error_kind: str,
+    expected_exception: type[Exception],
+    expected_code: str,
+    metric_code: str,
+) -> None:
+    secret_error = "backend password=do-not-expose"
+    secret_query = "raw query secret=do-not-expose"
+    if error_kind == "fulltext":
+        failure: BaseException = KeywordSearchError("Keyword search failed")
+        failure.__cause__ = RuntimeError(secret_error)
+    elif mode == "keyword":
+        failure = KeywordSearchError("Keyword search failed")
+        failure.__cause__ = ServiceUnavailable(secret_error)
+    else:
+        failure = ServiceUnavailable(secret_error)
+    metrics = RunMetrics(clock=FakeClock())
+    toolbox, embedder, _ = graph_tool(metrics=metrics)
+    embedder.search_error = failure
+
+    with pytest.raises(expected_exception) as caught:
+        toolbox.search_provisions(secret_query, mode)
+
+    assert isinstance(caught.value, GraphToolError)
+    assert caught.value.code == expected_code
+    assert caught.value.__cause__ is failure
+    snapshot = metrics.snapshot()
+    phases = snapshot["phases"]
+    assert phases[mode]["started"] == 1
+    assert phases[mode]["completed"] == 1
+    assert phases[mode]["codes"] == {metric_code: 1}
+    for phase in ("fetch_nodes", "hierarchy", "rerank"):
+        assert phases[phase]["started"] == 0
+    serialized = json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+    assert secret_error not in serialized
+    assert secret_query not in serialized
+
+
+def test_search_unexpected_failure_metrics_mark_error_and_preserve_same_exception() -> (
+    None
+):
+    failure = RuntimeError("unexpected backend failure")
+    metrics = RunMetrics(clock=FakeClock())
+    toolbox, embedder, _ = graph_tool(metrics=metrics)
+    embedder.search_error = failure
+
+    with pytest.raises(RuntimeError) as caught:
+        toolbox.search_provisions("truy vấn", "hybrid")
+
+    assert caught.value is failure
+    phases = metrics.snapshot()["phases"]
+    assert phases["hybrid"]["started"] == 1
+    assert phases["hybrid"]["completed"] == 1
+    assert phases["hybrid"]["codes"] == {"error": 1}
+    assert phases["fetch_nodes"]["started"] == 0
+
+
+@pytest.mark.parametrize("stage", ["fetch_nodes", "hierarchy", "rerank"])
+def test_rank_pool_failure_metrics_mark_only_active_phase_error(stage: str) -> None:
+    secret_error = "secret backend detail"
+    failure = OSError(secret_error)
+    metrics = RunMetrics(clock=FakeClock())
+    if stage == "rerank":
+        reranker = FakeReranker([(0, 1.0)])
+        reranker.error = failure
+        toolbox, embedder, _ = graph_tool(reranker=reranker, metrics=metrics)
+    else:
+        toolbox, embedder, _ = graph_tool(
+            reranker=FakeReranker([(0, 1.0)]), metrics=metrics
+        )
+    embedder.search_results = [SearchResult(ARTICLE_UID, "Article", 0.75)]
+    embedder.nodes = {
+        (ARTICLE_UID, "Article"): {"content": "Nội dung Điều 6.", "title": None}
+    }
+    if stage == "fetch_nodes":
+        embedder.fetch_nodes_error = failure
+    elif stage == "hierarchy":
+        embedder.fetch_hierarchy_error = failure
+
+    with pytest.raises(GraphUnavailableError) as caught:
+        toolbox.search_provisions("Điều 6", "hybrid")
+
+    assert caught.value.__cause__ is failure
+    snapshot = metrics.snapshot()
+    phases = snapshot["phases"]
+    assert phases["hybrid"]["codes"] == {"ok": 1}
+    assert phases["fetch_nodes"]["started"] == 1
+    if stage == "fetch_nodes":
+        assert phases["fetch_nodes"]["codes"] == {"error": 1}
+    else:
+        assert phases["fetch_nodes"]["codes"] == {"ok": 1}
+    assert phases["hierarchy"]["started"] == (0 if stage == "fetch_nodes" else 1)
+    if stage == "hierarchy":
+        assert phases["hierarchy"]["codes"] == {"error": 1}
+    elif stage == "rerank":
+        assert phases["hierarchy"]["codes"] == {"ok": 1}
+    assert phases["rerank"]["started"] == (1 if stage == "rerank" else 0)
+    if stage == "rerank":
+        assert phases["rerank"]["completed"] == 1
+        assert phases["rerank"]["codes"] == {"error": 1}
+    assert secret_error not in json.dumps(snapshot, ensure_ascii=False, allow_nan=False)
+
+
+def test_search_metrics_none_preserves_observation_and_graph_calls() -> None:
+    other_uid = "100/2019/NĐ-CP::article::7"
+    reranker = FakeReranker([(1, 8.5), (0, 2.25)])
+    toolbox, embedder, _ = graph_tool(reranker=reranker, metrics=None)
+    embedder.search_results = [
+        SearchResult(ARTICLE_UID, "Article", 0.9),
+        SearchResult(other_uid, "Article", 0.8),
+    ]
+    embedder.nodes = {
+        (ARTICLE_UID, "Article"): {"content": "Nội dung 6", "title": None},
+        (other_uid, "Article"): {"content": "Nội dung 7", "title": None},
+    }
+    embedder.hierarchy = {
+        ARTICLE_UID: "Ngữ cảnh Điều 6",
+        other_uid: "Ngữ cảnh Điều 7",
+    }
+
+    observation = toolbox.search_provisions("sửa đổi", "hybrid")
+
+    assert observation.code == "ok"
+    assert [candidate.uid for candidate in observation.candidates] == [
+        other_uid,
+        ARTICLE_UID,
+    ]
+    assert [candidate.score for candidate in observation.candidates] == [8.5, 2.25]
+    assert embedder.search_calls == [
+        ("hybrid", ["Article", "Clause", "Point"], "sửa đổi", 20)
+    ]
+    assert embedder.fetch_uids == [[ARTICLE_UID, other_uid]]
+    assert reranker.calls == [("sửa đổi", ["Ngữ cảnh Điều 6", "Ngữ cảnh Điều 7"], 2)]
+
+
+def test_metrics_failure_on_success_propagates_without_swallowing() -> None:
+    embedder = FakeEmbedder()
+    embedder.search_results = [SearchResult(ARTICLE_UID, "Article", 0.75)]
+    toolbox = GraphToolbox(
+        embedder,  # type: ignore[arg-type]
+        None,
+        run_id=RUN_ID,
+        metrics=FailingMetrics(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(RuntimeError, match="metrics backend failed"):
+        toolbox.search_provisions("Điều 6", "hybrid")
+
+
+def test_metrics_failure_during_graph_error_preserves_original_exception() -> None:
+    failure = RuntimeError("graph search failed")
+    embedder = FakeEmbedder()
+    embedder.search_error = failure
+    toolbox = GraphToolbox(
+        embedder,  # type: ignore[arg-type]
+        None,
+        run_id=RUN_ID,
+        metrics=FailingMetrics(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        toolbox.search_provisions("Điều 6", "hybrid")
+
+    assert caught.value is failure
+    assert any("metrics" in note for note in caught.value.__notes__)
+
+
+def test_repeated_and_overlapping_reads_reuse_stable_evidence_ids() -> None:
+    article = node(ARTICLE_UID, "Article", content="Điều 6 mở đầu.", title="Điều 6")
+    clause = node(CLAUSE_UID, "Clause", content="Khoản 1 nội dung.")
+    point = node(POINT_UID, "Point", content="Điểm a nội dung.")
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            uid = params["uid"]
+            if uid == ARTICLE_UID:
+                return [read_record(article)]
+            if uid == CLAUSE_UID:
+                return [read_record(clause, parents=[article])]
+            if uid == POINT_UID:
+                return [read_record(point, parents=[article, clause])]
+            return []
+        if "MATCH (node:Article" in query:
+            return [{"node": article}]
+        if "descendant_path = (root:Article" in query:
+            return [
+                {"node": clause, "relative_path": [article, clause]},
+                {"node": point, "relative_path": [article, clause, point]},
+            ]
+        if "descendant_path = (root:Clause" in query:
+            return [{"node": point, "relative_path": [clause, point]}]
+        return []
+
+    toolbox, _, _ = graph_tool(embedder=FakeEmbedder(FakeDriver(handler)))
+    located = toolbox.locate_provision("100/2019/NĐ-CP", "6")
+    first = toolbox.read_provision(located.candidates[0].candidate_id)
+    first_ids = {(item.uid, item.quote): item.evidence_id for item in first.evidence}
+    assert len(first_ids) == 3
+    assert len(set(first_ids.values())) == 3
+
+    clause_ref = next(
+        candidate.candidate_id
+        for candidate in first.candidates
+        if candidate.uid == CLAUSE_UID
+    )
+    second = toolbox.read_provision(clause_ref)
+    assert second.provision_uid == CLAUSE_UID
+    assert [item.uid for item in second.evidence] == [
+        ARTICLE_UID,
+        CLAUSE_UID,
+        POINT_UID,
+    ]
+    for item in second.evidence:
+        assert item.evidence_id == first_ids[(item.uid, item.quote)]
+
+    point_ref = next(
+        candidate.candidate_id
+        for candidate in first.candidates
+        if candidate.uid == POINT_UID
+    )
+    third = toolbox.read_provision(point_ref)
+    assert third.provision_uid == POINT_UID
+    assert [item.uid for item in third.evidence] == [
+        ARTICLE_UID,
+        CLAUSE_UID,
+        POINT_UID,
+    ]
+    for item in third.evidence:
+        assert item.evidence_id == first_ids[(item.uid, item.quote)]
+
+
+def test_identical_segments_at_different_positions_have_distinct_stable_ids() -> None:
+    repeated = "Điều khoản lặp."
+    article = node(ARTICLE_UID, "Article", content=f"{repeated}\n\n{repeated}")
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            return [read_record(article)]
+        if "MATCH (node:Article" in query:
+            return [{"node": article}]
+        return []
+
+    toolbox, _, _ = graph_tool(embedder=FakeEmbedder(FakeDriver(handler)))
+    located = toolbox.locate_provision("100/2019/NĐ-CP", "6")
+    first = toolbox.read_provision(located.candidates[0].candidate_id)
+
+    assert [item.uid for item in first.evidence] == [ARTICLE_UID, ARTICLE_UID]
+    assert [item.quote for item in first.evidence] == [repeated, repeated]
+    assert len({item.evidence_id for item in first.evidence}) == 2
+
+    second = toolbox.read_provision(located.candidates[0].candidate_id)
+    assert [item.evidence_id for item in second.evidence] == [
+        item.evidence_id for item in first.evidence
+    ]
+
+
+def test_article_descendants_follow_parent_path_and_per_parent_order() -> None:
+    clause2_uid = f"{ARTICLE_UID}::clause::2"
+    point_a1_uid = f"{CLAUSE_UID}::point::a"
+    point_b1_uid = f"{CLAUSE_UID}::point::b"
+    point_a2_uid = f"{clause2_uid}::point::a"
+
+    def ordered_node(
+        uid: str, label: str, order: int, *, content: str
+    ) -> dict[str, Any]:
+        item = node(uid, label, content=content)
+        item["order"] = order
+        return item
+
+    article = ordered_node(ARTICLE_UID, "Article", 1, content="Điều 6.")
+    clause1 = ordered_node(CLAUSE_UID, "Clause", 1, content="Khoản 1.")
+    clause2 = ordered_node(clause2_uid, "Clause", 2, content="Khoản 2.")
+    point_a1 = ordered_node(point_a1_uid, "Point", 1, content="Điểm a khoản 1.")
+    point_b1 = ordered_node(point_b1_uid, "Point", 2, content="Điểm b khoản 1.")
+    point_a2 = ordered_node(point_a2_uid, "Point", 1, content="Điểm a khoản 2.")
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            return [read_record(article)]
+        if "MATCH (node:Article" in query:
+            return [{"node": article}]
+        if "descendant_path = (root:Article" in query:
+            return [
+                {"node": point_a2, "relative_path": [article, clause2, point_a2]},
+                {"node": clause2, "relative_path": [article, clause2]},
+                {"node": point_b1, "relative_path": [article, clause1, point_b1]},
+                {"node": point_a1, "relative_path": [article, clause1, point_a1]},
+                {"node": clause1, "relative_path": [article, clause1]},
+            ]
+        return []
+
+    toolbox, _, _ = graph_tool(embedder=FakeEmbedder(FakeDriver(handler)))
+    located = toolbox.locate_provision("100/2019/NĐ-CP", "6")
+    observation = toolbox.read_provision(located.candidates[0].candidate_id)
+
+    assert observation.code == "ok"
+    assert [item.uid for item in observation.evidence] == [
+        ARTICLE_UID,
+        CLAUSE_UID,
+        point_a1_uid,
+        point_b1_uid,
+        clause2_uid,
+        point_a2_uid,
+    ]
+
+
+def test_descendant_order_uses_vietnamese_point_collation_and_numeric_clauses() -> None:
+    clause2_uid = f"{ARTICLE_UID}::clause::2"
+    clause10_uid = f"{ARTICLE_UID}::clause::10"
+    point_d_uid = f"{CLAUSE_UID}::point::d"
+    point_dd_uid = f"{CLAUSE_UID}::point::đ"
+    point_e_uid = f"{CLAUSE_UID}::point::e"
+
+    article = node(ARTICLE_UID, "Article", content="Điều 6.")
+    clause1 = node(CLAUSE_UID, "Clause", content="Khoản 1.")
+    clause2 = node(clause2_uid, "Clause", content="Khoản 2.")
+    clause10 = node(clause10_uid, "Clause", content="Khoản 10.")
+    point_d = node(point_d_uid, "Point", content="Điểm d.")
+    point_dd = node(point_dd_uid, "Point", content="Điểm đ.")
+    point_e = node(point_e_uid, "Point", content="Điểm e.")
+
+    records = [
+        {"node": clause10, "relative_path": [article, clause10]},
+        {"node": point_e, "relative_path": [article, clause1, point_e]},
+        {"node": point_d, "relative_path": [article, clause1, point_d]},
+        {"node": clause2, "relative_path": [article, clause2]},
+        {"node": point_dd, "relative_path": [article, clause1, point_dd]},
+        {"node": clause1, "relative_path": [article, clause1]},
+    ]
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            return [read_record(article)]
+        if "MATCH (node:Article" in query:
+            return [{"node": article}]
+        if "descendant_path = (root:Article" in query:
+            return records
+        return []
+
+    toolbox, _, _ = graph_tool(embedder=FakeEmbedder(FakeDriver(handler)))
+    located = toolbox.locate_provision("100/2019/NĐ-CP", "6")
+    observation = toolbox.read_provision(located.candidates[0].candidate_id)
+
+    assert [item.uid for item in observation.evidence] == [
+        ARTICLE_UID,
+        CLAUSE_UID,
+        point_d_uid,
+        point_dd_uid,
+        point_e_uid,
+        clause2_uid,
+        clause10_uid,
+    ]
+
+
+def test_descendant_order_happens_before_limit_and_truncation() -> None:
+    clause2_uid = f"{ARTICLE_UID}::clause::2"
+    point_a1_uid = f"{CLAUSE_UID}::point::a"
+    point_a2_uid = f"{clause2_uid}::point::a"
+
+    article = node(ARTICLE_UID, "Article", content="Điều 6.")
+    clause1 = node(CLAUSE_UID, "Clause", content="Khoản 1.")
+    clause2 = node(clause2_uid, "Clause", content="Khoản 2.")
+    point_a1 = node(point_a1_uid, "Point", content="Điểm a khoản 1.")
+    point_a2 = node(point_a2_uid, "Point", content="Điểm a khoản 2.")
+    unsorted_records = [
+        {"node": clause2, "relative_path": [article, clause2]},
+        {"node": point_a2, "relative_path": [article, clause2, point_a2]},
+        {"node": clause1, "relative_path": [article, clause1]},
+        {"node": point_a1, "relative_path": [article, clause1, point_a1]},
+    ]
+    descendant_queries: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "MATCH path = (document:Document)" in query:
+            return [read_record(article)]
+        if "MATCH (node:Article" in query:
+            return [{"node": article}]
+        if "descendant_path = (root:Article" in query:
+            descendant_queries.append((query, params))
+            if "LIMIT $query_limit" in query:
+                return unsorted_records[: int(params["query_limit"])]
+            return unsorted_records
+        return []
+
+    toolbox, _, _ = graph_tool(
+        embedder=FakeEmbedder(FakeDriver(handler)), max_read_nodes=3
+    )
+    located = toolbox.locate_provision("100/2019/NĐ-CP", "6")
+    observation = toolbox.read_provision(located.candidates[0].candidate_id)
+
+    assert observation.code == "read_truncated"
+    assert [item.uid for item in observation.evidence] == [
+        ARTICLE_UID,
+        CLAUSE_UID,
+        point_a1_uid,
+    ]
+    assert len(descendant_queries) == 1
+    query, params = descendant_queries[0]
+    assert "LIMIT" not in query
+    assert params == {"uid": ARTICLE_UID}

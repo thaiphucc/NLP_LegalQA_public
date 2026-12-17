@@ -171,7 +171,15 @@ class QueryRewriter:
                     "query": query,
                 }
             )
-            return rewritten.strip()
+            rewritten = rewritten.strip()
+            if (
+                len(rewritten.splitlines()) != 1
+                or len(rewritten) > max(240, len(query))
+                or rewritten.startswith(("#", "- ", "```"))
+            ):
+                print("[rewrite] Expected a single search query. Using original query.")
+                return query
+            return rewritten
         except Exception as e:
             print(f"[!] Rewrite failed: {e}. Using original query.")
             return query

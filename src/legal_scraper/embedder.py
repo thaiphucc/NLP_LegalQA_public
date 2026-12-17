@@ -685,7 +685,7 @@ class Neo4jEmbedder:
         return metadata
 
     def fetch_abolished_uids(self, uids: list[str]) -> dict[str, list[str]]:
-        """Check which UIDs have been abolished/replaced via AMENDS edges.
+        """Check whether a provision or its enclosing article or clause was repealed.
 
         Returns dict mapping uid -> list of amend_types (e.g., ['bãi bỏ']).
         UIDs with no such amendments return empty lists.
@@ -695,7 +695,8 @@ class Neo4jEmbedder:
         query = """
         UNWIND $uids AS target_uid
         MATCH (target) WHERE target.uid = target_uid
-        OPTIONAL MATCH ()-[r:AMENDS]->(target)
+        MATCH (ancestor)-[:HAS_CLAUSE|HAS_POINT*0..2]->(target)
+        OPTIONAL MATCH ()-[r:AMENDS]->(ancestor)
         WHERE r.type IN ['bãi bỏ', 'thay thế']
         RETURN target.uid AS uid, collect(DISTINCT r.type) AS amend_types
         """

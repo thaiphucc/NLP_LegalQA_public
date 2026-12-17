@@ -552,6 +552,7 @@ def test_complete_sends_auto_tool_choice_and_returns_usage() -> None:
     assert turn.action.query == "traffic fines"
     assert turn.arguments == '{"query":"traffic fines"}'
     assert (turn.input_tokens, turn.output_tokens) == (11, 7)
+    assert turn.usage_reported is True
     request = session.calls[0]
     assert request["method"] == "POST"
     assert request["url"] == OPENCODE_GO_CHAT_COMPLETIONS_URL
@@ -570,6 +571,73 @@ def test_complete_sends_auto_tool_choice_and_returns_usage() -> None:
     assert request["json"]["temperature"] == 0
     assert request["timeout"] == 4.5
     assert request["allow_redirects"] is False
+
+
+def test_missing_usage_is_not_zero() -> None:
+    missing_payload = completion_payload(calls=[native_call()])
+    missing_payload.pop("usage")
+    null_payload = completion_payload(calls=[native_call()])
+    null_payload["usage"] = None
+    zero_payload = completion_payload(calls=[native_call()])
+    zero_payload["usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
+    partial_payload = completion_payload(calls=[native_call()])
+    partial_payload["usage"] = {"prompt_tokens": 9}
+    session = FakeSession(
+        [
+            FakeResponse(payload=missing_payload),
+            FakeResponse(payload=null_payload),
+            FakeResponse(payload=zero_payload),
+            FakeResponse(payload=partial_payload),
+        ]
+    )
+    provider = make_provider(session)
+
+    missing_turn = complete(provider)
+    null_turn = complete(provider)
+    zero_turn = complete(provider)
+    partial_turn = complete(provider)
+
+    assert missing_turn.usage_reported is False
+    assert (missing_turn.input_tokens, missing_turn.output_tokens) == (0, 0)
+    assert null_turn.usage_reported is False
+    assert (null_turn.input_tokens, null_turn.output_tokens) == (0, 0)
+    assert zero_turn.usage_reported is True
+    assert (zero_turn.input_tokens, zero_turn.output_tokens) == (0, 0)
+    assert partial_turn.usage_reported is False
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"prompt_tokens": -1, "completion_tokens": 1},
+        {"prompt_tokens": 1, "completion_tokens": -1},
+        {"prompt_tokens": True, "completion_tokens": 1},
+        {"prompt_tokens": 1.5, "completion_tokens": 1},
+        {"prompt_tokens": "1", "completion_tokens": 1},
+        {"prompt_tokens": 1, "completion_tokens": False},
+        [],
+        "raw-usage",
+    ],
+    ids=[
+        "negative-prompt",
+        "negative-completion",
+        "bool-prompt",
+        "float-prompt",
+        "string-prompt",
+        "bool-completion",
+        "list-usage",
+        "string-usage",
+    ],
+)
+def test_invalid_usage_counts_are_protocol_errors(usage: object) -> None:
+    payload = completion_payload(calls=[native_call()])
+    payload["usage"] = usage
+    session = FakeSession([FakeResponse(payload=payload)])
+
+    with pytest.raises(ProviderError) as error:
+        complete(make_provider(session))
+
+    assert error.value.code == "protocol_error"
 
 
 def test_native_tool_turn_preserves_id_and_accepts_matching_tool_result() -> None:

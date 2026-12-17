@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
 
 from neo4j import READ_ACCESS
 from neo4j.exceptions import DriverError, Neo4jError, ServiceUnavailable, SessionExpired
@@ -30,10 +30,15 @@ from legal_scraper.research_agent.contracts import (
     ReadProvisionAction,
     SearchProvisionsAction,
 )
+from legal_scraper.research_agent.metrics import RunMetrics
 from legal_scraper.reranker import VietnameseReranker
 
 _RUN_ID_PATTERN = re.compile(r"[0-9a-f]{8}")
 _CANDIDATE_REF_PATTERN = re.compile(r"cand_[0-9a-f]{8}_[0-9]{1,4}")
+_VIETNAMESE_POINT_ORDER = "aăâbcdđeêghiklmnoôơpqrstuưvxy"
+_VIETNAMESE_POINT_RANK = {
+    letter: index for index, letter in enumerate(_VIETNAMESE_POINT_ORDER)
+}
 _PARAGRAPH_SPLIT = re.compile(r"(?:\r?\n[\t ]*){2,}")
 _PROVISION_LABELS = frozenset(RETRIEVAL_LABELS)
 _HIERARCHY_RELATIONSHIPS = (
@@ -44,6 +49,7 @@ _MAX_ANCESTOR_DEPTH = 2
 _EXCERPT_LENGTH = 600
 _OPERATIONAL_ERRORS = (ServiceUnavailable, SessionExpired, OSError)
 _GRAPH_ERRORS = (DriverError, Neo4jError, OSError)
+_T = TypeVar("_T")
 _ERROR_MESSAGES = {
     "graph_unavailable": "The legal graph is temporarily unavailable.",
     "fulltext_error": "The legal fulltext search index could not be queried.",
@@ -70,7 +76,6 @@ RETURN descendant {.*, node_labels: labels(descendant)} AS node,
        [path_node IN nodes(descendant_path) |
            path_node {.*, node_labels: labels(path_node)}] AS relative_path
 ORDER BY descendant.order, descendant.uid
-LIMIT $query_limit
 """
 _CLAUSE_DESCENDANTS_QUERY = """
 MATCH descendant_path = (root:Clause {uid: $uid})-[:HAS_POINT*1..1]->(descendant:Point)
@@ -78,7 +83,6 @@ RETURN descendant {.*, node_labels: labels(descendant)} AS node,
        [path_node IN nodes(descendant_path) |
            path_node {.*, node_labels: labels(path_node)}] AS relative_path
 ORDER BY descendant.order, descendant.uid
-LIMIT $query_limit
 """
 _INCOMING_AMENDMENTS_QUERY = """
 MATCH (target)
@@ -145,6 +149,7 @@ class GraphToolbox:
         reranker: VietnameseReranker | None,
         *,
         run_id: str,
+        metrics: RunMetrics | None = None,
         max_candidates: int = 8,
         fetch_k: int = 20,
         rerank_top: int = 16,
@@ -167,6 +172,7 @@ class GraphToolbox:
         self._embedder = embedder
         self._reranker = reranker
         self._run_id = run_id
+        self._metrics = metrics
         self._max_candidates = max_candidates
         self._fetch_k = fetch_k
         self._rerank_top = rerank_top
@@ -177,8 +183,55 @@ class GraphToolbox:
         self._candidates_by_ref: dict[str, Candidate] = {}
         self._candidate_refs_by_uid: dict[str, str] = {}
         self._evidence_by_id: dict[str, Evidence] = {}
+        self._evidence_key_to_id: dict[tuple[str, int, str], str] = {}
         self._observed_relations: list[AmendmentRelation] = []
         self._observed_relation_keys: set[tuple[str, ...]] = set()
+
+    def _start_metrics_phase(self, phase: str) -> int | None:
+        if self._metrics is None:
+            return None
+        return self._metrics.start(phase)
+
+    def _end_metrics_phase(
+        self,
+        span_id: int | None,
+        code: str,
+        *,
+        active_error: BaseException | None = None,
+    ) -> None:
+        if span_id is None or self._metrics is None:
+            return
+        try:
+            self._metrics.end(span_id, code=code)
+        except Exception as metrics_error:
+            if active_error is None:
+                raise
+            active_error.add_note(
+                "metrics recording failed during error handling: "
+                f"{type(metrics_error).__name__}"
+            )
+
+    def _timed_subphase(self, phase: str, operation: Callable[[], _T]) -> _T:
+        span_id = self._start_metrics_phase(phase)
+        if span_id is None:
+            return operation()
+        try:
+            result = operation()
+        except BaseException as exc:
+            self._end_metrics_phase(span_id, "error", active_error=exc)
+            raise
+        self._end_metrics_phase(span_id, "ok")
+        return result
+
+    @classmethod
+    def _search_error_code(cls, error: BaseException) -> str:
+        if isinstance(error, GraphToolError):
+            return "graph_unavailable" if error.code == "graph_unavailable" else "error"
+        if isinstance(error, KeywordSearchError):
+            return "graph_unavailable" if cls._has_operational_cause(error) else "error"
+        if isinstance(error, _GRAPH_ERRORS):
+            return "graph_unavailable"
+        return "error"
 
     @contextmanager
     def _translate_failures(self) -> Iterator[None]:
@@ -304,7 +357,15 @@ class GraphToolbox:
                 if action.mode == "hybrid"
                 else self._embedder.keyword_search
             )
-            results = search(list(RETRIEVAL_LABELS), action.query, k=self._fetch_k)
+            search_span = self._start_metrics_phase(action.mode)
+            try:
+                results = search(list(RETRIEVAL_LABELS), action.query, k=self._fetch_k)
+            except BaseException as exc:
+                self._end_metrics_phase(
+                    search_span, self._search_error_code(exc), active_error=exc
+                )
+                raise
+            self._end_metrics_phase(search_span, "ok" if results else "no_results")
             if not results:
                 return Observation(
                     step=step, action="search_provisions", code="no_results"
@@ -345,9 +406,14 @@ class GraphToolbox:
     ) -> tuple[dict[Any, Any], dict[str, str], list[tuple[int, float]]]:
         uids = [result.uid for result in pool]
         labels = list(dict.fromkeys(result.label for result in pool))
-        nodes = self._embedder.fetch_nodes(uids, labels)
-        hierarchy = self._embedder.fetch_node_hierarchy(uids)
-        if self._reranker is None:
+        nodes = self._timed_subphase(
+            "fetch_nodes", lambda: self._embedder.fetch_nodes(uids, labels)
+        )
+        hierarchy = self._timed_subphase(
+            "hierarchy", lambda: self._embedder.fetch_node_hierarchy(uids)
+        )
+        reranker = self._reranker
+        if reranker is None:
             selected = [
                 (index, float(result.score)) for index, result in enumerate(pool)
             ]
@@ -358,7 +424,9 @@ class GraphToolbox:
             node = nodes.get((result.uid, result.label))
             _, excerpt = self._node_text(node)
             documents.append(hierarchy.get(result.uid) or excerpt)
-        selected = self._reranker.rerank(query, documents, top_k=len(pool))
+        selected = self._timed_subphase(
+            "rerank", lambda: reranker.rerank(query, documents, top_k=len(pool))
+        )
         return nodes, hierarchy, selected
 
     def locate_provision(
@@ -497,19 +565,73 @@ class GraphToolbox:
         )
 
     @staticmethod
-    def _read_descendants(
-        session: Any, query: str, uid: str, remaining: int
-    ) -> tuple[list[dict[str, Any]], bool]:
-        records = list(
-            session.run(
-                query,
-                uid=uid,
-                query_limit=remaining + 1,
-            )
+    def _order_value_key(value: object) -> tuple[int, int, str]:
+        if isinstance(value, bool):
+            return (1, 0, str(value).casefold())
+        if isinstance(value, int):
+            return (0, value, "")
+        if isinstance(value, str):
+            text = value.strip()
+            if text.isdigit():
+                return (0, int(text), text)
+            return (1, 0, text.casefold())
+        if value is None:
+            return (2, 0, "")
+        return (2, 0, str(value).casefold())
+
+    @classmethod
+    def _value_order_key(cls, label: str | None, value: object) -> tuple[int, int, str]:
+        if label == "Point" and isinstance(value, str):
+            text = value.strip().casefold()
+            rank = _VIETNAMESE_POINT_RANK.get(text)
+            if rank is not None:
+                return (0, rank, text)
+            return (1, 0, text)
+        return cls._order_value_key(value)
+
+    @classmethod
+    def _path_node_order_key(
+        cls, node: Mapping[str, Any]
+    ) -> tuple[int, tuple[int, int, str]]:
+        labels = node.get("node_labels", node.get("labels"))
+        label = cls._label_from_value(labels)
+        label_rank = {"Article": 0, "Clause": 1, "Point": 2}.get(label, 9)
+        order_value = node.get("order")
+        if order_value is not None and not isinstance(order_value, bool):
+            natural = cls._value_order_key(label, order_value)
+        else:
+            value = node.get("letter") if label == "Point" else node.get("number")
+            if value is None:
+                uid = node.get("uid")
+                value = (
+                    uid.split("::")[-1] if isinstance(uid, str) and "::" in uid else uid
+                )
+            natural = cls._value_order_key(label, value)
+        return (label_rank, natural)
+
+    @classmethod
+    def _descendant_sort_key(
+        cls, record: Mapping[str, Any]
+    ) -> tuple[tuple[tuple[int, tuple[int, int, str]], ...], str, str]:
+        path = list(record.get("relative_path") or [])
+        node = record.get("node")
+        if not path and isinstance(node, Mapping):
+            path = [node]
+        path_key = tuple(
+            cls._path_node_order_key(item) for item in path if isinstance(item, Mapping)
         )
-        truncated = len(records) > remaining
+        uid_value = node.get("uid") if isinstance(node, Mapping) else None
+        uid_text = str(uid_value) if uid_value is not None else ""
+        return (path_key, uid_text.casefold(), uid_text)
+
+    def _read_descendants(
+        self, session: Any, query: str, uid: str, remaining: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        records = list(session.run(query, uid=uid))
+        ordered_records = sorted(records, key=self._descendant_sort_key)
+        truncated = len(ordered_records) > remaining
         descendants = []
-        for record in records[:remaining]:
+        for record in ordered_records[:remaining]:
             root_path = list(record["relative_path"] or [])
             descendants.append(
                 {
@@ -584,10 +706,15 @@ class GraphToolbox:
         uid = str(node["uid"])
         label = self._node_label(node)
         evidence = []
-        for quote in segments:
-            self._evidence_sequence += 1
+        for ordinal, quote in enumerate(segments):
+            key = (uid, ordinal, quote)
+            evidence_id = self._evidence_key_to_id.get(key)
+            if evidence_id is None:
+                self._evidence_sequence += 1
+                evidence_id = f"ev_{self._run_id}_{self._evidence_sequence}"
+                self._evidence_key_to_id[key] = evidence_id
             item = Evidence(
-                evidence_id=f"ev_{self._run_id}_{self._evidence_sequence}",
+                evidence_id=evidence_id,
                 uid=uid,
                 label=label,
                 uid_formatted=Neo4jEmbedder.format_uid_vn(uid),

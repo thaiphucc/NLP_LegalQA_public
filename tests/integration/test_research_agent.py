@@ -293,12 +293,16 @@ def isolated_graph(tmp_path: Path):
         graph.cleanup()
 
 
+_LIVE_DEMO_TIMEOUT_SECONDS = 120.0
+_LIVE_FUNCTIONAL_TIMEOUT_SECONDS = 180.0
+
+
 def _run_live_agent(
     graph: _IsolatedGraph,
     question: str,
     *,
     session_id: str | None = None,
-    timeout_seconds: float = 180.0,
+    timeout_seconds: float = _LIVE_DEMO_TIMEOUT_SECONDS,
 ) -> AgentResult:
     config = OpenCodeGoConfig.from_env()
     provider = OpenCodeGoProvider(config)
@@ -314,6 +318,21 @@ def _run_live_agent(
         )
     finally:
         provider.close()
+
+
+def _run_live_functional_agent(
+    graph: _IsolatedGraph,
+    question: str,
+    *,
+    session_id: str | None = None,
+    timeout_seconds: float = _LIVE_FUNCTIONAL_TIMEOUT_SECONDS,
+) -> AgentResult:
+    return _run_live_agent(
+        graph,
+        question,
+        session_id=session_id,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def _tool_events(result: AgentResult) -> list:
@@ -641,7 +660,7 @@ def test_live_agent_answers_planted_isolated_graph(isolated_graph: _IsolatedGrap
         "Hãy tra cứu đồ thị và trả lời ngắn gọn bằng tiếng Việt."
     )
 
-    result = _run_live_agent(isolated_graph, question)
+    result = _run_live_functional_agent(isolated_graph, question)
 
     _assert_grounded_answer(result, _PLANTED_PHRASE)
     assert any(
@@ -654,7 +673,7 @@ def test_live_agent_answers_multi_part_repeal_and_transition(
 ):
     _base_doc, amending_doc, question = _create_repeal_transition_graph(isolated_graph)
 
-    result = _run_live_agent(isolated_graph, question)
+    result = _run_live_functional_agent(isolated_graph, question)
 
     _assert_grounded_answer(result, "bãi bỏ")
     _assert_transition_conclusion(result, amending_doc)
@@ -774,7 +793,7 @@ def test_live_agent_answers_one_amending_point_two_original_points(
         f"những điểm nào của khoản 1 Điều 7 văn bản {base_doc}?"
     )
 
-    result = _run_live_agent(isolated_graph, question)
+    result = _run_live_functional_agent(isolated_graph, question)
 
     _assert_grounded_answer(result, "điểm c")
     assert "điểm d" in _claims_and_answer_text(result)
@@ -826,7 +845,7 @@ def test_live_agent_asks_clarification_for_missing_vehicle_or_behavior(
         ],
     )
 
-    result = _run_live_agent(isolated_graph, "Bị phạt bao nhiêu tiền?")
+    result = _run_live_functional_agent(isolated_graph, "Bị phạt bao nhiêu tiền?")
 
     assert result.status == "clarification"
     assert result.stop_reason == "clarification_requested"
@@ -908,7 +927,7 @@ def test_live_agent_surfaces_conflicting_sources(isolated_graph: _IsolatedGraph)
         "phạt, nói rõ chúng mâu thuẫn hay không, và cách xử lý mâu thuẫn nguồn."
     )
 
-    result = _run_live_agent(isolated_graph, question)
+    result = _run_live_functional_agent(isolated_graph, question)
 
     assert result.usage.tool_calls >= 1
     assert _tool_events(result)
@@ -937,7 +956,7 @@ def test_live_agent_abstains_when_evidence_is_insufficient(
     missing_document = isolated_graph.document_id("DOES_NOT_EXIST")
     question = f"Trong văn bản {missing_document}, Điều 99 quy định nội dung gì?"
 
-    result = _run_live_agent(isolated_graph, question)
+    result = _run_live_functional_agent(isolated_graph, question)
 
     assert result.status == "abstained"
     assert result.stop_reason == "abstained"
@@ -1014,7 +1033,7 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
         f"văn bản {base_doc}?"
     )
 
-    present_result = _run_live_agent(isolated_graph, question)
+    present_result = _run_live_functional_agent(isolated_graph, question)
     present_path = _write_trace_artifact(
         present_result,
         f"{isolated_graph.token}_edge_present",
@@ -1033,7 +1052,7 @@ def test_live_agent_changes_traces_when_amendment_edge_removed(
     _assert_grounded_answer(present_result, "bãi bỏ")
 
     isolated_graph.delete_amends()
-    absent_result = _run_live_agent(isolated_graph, question)
+    absent_result = _run_live_functional_agent(isolated_graph, question)
     absent_path = _write_trace_artifact(
         absent_result,
         f"{isolated_graph.token}_edge_removed",
@@ -1077,7 +1096,7 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
 ):
     _base_doc, amending_doc, question = _create_repeal_transition_graph(isolated_graph)
 
-    full_result = _run_live_agent(isolated_graph, question)
+    full_result = _run_live_functional_agent(isolated_graph, question)
     full_path = _write_trace_artifact(
         full_result,
         f"{isolated_graph.token}_transition_present",
@@ -1090,7 +1109,7 @@ def test_live_agent_reports_partial_when_transitional_evidence_removed(
     assert transition_uids & {item.uid for item in full_result.evidence}
 
     isolated_graph.delete_article(amending_doc, "54")
-    removed_result = _run_live_agent(isolated_graph, question)
+    removed_result = _run_live_functional_agent(isolated_graph, question)
     removed_path = _write_trace_artifact(
         removed_result,
         f"{isolated_graph.token}_transition_removed",
